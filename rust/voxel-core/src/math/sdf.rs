@@ -91,7 +91,7 @@ pub fn sdf_round_cone(p: Vector3f, a: Vector3f, b: Vector3f, r1: f32, r2: f32) -
     let pa = p - a;
     let y = v3::dot(pa, ba);
     let z = y - l2;
-    let x2 = v3::length_squared(pa * il2 - ba * y);
+    let x2 = v3::length_squared(pa * l2 - ba * y);
     let y2 = y * y * l2;
     let z2 = z * z * l2;
 
@@ -144,7 +144,7 @@ impl SdfRoundConePrecalc {
         let pa = p - self.a;
         let y = v3::dot(pa, self.ba);
         let z = y - self.l2;
-        let x2 = v3::length_squared(pa * self.il2 - self.ba * y);
+        let x2 = v3::length_squared(pa * self.l2 - self.ba * y);
         let y2 = y * y * self.l2;
         let z2 = z * z * self.l2;
 
@@ -202,6 +202,47 @@ mod tests {
                                                   // Smooth union approaches plain min far from the junction.
         let far = sdf_smooth_union(-10.0, 10.0, 1.0);
         assert!((far - (-10.0)).abs() < 1e-3);
+    }
+
+    /// Distance from `p` to the segment `a`→`b`: an independent oracle for
+    /// the equal-radius (capsule) case of the round cone.
+    fn segment_distance(p: Vector3f, a: Vector3f, b: Vector3f) -> f32 {
+        let ab = b - a;
+        let t = funcs::clamp(v3::dot(p - a, ab) / v3::dot(ab, ab), 0.0, 1.0);
+        v3::distance(p, a + ab * t)
+    }
+
+    #[test]
+    fn round_cone_capsule_matches_segment_distance() {
+        let a = Vector3f::new(1.0, -2.0, 3.0);
+        let b = Vector3f::new(4.0, 2.0, -1.0);
+        let radius = 1.5;
+        let cone = SdfRoundConePrecalc::new(a, b, radius, radius);
+        let samples = [
+            Vector3f::new(2.0, 0.0, 1.0),
+            Vector3f::new(7.0, 3.0, 3.0),
+            a + Vector3f::new(0.0, 0.0, 2.0),
+            Vector3f::new(-3.0, 7.0, 2.0),
+        ];
+        for p in samples {
+            let expected = segment_distance(p, a, b) - radius;
+            assert!(
+                (cone.eval(p) - expected).abs() < 1e-4,
+                "{p:?}: {} vs {expected}",
+                cone.eval(p)
+            );
+            assert!((sdf_round_cone(p, a, b, radius, radius) - expected).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn round_cone_endpoints_take_their_own_radius() {
+        let a = Vector3f::zero();
+        let b = Vector3f::new(0.0, 6.0, 0.0);
+        let cone = SdfRoundConePrecalc::new(a, b, 1.0, 3.0);
+        assert!((cone.eval(a) - (-1.0)).abs() < 1e-4);
+        assert!((cone.eval(b) - (-3.0)).abs() < 1e-4);
+        assert!((sdf_round_cone(a, a, b, 1.0, 3.0) - cone.eval(a)).abs() < 1e-6);
     }
 
     #[test]

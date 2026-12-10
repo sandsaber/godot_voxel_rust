@@ -26,9 +26,11 @@
     clippy::collapsible_if
 )]
 
-use crate::constants::cube_tables::{Side, OPPOSITE_SIDE};
+use crate::constants::cube_tables::{
+    Side, CORNER_POSITION, OPPOSITE_SIDE, SIDE_CORNERS, SIDE_QUAD_TRIANGLES,
+};
 use crate::math::triangle::{get_triangle_barycentric_coordinates, is_point_in_triangle};
-use crate::math::{funcs, vector2::math as v2math, Box2f, Vector2f, Vector3f};
+use crate::math::{funcs, vector2::math as v2math, Box2f, Color, Vector2f, Vector3f};
 use crate::meshers::blocky::baked_library::{self, BakedLibrary, BakedModel, BakedModelMesh};
 use crate::meshers::blocky::mesher::{is_face_visible, is_face_visible_regardless_of_shape};
 use crate::meshers::blocky::{SideSurface, MAX_SURFACES};
@@ -802,6 +804,72 @@ pub fn bake_library(lib: &mut BakedLibrary) {
     generate_side_culling_matrix(lib);
 }
 
+/// Geometry of a full opaque unit cube: one surface holding its six faces, in
+/// `color`. This is the geometry half of upstream `VoxelBlockyModelCube`'
+/// bake; the caller sets the model flags it cares about and runs
+/// [`bake_library`] on the library holding the result.
+///
+/// `tiles[side]` is the `(column, row)` of the atlas cell the face maps onto,
+/// within an atlas of `atlas_size_in_tiles` cells (both at least 1). Pass
+/// `[(0, 0); 6]` with `(1, 1)` to map every face onto a whole texture.
+pub fn make_cube_model(
+    color: Color,
+    tiles: &[(i32, i32); Side::COUNT],
+    atlas_size_in_tiles: (i32, i32),
+) -> BakedModel {
+    let mut cube = BakedModel {
+        color,
+        empty: false,
+        culls_neighbors: true,
+        contributes_to_ao: true,
+        ..Default::default()
+    };
+    cube.model.surface_count = 1;
+    cube.model.surfaces[0].collision_enabled = true;
+
+    let atlas_x = atlas_size_in_tiles.0.max(1) as f32;
+    let atlas_y = atlas_size_in_tiles.1.max(1) as f32;
+    for side in 0..Side::COUNT {
+        let positions: Vec<Vector3f> = SIDE_CORNERS[side]
+            .iter()
+            .map(|&corner| CORNER_POSITION[corner])
+            .collect();
+        let (column, row) = tiles[side];
+        let (u0, v0) = (column as f32 / atlas_x, row as f32 / atlas_y);
+        let (u1, v1) = ((column + 1) as f32 / atlas_x, (row + 1) as f32 / atlas_y);
+        cube.model.sides_surfaces[side][0] = SideSurface {
+            positions,
+            uvs: vec![
+                Vector2f::new(u0, v0),
+                Vector2f::new(u1, v0),
+                Vector2f::new(u1, v1),
+                Vector2f::new(u0, v1),
+            ],
+            indices: SIDE_QUAD_TRIANGLES[side].to_vec(),
+            tangents: Vec::new(),
+        };
+    }
+    cube
+}
+
+/// A ready-to-mesh library: index 0 is air, followed by one full cube per
+/// color. Model `i + 1` has color `colors[i]`.
+pub fn solid_cube_library(colors: &[Color]) -> BakedLibrary {
+    let mut library = BakedLibrary {
+        models: Vec::with_capacity(colors.len() + 1),
+        indexed_materials_count: 1,
+        ..Default::default()
+    };
+    library.models.push(BakedModel::default());
+    for color in colors {
+        library
+            .models
+            .push(make_cube_model(*color, &[(0, 0); Side::COUNT], (1, 1)));
+    }
+    bake_library(&mut library);
+    library
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -810,7 +878,7 @@ pub fn bake_library(lib: &mut BakedLibrary) {
 mod tests {
     use super::*;
     use crate::constants::cube_tables::{CORNER_POSITION, SIDE_CORNERS, SIDE_QUAD_TRIANGLES};
-    use crate::math::{Vector2f, Vector3f};
+    use crate::math::{Vector2f, Vector3f, Vector3i};
     use crate::meshers::blocky::baked_library::{BakedLibrary, BakedModel, SideSurface};
 
     /// Build a full unit-cube side surface for `side`: 4 corners + 2 triangles,
@@ -852,6 +920,45 @@ mod tests {
             models: vec![air, cube],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn solid_cube_library_meshes_blocks() {
+        let library = solid_cube_library(&[Color::new(1.0, 0.0, 0.0, 1.0)]);
+        assert_eq!(library.models.len(), 2);
+        assert!(library.models[0].empty);
+        let cube = &library.models[1];
+        assert!(!cube.empty && cube.culls_neighbors);
+        assert_eq!(cube.model.full_sides_mask, 0x3f);
+
+        // One cube surrounded by air shows all six of its faces.
+        let size = Vector3i::splat(3);
+        let mut types = vec![0u16; 27];
+        types[1 + 3 + 9] = 1;
+        let mut out = vec![crate::meshers::blocky::BlockyArrays::new()];
+        crate::meshers::blocky::generate_mesh(&mut out, &types, size, &library, false, 0.8);
+        assert_eq!(out[0].positions.len(), 24);
+        assert_eq!(out[0].indices.len(), 36);
+    }
+
+    #[test]
+    fn cube_model_tiles_map_each_face_onto_its_atlas_cell() {
+        let mut tiles = [(0, 0); Side::COUNT];
+        tiles[Side::Top as usize] = (2, 3);
+        let cube = make_cube_model(Color::WHITE, &tiles, (4, 8));
+        let top = &cube.model.sides_surfaces[Side::Top as usize][0];
+        assert_eq!(
+            top.uvs,
+            vec![
+                Vector2f::new(0.5, 0.375),
+                Vector2f::new(0.75, 0.375),
+                Vector2f::new(0.75, 0.5),
+                Vector2f::new(0.5, 0.5),
+            ]
+        );
+        let left = &cube.model.sides_surfaces[Side::Left as usize][0];
+        assert_eq!(left.uvs[1], Vector2f::new(0.25, 0.0));
+        assert!(cube.model.surfaces[0].collision_enabled);
     }
 
     #[test]

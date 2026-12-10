@@ -1,15 +1,13 @@
-//! Voxel edition tools — engine-agnostic shape operations and SDF blending.
-//!
-//! Ports the engine-agnostic half of `edition/funcs.h` (shapes, SDF operations,
-//! `DoShapeSingleBuffer`). The Godot-facing `VoxelTool` / `VoxelToolBuffer`
-//! wrappers live in `voxel-gdext`; this module provides the pure-Rust core.
-//!
 //! ## Status
-//! MVP: `SdfSphere`, `SdfAxisAlignedBox`, SDF blend modes, and
-//! `do_shape_single_buffer` for editing a single `VoxelBuffer`.
+//! `ops` holds the single-buffer shape operations ported first; `voxel_tool`
+//! is the shared [`VoxelTool`](voxel_tool::VoxelToolOps) engine every tool
+//! target runs on (with single-buffer and terrain accesses); `raycast` is the
+//! DDA voxel traversal.
 
 pub mod ops;
 pub mod raycast;
+pub mod voxel_tool;
+pub mod voxel_tool_terrain;
 
-pub use ops::{do_box, do_sphere, EditMode, SdfBlendMode, VoxelToolBuffer};
+pub use ops::{box_blur, do_box, do_sphere, run_blocky_random_tick, EditMode, VoxelToolBuffer};
 pub use raycast::{voxel_raycast, VoxelRaycastHit, VoxelRaycastState};

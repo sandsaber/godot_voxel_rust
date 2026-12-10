@@ -2917,6 +2917,36 @@ pub struct VoxelTerrainDataView {
 }
 
 impl VoxelTerrainDataView {
+    /// Whether `block_pos` holds voxel data at `lod_index`.
+    pub fn block_has_voxels(&self, block_pos: Vector3i, lod_index: usize) -> bool {
+        self.data
+            .with_lod_map(lod_index, |map| map.has_block(block_pos))
+    }
+
+    /// Read-only access to a resident block's voxels, borrowed rather than
+    /// copied. `None` when the block is absent or holds no voxels. Edit tools
+    /// use this to read without deep-copying whole blocks.
+    pub fn with_resident_voxels<R>(
+        &self,
+        block_pos: Vector3i,
+        lod_index: usize,
+        read: impl FnOnce(&VoxelBuffer) -> R,
+    ) -> Option<R> {
+        self.data.with_lod_map(lod_index, |map| {
+            let block = map.get_block(block_pos)?;
+            if !block.has_voxels() {
+                return None;
+            }
+            Some(read(block.voxels()))
+        })
+    }
+
+    /// Number of blocks present at `lod_index`.
+    pub fn resident_block_count(&self, lod_index: usize) -> usize {
+        self.data
+            .with_lod_map(lod_index, crate::storage::VoxelDataMap::block_count)
+    }
+
     pub fn settings_snapshot(&self) -> SharedVoxelDataSettingsSnapshot {
         self.data.settings_snapshot()
     }
