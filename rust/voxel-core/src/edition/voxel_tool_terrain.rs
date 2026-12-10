@@ -13,8 +13,8 @@ use crate::meshers::blocky::BakedLibrary;
 use crate::storage::voxel_buffer::{
     channel_id_from_index, get_default_raw_value, raw_voxel_to_real, MAX_CHANNELS, SDF_FAR_OUTSIDE,
 };
-use crate::storage::{ChannelDepth, ChannelId, VoxelBuffer, VoxelFormat};
-use crate::terrain::{VoxelTerrainCore, VoxelTerrainDataView};
+use crate::storage::{ChannelDepth, ChannelId, VoxelAreaEditor, VoxelBuffer, VoxelFormat};
+use crate::terrain::{VoxelTerrainCore, VoxelTerrainDataView, VoxelTerrainRuntimeError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +23,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const EDIT_LOD: usize = 0;
 
 /// [`VoxelToolAccess`] over a terrain's paged storage.
+///
+/// Reads borrow the resident LOD-0 blocks. Writes are buffered, one copy per
+/// edited block, and published by [`VoxelToolAccess::post_edit`] as a single
+/// [`VoxelTerrainCore::try_edit_voxels`] transaction per operation. A brush
+/// therefore copies each affected block once per level however many of its
+/// voxels change, and still marks its data blocks modified, cascades to the
+/// parent LODs and invalidates the affected meshes exactly like the terrain
+/// node's own single-voxel edits.
 pub struct VoxelTerrainToolAccess<'a> {
     core: &'a mut VoxelTerrainCore,
     view: VoxelTerrainDataView,
@@ -30,6 +38,25 @@ pub struct VoxelTerrainToolAccess<'a> {
     bounds: Box3i,
     streaming_enabled: bool,
     full_load_completed: bool,
+    /// Edited level-0 blocks not published yet.
+    drafts: Vec<BlockDraft>,
+    /// Voxel range written since the last publication.
+    pending_area: Option<Box3i>,
+    /// Index of the draft found by the last lookup: brush loops have local
+    /// reference, so this is usually the right one.
+    recent_draft: usize,
+    /// Why the last publication could not happen.
+    edit_error: Option<ToolInputError>,
+}
+
+/// A private copy of one edited level-0 block.
+struct BlockDraft {
+    block_pos: Vector3i,
+    voxels: VoxelBuffer,
+    /// Part of `voxels` that differs from the storage, in block coordinates.
+    dirty: Box3i,
+    /// Channels written into `dirty`.
+    channel_mask: u8,
 }
 
 impl<'a> VoxelTerrainToolAccess<'a> {
@@ -43,7 +70,17 @@ impl<'a> VoxelTerrainToolAccess<'a> {
             bounds: settings.bounds_in_voxels,
             streaming_enabled: settings.streaming_enabled,
             full_load_completed: settings.full_load_completed,
+            drafts: Vec::new(),
+            pending_area: None,
+            recent_draft: 0,
+            edit_error: None,
         }
+    }
+
+    /// Why the last operation could not publish its writes, if it could not.
+    /// The writes are dropped in that case.
+    pub fn take_edit_error(&mut self) -> Option<ToolInputError> {
+        self.edit_error.take()
     }
 
     fn split(&self, pos: Vector3i) -> (Vector3i, Vector3i) {
@@ -59,12 +96,123 @@ impl<'a> VoxelTerrainToolAccess<'a> {
         self.view.with_resident_voxels(block_pos, EDIT_LOD, read)
     }
 
+    /// Whether the storage may materialize a block an edit needs.
+    fn materializable(&self) -> bool {
+        !self.streaming_enabled && self.full_load_completed
+    }
+
     /// A block can take an edit when it holds voxels, or when the storage is
     /// allowed to materialize it on demand. The second rule mirrors
     /// `prepare_voxel_edit`, which refuses to materialize while streaming is
     /// enabled or a full load is still in progress.
     fn block_is_editable(&self, block_pos: Vector3i, materializable: bool) -> bool {
         self.view.block_has_voxels(block_pos, EDIT_LOD) || materializable
+    }
+
+    fn draft_index(&self, block_pos: Vector3i) -> Option<usize> {
+        // Linear search: one operation touches a handful of blocks.
+        self.drafts
+            .iter()
+            .position(|draft| draft.block_pos == block_pos)
+    }
+
+    /// Like [`Self::draft_index`], checking the draft found last first:
+    /// brush loops have local reference.
+    fn draft_index_hinted(&self, block_pos: Vector3i) -> Option<usize> {
+        if self
+            .drafts
+            .get(self.recent_draft)
+            .is_some_and(|draft| draft.block_pos == block_pos)
+        {
+            return Some(self.recent_draft);
+        }
+        self.draft_index(block_pos)
+    }
+
+    fn load_draft(&self, block_pos: Vector3i) -> Option<BlockDraft> {
+        let voxels = match self.with_resident_block(block_pos, VoxelBuffer::copy_to_owned) {
+            Some(voxels) => voxels,
+            None => {
+                // The storage materializes this block when the edit is
+                // published; only the voxels written on top of it matter here.
+                let block_size = i32::try_from(self.view.block_size()).unwrap_or(i32::MAX);
+                let mut voxels = VoxelBuffer::with_size(Vector3i::splat(block_size));
+                for (channel, depth) in self.format.depths.iter().enumerate() {
+                    voxels.set_channel_depth(channel, *depth);
+                }
+                voxels
+            }
+        };
+        Some(BlockDraft {
+            block_pos,
+            voxels,
+            dirty: Box3i::default(),
+            channel_mask: 0,
+        })
+    }
+
+    /// Publish every buffered write as one terrain transaction.
+    fn flush(&mut self) -> Result<(), ToolInputError> {
+        let Some(area) = self.pending_area.take() else {
+            return Ok(());
+        };
+        let Self { core, drafts, .. } = self;
+        let mut editor = BlockDraftEditor {
+            drafts,
+            block_size_po2: core.data().block_size_po2(),
+        };
+        match core.try_edit_voxels(&area, &mut editor) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(ToolInputError::AreaNotEditable),
+            Err(error) => Err(match error {
+                VoxelTerrainRuntimeError::InvalidVoxelChannel { .. } => {
+                    ToolInputError::InvalidChannel
+                }
+                VoxelTerrainRuntimeError::CapacityReservationFailed => {
+                    ToolInputError::AllocationFailed
+                }
+                _ => ToolInputError::EditFailed,
+            }),
+        }
+    }
+}
+
+/// Copies each buffered block's changed region into the transaction's copy of
+/// that block.
+struct BlockDraftEditor<'a> {
+    drafts: &'a [BlockDraft],
+    block_size_po2: u8,
+}
+
+impl VoxelAreaEditor for BlockDraftEditor<'_> {
+    fn wants_block(&mut self, block_position: Vector3i) -> bool {
+        self.drafts
+            .iter()
+            .any(|draft| draft.block_pos == block_position)
+    }
+
+    fn edit_block(&mut self, voxels: &mut VoxelBuffer, origin_in_voxels: Vector3i) -> bool {
+        let block_position = origin_in_voxels >> u32::from(self.block_size_po2);
+        let Some(draft) = self
+            .drafts
+            .iter()
+            .find(|draft| draft.block_pos == block_position)
+        else {
+            return false;
+        };
+        let dirty = draft.dirty;
+        for channel in 0..MAX_CHANNELS {
+            if draft.channel_mask & (1 << channel) != 0 {
+                voxels.copy_channel_from_area(
+                    &draft.voxels,
+                    dirty.position,
+                    dirty.position + dirty.size,
+                    dirty.position,
+                    channel,
+                );
+            }
+        }
+        true
     }
 }
 
@@ -98,20 +246,65 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
             return None;
         }
         let (block_pos, local) = self.split(pos);
+        // Reads see the writes of the operation in progress.
+        if let Some(index) = self.draft_index_hinted(block_pos) {
+            self.recent_draft = index;
+            let draft = &self.drafts[index];
+            return Some(draft.voxels.get_voxel(local.x, local.y, local.z, channel));
+        }
         self.with_resident_block(block_pos, |voxels| {
             voxels.get_voxel(local.x, local.y, local.z, channel)
         })
     }
 
     fn set_voxel(&mut self, pos: Vector3i, channel: usize, value: u64) -> bool {
-        matches!(self.core.try_edit_voxel(value, pos, channel), Ok(Some(_)))
+        if !self.bounds.contains_point(pos) {
+            return false;
+        }
+        let (block_pos, local) = self.split(pos);
+        if !self.block_is_editable(block_pos, self.materializable()) {
+            return false;
+        }
+        let index = match self.draft_index_hinted(block_pos) {
+            Some(index) => index,
+            None => {
+                let Some(draft) = self.load_draft(block_pos) else {
+                    self.edit_error = Some(ToolInputError::AllocationFailed);
+                    return false;
+                };
+                if self.drafts.try_reserve(1).is_err() {
+                    self.edit_error = Some(ToolInputError::AllocationFailed);
+                    return false;
+                }
+                self.drafts.push(draft);
+                self.drafts.len() - 1
+            }
+        };
+        self.recent_draft = index;
+        let draft = &mut self.drafts[index];
+        draft
+            .voxels
+            .set_voxel(value, local.x, local.y, local.z, channel);
+        let written = Box3i::new(local, Vector3i::splat(1));
+        draft.dirty = if draft.channel_mask == 0 {
+            written
+        } else {
+            Box3i::get_bounding_box(draft.dirty, written)
+        };
+        draft.channel_mask |= 1 << channel;
+        let world = Box3i::new(pos, Vector3i::splat(1));
+        self.pending_area = Some(match self.pending_area {
+            Some(area) => Box3i::get_bounding_box(area, world),
+            None => world,
+        });
+        true
     }
 
     fn is_area_editable(&self, area: &Box3i) -> bool {
         if !self.bounds.encloses(*area) {
             return false;
         }
-        let materializable = !self.streaming_enabled && self.full_load_completed;
+        let materializable = self.materializable();
         let block_size = i32::try_from(self.view.block_size()).unwrap_or(i32::MAX);
         let block_box = area.downscaled(block_size);
         block_box.all_cells_match(|block_pos| self.block_is_editable(block_pos, materializable))
@@ -126,7 +319,11 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
     }
 
     fn post_edit(&mut self, _area: &Box3i) {
-        // Each written voxel already published its own remesh invalidation.
+        if let Err(error) = self.flush() {
+            self.edit_error = Some(error);
+        }
+        self.drafts.clear();
+        self.recent_draft = 0;
     }
 
     fn copy(&mut self, pos: Vector3i, dst: &mut VoxelBuffer, channels_mask: u8) {
@@ -145,21 +342,20 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
             let Some(dst_min) = sub_checked(block_origin, pos) else {
                 continue;
             };
-            let copied = self.with_resident_block(block_pos, |voxels| {
-                for channel in 0..MAX_CHANNELS {
-                    if channels_mask & (1 << channel) == 0 {
-                        continue;
-                    }
-                    dst.set_channel_depth(channel, voxels.channel_depth(channel));
-                    dst.copy_channel_from_area(
-                        voxels,
-                        src_min,
-                        voxels.size(),
-                        Vector3i::zero(),
-                        channel,
-                    );
+            // A block with unpublished writes is read from its draft.
+            let draft = self
+                .drafts
+                .iter()
+                .find(|draft| draft.block_pos == block_pos);
+            let copied = match draft {
+                Some(draft) => {
+                    copy_block_area(&draft.voxels, src_min, dst, channels_mask);
+                    Some(())
                 }
-            });
+                None => self.with_resident_block(block_pos, |voxels| {
+                    copy_block_area(voxels, src_min, dst, channels_mask)
+                }),
+            };
             // Inexistent blocks default to "empty space".
             if copied.is_none() {
                 for channel in 0..MAX_CHANNELS {
@@ -174,6 +370,25 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
                 }
             }
         }
+    }
+}
+
+/// Copy the selected channels of one block into `dst`, so that the block's
+/// voxel at `src_min` lands at the destination's origin. `src_min` is
+/// negative when the block starts inside the copied area; the copy clips it
+/// and moves the destination along.
+fn copy_block_area(
+    source: &VoxelBuffer,
+    src_min: Vector3i,
+    dst: &mut VoxelBuffer,
+    channels_mask: u8,
+) {
+    for channel in 0..MAX_CHANNELS {
+        if channels_mask & (1 << channel) == 0 {
+            continue;
+        }
+        dst.set_channel_depth(channel, source.channel_depth(channel));
+        dst.copy_channel_from_area(source, src_min, source.size(), Vector3i::zero(), channel);
     }
 }
 
@@ -433,6 +648,335 @@ mod tests {
 
     fn block_count(core: &VoxelTerrainCore) -> usize {
         core.data().resident_block_count(0)
+    }
+
+    /// Prints brush timings. Run with
+    /// `cargo test -p voxel-core brush_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn brush_timings() {
+        for (label, mut core) in [
+            ("fixed LOD", fixed_lod_core()),
+            ("variable LOD x3", variable_lod_core(3)),
+        ] {
+            load_around_origin(&mut core);
+            settle_meshing(&mut core, 10);
+            let state = sdf_state(false);
+            for radius in [4.0f32, 8.0, 12.0, 16.0] {
+                let side = (radius * 2.0 + 3.0) as i64;
+                let voxels = side * side * side;
+                let started = Instant::now();
+                {
+                    let mut access = VoxelTerrainToolAccess::new(&mut core);
+                    let mut ops = VoxelToolOps::new(&state, &mut access);
+                    ops.do_sphere(Vector3f::new(0.0, 20.0, 0.0), radius)
+                        .unwrap();
+                }
+                let elapsed = started.elapsed();
+                eprintln!(
+                    "{label}: sphere r={radius} box={voxels} voxels: {elapsed:?} ({:.1} ns/voxel)",
+                    elapsed.as_nanos() as f64 / voxels as f64
+                );
+                settle_meshing(&mut core, 10);
+            }
+        }
+    }
+
+    /// Every voxel of every block within `block_range` of the origin, at
+    /// every LOD, with each block's flags: all an edit can change.
+    type BlockPicture = (usize, Vector3i, Option<(Vec<u64>, [bool; 3])>);
+
+    fn storage_picture(core: &VoxelTerrainCore, block_range: i32) -> Vec<BlockPicture> {
+        let view = core.data();
+        let block_size = i32::try_from(view.block_size()).unwrap();
+        let mut picture = Vec::new();
+        for lod_index in 0..view.lod_count() {
+            let range = Box3i::new(
+                Vector3i::splat(-block_range),
+                Vector3i::splat(2 * block_range),
+            );
+            for position in range.iter_cells() {
+                let entry = view.block_snapshot(position, lod_index).map(|block| {
+                    let voxels = block.voxels();
+                    let mut values = Vec::new();
+                    for z in 0..block_size {
+                        for y in 0..block_size {
+                            for x in 0..block_size {
+                                for channel in 0..MAX_CHANNELS {
+                                    values.push(voxels.get_voxel(x, y, z, channel));
+                                }
+                            }
+                        }
+                    }
+                    (
+                        values,
+                        [
+                            block.is_modified(),
+                            block.is_edited(),
+                            block.needs_lodding(),
+                        ],
+                    )
+                });
+                picture.push((lod_index, position, entry));
+            }
+        }
+        picture
+    }
+
+    /// Applies a fixed list of voxel writes through `VoxelAreaEditor`.
+    struct ListedWrites {
+        block_size_po2: u8,
+        /// Block position -> (voxel position, channel, value).
+        writes: std::collections::HashMap<Vector3i, Vec<(Vector3i, usize, u64)>>,
+    }
+
+    impl ListedWrites {
+        fn new(core: &VoxelTerrainCore) -> Self {
+            Self {
+                block_size_po2: core.data().block_size_po2(),
+                writes: std::collections::HashMap::new(),
+            }
+        }
+
+        fn push(&mut self, position: Vector3i, channel: usize, value: u64) {
+            let block_position = position >> u32::from(self.block_size_po2);
+            self.writes
+                .entry(block_position)
+                .or_default()
+                .push((position, channel, value));
+        }
+    }
+
+    impl VoxelAreaEditor for ListedWrites {
+        fn wants_block(&mut self, block_position: Vector3i) -> bool {
+            self.writes.contains_key(&block_position)
+        }
+
+        fn edit_block(&mut self, voxels: &mut VoxelBuffer, origin_in_voxels: Vector3i) -> bool {
+            let block_position = origin_in_voxels >> u32::from(self.block_size_po2);
+            let Some(writes) = self.writes.get(&block_position) else {
+                return false;
+            };
+            for &(position, channel, value) in writes {
+                let local = position - origin_in_voxels;
+                voxels.set_voxel(value, local.x, local.y, local.z, channel);
+            }
+            true
+        }
+    }
+
+    /// One value per voxel, varying per position and channel.
+    fn test_value(position: Vector3i, channel: usize) -> u64 {
+        let salt = (position.x.wrapping_mul(73856093)
+            ^ position.y.wrapping_mul(19349663)
+            ^ position.z.wrapping_mul(83492791)) as u64;
+        (salt + channel as u64 * 977) % 4096
+    }
+
+    type LocationSet<T> = std::collections::HashSet<T>;
+
+    fn affected_set(
+        outcome: &crate::terrain::AreaEditOutcome,
+    ) -> LocationSet<crate::meshers::MeshBlockLocation> {
+        outcome.affected_mesh_blocks.iter().copied().collect()
+    }
+
+    #[test]
+    fn area_edit_matches_single_voxel_edits_for_a_filled_box() {
+        // Aligned on block bounds, so every touched block is fully written.
+        let area = Box3i::new(Vector3i::splat(-32), Vector3i::splat(32));
+        for (label, mut single, mut batched) in [
+            ("fixed", fixed_lod_core(), fixed_lod_core()),
+            ("variable", variable_lod_core(3), variable_lod_core(3)),
+        ] {
+            load_around_origin(&mut single);
+            load_around_origin(&mut batched);
+            let sdf = ChannelId::Sdf.index();
+            let type_channel = ChannelId::Type.index();
+            assert!(
+                VoxelTerrainToolAccess::new(&mut single).is_area_editable(&area),
+                "{label}"
+            );
+
+            let mut writes = ListedWrites::new(&batched);
+            let mut touched_meshes = LocationSet::new();
+            for position in area.iter_cells() {
+                for channel in [sdf, type_channel] {
+                    let value = test_value(position, channel);
+                    let outcome = single
+                        .try_edit_voxel(value, position, channel)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{label}: {position:?} was not editable"));
+                    touched_meshes.extend(outcome.affected_mesh_blocks);
+                    writes.push(position, channel, value);
+                }
+            }
+            let outcome = batched
+                .try_edit_voxels(&area, &mut writes)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: area was not editable"));
+
+            assert_eq!(
+                outcome.edited_blocks.len(),
+                8,
+                "{label}: two blocks per axis"
+            );
+            assert_eq!(
+                affected_set(&outcome),
+                touched_meshes,
+                "{label}: the same meshes are invalidated"
+            );
+            assert_eq!(
+                storage_picture(&single, 6),
+                storage_picture(&batched, 6),
+                "{label}: storage must match the per-voxel path at every LOD"
+            );
+        }
+    }
+
+    #[test]
+    fn area_edit_touches_only_the_blocks_the_editor_claims() {
+        // An L-shaped set of single-voxel writes in three different blocks.
+        let positions = [
+            Vector3i::new(1, 8, 1),
+            Vector3i::new(-1, 9, 3),
+            Vector3i::new(-20, 10, 5),
+            Vector3i::new(2, 11, -18),
+        ];
+        for (label, mut single, mut batched) in [
+            ("fixed", fixed_lod_core(), fixed_lod_core()),
+            ("variable", variable_lod_core(2), variable_lod_core(2)),
+        ] {
+            load_around_origin(&mut single);
+            load_around_origin(&mut batched);
+            let channel = ChannelId::Sdf.index();
+            let mut writes = ListedWrites::new(&batched);
+            let mut touched_meshes = LocationSet::new();
+            for position in positions {
+                let value = test_value(position, channel);
+                let outcome = single
+                    .try_edit_voxel(value, position, channel)
+                    .unwrap()
+                    .unwrap();
+                touched_meshes.extend(outcome.affected_mesh_blocks);
+                writes.push(position, channel, value);
+            }
+
+            // The requested area covers far more blocks than are written.
+            let area = Box3i::from_min_max(Vector3i::splat(-48), Vector3i::splat(48));
+            let outcome = batched
+                .try_edit_voxels(&area, &mut writes)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: area was not editable"));
+
+            let block_size_po2 = batched.data().block_size_po2();
+            let edited: LocationSet<Vector3i> = outcome
+                .edited_blocks
+                .iter()
+                .map(|(location, _)| location.position)
+                .collect();
+            let expected: LocationSet<Vector3i> = positions
+                .iter()
+                .map(|position| *position >> u32::from(block_size_po2))
+                .collect();
+            assert_eq!(edited, expected, "{label}: only written blocks are edited");
+            // Meshes around the bounding box may be invalidated without a
+            // voxel behind them, but nothing the per-voxel path touches may be
+            // missed.
+            assert!(
+                touched_meshes.is_subset(&affected_set(&outcome)),
+                "{label}: missing {:?}",
+                touched_meshes.difference(&affected_set(&outcome))
+            );
+            assert_eq!(
+                storage_picture(&single, 6),
+                storage_picture(&batched, 6),
+                "{label}: storage must match the per-voxel path at every LOD"
+            );
+        }
+    }
+
+    #[test]
+    fn area_edit_declines_blocks_streaming_cannot_materialize() {
+        let mut core = fixed_lod_core();
+        load_around_origin(&mut core);
+        let channel = ChannelId::Sdf.index();
+        // Inside the volume, but far from the viewer so streaming never
+        // loaded it.
+        let far = Vector3i::new(900, 3, -900);
+        let resident_before = block_count(&core);
+
+        // Claiming an unloaded block rejects the whole edit, like the
+        // per-voxel path, and leaves storage untouched.
+        let mut writes = ListedWrites::new(&core);
+        writes.push(Vector3i::new(0, 8, 0), channel, 1);
+        writes.push(far, channel, 1);
+        let area = Box3i::from_min_max(Vector3i::new(-1, -1, -901), Vector3i::new(901, 4, 1));
+        assert!(core.try_edit_voxels(&area, &mut writes).unwrap().is_none());
+        assert_eq!(block_count(&core), resident_before);
+        let untouched = storage_picture(&core, 6);
+
+        // Declining that block lets the rest through.
+        let mut writes = ListedWrites::new(&core);
+        writes.push(Vector3i::new(0, 8, 0), channel, 1);
+        let outcome = core.try_edit_voxels(&area, &mut writes).unwrap().unwrap();
+        assert_eq!(outcome.edited_blocks.len(), 1);
+        assert_ne!(storage_picture(&core, 6), untouched);
+        assert!(!core.data().block_has_voxels(far >> 4, 0));
+    }
+
+    fn resident_raw(core: &VoxelTerrainCore, position: Vector3i, channel: usize) -> Option<u64> {
+        let block_size_po2 = core.data().block_size_po2();
+        let block_position = position >> u32::from(block_size_po2);
+        let local = position & ((1 << u32::from(block_size_po2)) - 1);
+        core.data()
+            .block_snapshot(block_position, 0)
+            .map(|block| block.voxels().get_voxel(local.x, local.y, local.z, channel))
+    }
+
+    #[test]
+    fn buffered_tool_writes_are_published_when_the_operation_ends() {
+        let mut core = fixed_lod_core();
+        load_around_origin(&mut core);
+        let channel = ChannelId::Type.index();
+        // Each write is published when its operation ends.
+        {
+            let state = VoxelToolState::default();
+            let mut access = VoxelTerrainToolAccess::new(&mut core);
+            {
+                let mut ops = VoxelToolOps::new(&state, &mut access);
+                ops.set_voxel(Vector3i::new(0, 8, 0), 42).unwrap();
+                ops.set_voxel(Vector3i::new(17, 9, -3), 43).unwrap();
+            }
+            assert_eq!(access.take_edit_error(), None);
+        }
+        assert_eq!(
+            resident_raw(&core, Vector3i::new(0, 8, 0), channel),
+            Some(42)
+        );
+        assert_eq!(
+            resident_raw(&core, Vector3i::new(17, 9, -3), channel),
+            Some(43)
+        );
+        assert!(core
+            .data()
+            .block_snapshot(Vector3i::zero(), 0)
+            .unwrap()
+            .is_edited());
+
+        // With out-of-bounds edits allowed, a brush reaching an unloaded block
+        // publishes its loaded part only, and does not create that block.
+        let resident_before = block_count(&core);
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut core);
+            {
+                let state = VoxelToolState::default().with_allow_out_of_bounds(true);
+                let mut ops = VoxelToolOps::new(&state, &mut access);
+                ops.do_sphere(Vector3f::new(4000.0, 8.0, 0.0), 2.0).unwrap();
+            }
+            assert_eq!(access.take_edit_error(), None);
+        }
+        assert_eq!(block_count(&core), resident_before);
     }
 
     #[test]

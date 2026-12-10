@@ -117,6 +117,8 @@ pub enum ToolInputError {
     InvalidAreaSize,
     /// A work buffer could not be allocated.
     AllocationFailed,
+    /// The target failed while publishing the edit.
+    EditFailed,
 }
 
 /// Shared brush state of every `VoxelTool` implementation. Defaults match the

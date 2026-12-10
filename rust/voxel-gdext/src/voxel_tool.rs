@@ -94,6 +94,9 @@ fn report_input_error(error: ToolInputError) {
         }
         ToolInputError::InvalidAreaSize => godot_error!("VoxelTool: the area has a negative size"),
         ToolInputError::AllocationFailed => godot_error!("VoxelTool: out of memory"),
+        ToolInputError::EditFailed => {
+            godot_error!("VoxelTool: the terrain could not apply the edit");
+        }
         ToolInputError::MetadataUnsupported => {
             godot_error!("VoxelTool: this target cannot hold voxel metadata yet");
         }
@@ -1124,7 +1127,13 @@ impl ToolOpsHost for VoxelToolTerrainGD {
             .ok_or(ToolBindingError::TerrainUnavailable)?;
         let mut access = VoxelTerrainToolAccess::new(core);
         let mut ops = VoxelToolOps::new(&self.state, &mut access);
-        Ok(operation(&mut ops))
+        let result = operation(&mut ops);
+        // Terrain tools buffer writes and publish them per operation, so a
+        // failed publication is only known once the operation is over.
+        if let Some(error) = access.take_edit_error() {
+            report_input_error(error);
+        }
+        Ok(result)
     }
 
     fn blocky_context(&mut self) -> Result<(i32, Arc<BakedLibrary>), ToolBindingError> {
@@ -1273,7 +1282,13 @@ impl ToolOpsHost for VoxelToolLodTerrainGD {
             .ok_or(ToolBindingError::TerrainUnavailable)?;
         let mut access = VoxelTerrainToolAccess::new(core);
         let mut ops = VoxelToolOps::new(&self.state, &mut access);
-        Ok(operation(&mut ops))
+        let result = operation(&mut ops);
+        // Terrain tools buffer writes and publish them per operation, so a
+        // failed publication is only known once the operation is over.
+        if let Some(error) = access.take_edit_error() {
+            report_input_error(error);
+        }
+        Ok(result)
     }
 
     fn blocky_context(&mut self) -> Result<(i32, Arc<BakedLibrary>), ToolBindingError> {

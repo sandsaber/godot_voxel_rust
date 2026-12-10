@@ -54,14 +54,14 @@ use crate::meshers::{
 use crate::storage::voxel_buffer::MAX_CHANNELS;
 use crate::storage::voxel_data::SharedVoxelDataTransactionPreview;
 use crate::storage::voxel_data::{
-    CommittedSharedVoxelDataTransaction, PreparedSharedVoxelDataTransaction,
-    RemovedSharedVoxelDataBlock, RevisionedBlockToSave, SharedVoxelDataSettingsSnapshot,
-    SharedVoxelDataShutdownMutationPermit, SharedVoxelDataTransactionBlockSnapshot,
-    SharedVoxelDataTransactionOperation,
+    CommittedSharedVoxelDataTransaction, PreparedSharedVoxelDataBoxEdit,
+    PreparedSharedVoxelDataTransaction, RemovedSharedVoxelDataBlock, RevisionedBlockToSave,
+    SharedVoxelDataSettingsSnapshot, SharedVoxelDataShutdownMutationPermit,
+    SharedVoxelDataTransactionBlockSnapshot, SharedVoxelDataTransactionOperation,
 };
 use crate::storage::{
-    BlockLocation, BlockToSave, SharedVoxelData, SharedVoxelDataMutationError, VoxelBuffer,
-    VoxelData, VoxelDataBlock, VoxelDataKeyRevision, VoxelDataLodResizeError,
+    BlockLocation, BlockToSave, SharedVoxelData, SharedVoxelDataMutationError, VoxelAreaEditor,
+    VoxelBuffer, VoxelData, VoxelDataBlock, VoxelDataKeyRevision, VoxelDataLodResizeError,
 };
 use crate::streams::flush_voxel_stream_task::FlushVoxelStreamTask;
 use crate::streams::save_block_data_task::{
@@ -524,6 +524,14 @@ pub enum VariableLodCoverageHoldError {
 pub struct VoxelEditOutcome {
     pub edited_block: BlockLocation,
     pub block_revision: u64,
+    pub affected_mesh_blocks: Vec<MeshBlockLocation>,
+}
+
+/// Exact effects published by one checked area edit. The edited blocks are
+/// level-0 blocks, each with the revision it took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaEditOutcome {
+    pub edited_blocks: Vec<(BlockLocation, u64)>,
     pub affected_mesh_blocks: Vec<MeshBlockLocation>,
 }
 
@@ -2587,8 +2595,7 @@ struct PreparedVariableRemovalSave {
 
 struct PreparedVoxelEditPublication {
     data_transaction: PreparedSharedVoxelDataTransaction,
-    edited_block: BlockLocation,
-    block_revision: u64,
+    edited_blocks: Vec<(BlockLocation, u64)>,
     inserted_data_residencies: Vec<(BlockLocation, DataResidencyRefs)>,
     loading_generations_to_retire: Vec<(BlockLocation, u64)>,
     pending_load_queue_replacements: Vec<Option<Vec<Vector3i>>>,
@@ -3389,7 +3396,69 @@ impl VoxelTerrainCore {
             );
         }
 
-        self.commit_prepared_voxel_edit(publication).map(Some)
+        let outcome = self.commit_prepared_area_edit(publication)?;
+        let Some((edited_block, block_revision)) = outcome.edited_blocks.into_iter().next() else {
+            // A publication always carries the one block of its edit.
+            return Err(VoxelTerrainRuntimeError::CoordinateOverflow);
+        };
+        Ok(Some(VoxelEditOutcome {
+            edited_block,
+            block_revision,
+            affected_mesh_blocks: outcome.affected_mesh_blocks,
+        }))
+    }
+
+    /// Prepares and publishes one area edit, its complete storage LOD
+    /// cascade, and every viewed mesh invalidation as one transaction.
+    ///
+    /// Each affected block is copied once per level however many of its voxels
+    /// change, so brushes and pastes should go through this rather than one
+    /// [`try_edit_voxel`] per voxel. [`AreaEditOutcome::edited_blocks`] lists
+    /// the level-0 blocks `editor` changed.
+    pub fn try_edit_voxels(
+        &mut self,
+        area: &Box3i,
+        editor: &mut dyn VoxelAreaEditor,
+    ) -> Result<Option<AreaEditOutcome>, VoxelTerrainRuntimeError> {
+        if self.shutdown_epoch.is_some() {
+            return Err(VoxelTerrainRuntimeError::ShutdownRetryPending);
+        }
+        let Some(prepared_edit) = self
+            .data
+            .prepare_box_edit(*area, editor)
+            .map_err(map_voxel_edit_storage_error)?
+        else {
+            return Ok(None);
+        };
+
+        #[cfg(test)]
+        if let Some((conflicting_value, conflicting_position, conflicting_channel)) =
+            self.edit_after_prepare_voxel_for_test.take()
+        {
+            let _ = self.data.try_edit_voxel_checked(
+                conflicting_value,
+                conflicting_position,
+                conflicting_channel,
+            );
+        }
+
+        // Meshes are invalidated around the blocks that changed, which can be
+        // narrower than the requested area.
+        let mut minimum = Vector3i::splat(i32::MAX);
+        let mut maximum = Vector3i::splat(i32::MIN);
+        for (location, _) in prepared_edit.edited_blocks() {
+            minimum = minimum.min(location.position);
+            maximum = maximum.max(location.position);
+        }
+        let (mesh_voxel_min, mesh_voxel_max) =
+            block_range_to_voxel_range(minimum, maximum, self.data.block_size_po2())?;
+
+        let Some(publication) =
+            self.prepare_area_edit_publication(prepared_edit, mesh_voxel_min, mesh_voxel_max)?
+        else {
+            return Ok(None);
+        };
+        self.commit_prepared_area_edit(publication).map(Some)
     }
 
     fn prepare_voxel_edit_publication(
@@ -3398,15 +3467,40 @@ impl VoxelTerrainCore {
         position: Vector3i,
         channel_index: usize,
     ) -> Result<Option<PreparedVoxelEditPublication>, VoxelTerrainRuntimeError> {
-        let Some(mut prepared_edit) = self
+        if channel_index >= crate::storage::voxel_buffer::MAX_CHANNELS {
+            return Err(VoxelTerrainRuntimeError::InvalidVoxelChannel { channel_index });
+        }
+        let mut write = |voxels: &mut VoxelBuffer, origin_in_voxels: Vector3i| {
+            let local_position = position - origin_in_voxels;
+            voxels.set_voxel(
+                value,
+                local_position.x,
+                local_position.y,
+                local_position.z,
+                channel_index,
+            );
+            true
+        };
+        let Some(prepared_edit) = self
             .data
-            .prepare_voxel_edit(value, position, channel_index)
+            .prepare_box_edit(Box3i::new(position, Vector3i::splat(1)), &mut write)
             .map_err(map_voxel_edit_storage_error)?
         else {
             return Ok(None);
         };
-        let edited_block = prepared_edit.edited_block();
-        let block_revision = prepared_edit.block_revision();
+        self.prepare_area_edit_publication(prepared_edit, position, position)
+    }
+
+    /// Publishes a prepared area edit: mesh state, residency bookkeeping and
+    /// the storage transaction are all staged before anything becomes visible.
+    /// Meshes are invalidated around the voxel range
+    /// `[mesh_voxel_min, mesh_voxel_max]`.
+    fn prepare_area_edit_publication(
+        &mut self,
+        mut prepared_edit: PreparedSharedVoxelDataBoxEdit,
+        mesh_voxel_min: Vector3i,
+        mesh_voxel_max: Vector3i,
+    ) -> Result<Option<PreparedVoxelEditPublication>, VoxelTerrainRuntimeError> {
         let mut inserted_data_locations = Vec::new();
         inserted_data_locations
             .try_reserve_exact(prepared_edit.inserted_locations().len())
@@ -3512,7 +3606,8 @@ impl VoxelTerrainCore {
         let mut next_mesh_revision = self.next_mesh_revision;
         for (lod_index, queue_additions) in queue_additions.iter_mut().enumerate() {
             let (minimum, maximum, candidate_count) = checked_edit_mesh_block_bounds(
-                position,
+                mesh_voxel_min,
+                mesh_voxel_max,
                 mesher.minimum_padding(),
                 mesher.maximum_padding(),
                 self.data_block_size(),
@@ -3610,10 +3705,10 @@ impl VoxelTerrainCore {
             .try_reserve_exact(mesh_updates.len())
             .map_err(|_| VoxelTerrainRuntimeError::CapacityReservationFailed)?;
 
+        let edited_blocks = prepared_edit.take_edited_blocks();
         Ok(Some(PreparedVoxelEditPublication {
             data_transaction: prepared_edit.into_transaction(),
-            edited_block,
-            block_revision,
+            edited_blocks,
             inserted_data_residencies,
             loading_generations_to_retire,
             pending_load_queue_replacements,
@@ -3629,18 +3724,17 @@ impl VoxelTerrainCore {
         }))
     }
 
-    fn commit_prepared_voxel_edit(
+    fn commit_prepared_area_edit(
         &mut self,
         publication: PreparedVoxelEditPublication,
-    ) -> Result<VoxelEditOutcome, VoxelTerrainRuntimeError> {
+    ) -> Result<AreaEditOutcome, VoxelTerrainRuntimeError> {
         #[cfg(test)]
         if let Some(pause) = &self.fixed_commit_pause_for_test {
             pause.commit_marker.store(false, Ordering::SeqCst);
         }
         let PreparedVoxelEditPublication {
             mut data_transaction,
-            edited_block,
-            block_revision,
+            edited_blocks,
             inserted_data_residencies,
             loading_generations_to_retire,
             mut pending_load_queue_replacements,
@@ -3713,9 +3807,8 @@ impl VoxelTerrainCore {
             pause.pause_if_target(FixedCommitPausePhase::AfterTerrainPublishBeforeFenceFinish);
         }
         let storage_outcome = fence.finish();
-        let outcome = VoxelEditOutcome {
-            edited_block,
-            block_revision,
+        let outcome = AreaEditOutcome {
+            edited_blocks,
             affected_mesh_blocks,
         };
         drop((
@@ -15927,8 +16020,37 @@ fn floor_div_vec(v: Vector3i, b: i32) -> Vector3i {
     Vector3i::new(v.x.div_euclid(b), v.y.div_euclid(b), v.z.div_euclid(b))
 }
 
+/// Block range, at `lod_index`, of the meshes an edit of the voxel range
+/// `[minimum_position, maximum_position]` can change, given how far the
+/// mesher reads before and after a block. Also returns how many blocks that
+/// range holds.
+/// Voxel range covered by the level-0 blocks at block positions
+/// `[minimum, maximum]`, both inclusive.
+fn block_range_to_voxel_range(
+    minimum: Vector3i,
+    maximum: Vector3i,
+    block_size_po2: u8,
+) -> Result<(Vector3i, Vector3i), VoxelTerrainRuntimeError> {
+    let shift = u32::from(block_size_po2);
+    let overflow = || VoxelTerrainRuntimeError::CoordinateOverflow;
+    let axis = |minimum: i32, maximum: i32| -> Result<(i32, i32), VoxelTerrainRuntimeError> {
+        let first_voxel = i64::from(minimum) << shift;
+        let after_last = (i64::from(maximum).checked_add(1).ok_or_else(overflow)?) << shift;
+        let last_voxel = after_last.checked_sub(1).ok_or_else(overflow)?;
+        Ok((
+            i32::try_from(first_voxel).map_err(|_| overflow())?,
+            i32::try_from(last_voxel).map_err(|_| overflow())?,
+        ))
+    };
+    let (x0, x1) = axis(minimum.x, maximum.x)?;
+    let (y0, y1) = axis(minimum.y, maximum.y)?;
+    let (z0, z1) = axis(minimum.z, maximum.z)?;
+    Ok((Vector3i::new(x0, y0, z0), Vector3i::new(x1, y1, z1)))
+}
+
 fn checked_edit_mesh_block_bounds(
-    position: Vector3i,
+    minimum_position: Vector3i,
+    maximum_position: Vector3i,
     minimum_padding: u32,
     maximum_padding: u32,
     data_block_size: i32,
@@ -15949,9 +16071,9 @@ fn checked_edit_mesh_block_bounds(
     let maximum_padding = i64::from(maximum_padding)
         .checked_mul(lod_scale)
         .ok_or(VoxelTerrainRuntimeError::CoordinateOverflow)?;
-    let axis = |coordinate: i32| {
-        let minimum_voxel = i64::from(coordinate).checked_sub(maximum_padding)?;
-        let maximum_voxel = i64::from(coordinate).checked_add(minimum_padding)?;
+    let axis = |minimum_coordinate: i32, maximum_coordinate: i32| {
+        let minimum_voxel = i64::from(minimum_coordinate).checked_sub(maximum_padding)?;
+        let maximum_voxel = i64::from(maximum_coordinate).checked_add(minimum_padding)?;
         let minimum_block = minimum_voxel.div_euclid(stride);
         let maximum_block = maximum_voxel.div_euclid(stride);
         Some((
@@ -15959,12 +16081,12 @@ fn checked_edit_mesh_block_bounds(
             i32::try_from(maximum_block).ok()?,
         ))
     };
-    let (minimum_x, maximum_x) =
-        axis(position.x).ok_or(VoxelTerrainRuntimeError::CoordinateOverflow)?;
-    let (minimum_y, maximum_y) =
-        axis(position.y).ok_or(VoxelTerrainRuntimeError::CoordinateOverflow)?;
-    let (minimum_z, maximum_z) =
-        axis(position.z).ok_or(VoxelTerrainRuntimeError::CoordinateOverflow)?;
+    let (minimum_x, maximum_x) = axis(minimum_position.x, maximum_position.x)
+        .ok_or(VoxelTerrainRuntimeError::CoordinateOverflow)?;
+    let (minimum_y, maximum_y) = axis(minimum_position.y, maximum_position.y)
+        .ok_or(VoxelTerrainRuntimeError::CoordinateOverflow)?;
+    let (minimum_z, maximum_z) = axis(minimum_position.z, maximum_position.z)
+        .ok_or(VoxelTerrainRuntimeError::CoordinateOverflow)?;
     let axis_count = |minimum: i32, maximum: i32| {
         i64::from(maximum)
             .checked_sub(i64::from(minimum))?

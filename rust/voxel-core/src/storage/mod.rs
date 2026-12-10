@@ -21,6 +21,8 @@ pub use buffer::{DenseVoxelBuffer, VoxelBufferRead};
 pub use depth::ChannelDepth;
 pub use metadata_value::MetadataValue;
 pub use voxel_buffer::{Allocator, Channel, ChannelData, ChannelId, Compression, VoxelBuffer};
+/// Editor contract of [`crate::terrain::VoxelTerrainCore::try_edit_voxels`].
+pub use voxel_data::VoxelAreaEditor;
 pub use voxel_data::{
     BlockLocation, BlockToSave, SharedVoxelData, SharedVoxelDataLodReadGuard,
     SharedVoxelDataMutationError, SharedVoxelGenerator, SharedVoxelStream, VoxelData,
