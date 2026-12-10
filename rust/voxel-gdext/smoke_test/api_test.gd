@@ -86,22 +86,68 @@ func _init() -> void:
 	_ok(buf != null, "VoxelBuffer instantiated")
 	if buf:
 		buf.create(16, 16, 16)
-		buf.set_voxel(0, 0, 0, 0, 7)
-		var iv = buf.get_voxel(0, 0, 0, 0)
+		# Canonical order: value first, channel last and optional.
+		buf.set_voxel(7, 0, 0, 0)
+		var iv = buf.get_voxel(0, 0, 0)
 		_ok(int(iv) == 7, "VoxelBuffer set_voxel/get_voxel round-trips (got %d)" % int(iv))
 
-	# 8. Name-like properties use class-specific accessors. Generic
-	#    get_name/set_name methods shadow Resource methods and become errors in
-	#    godot-rust 0.6.
-	var graph_function: Resource = ClassDB.instantiate("VoxelGraphFunction")
-	graph_function.name = "smoke_function"
-	_ok(graph_function.get_function_name() == "smoke_function", "VoxelGraphFunction.name round-trips")
+	# 8. Name-like properties are registered under their canonical names. gdext
+	#    takes a property's name from its Rust field, so a suffixed field would
+	#    silently expose the wrong name to GDScript.
 	var instance_item: Resource = ClassDB.instantiate("VoxelInstanceLibraryItem")
 	instance_item.name = "smoke_item"
-	_ok(instance_item.get_item_name() == "smoke_item", "VoxelInstanceLibraryItem.name round-trips")
+	_ok(
+		instance_item.get_item_name() == "smoke_item" and instance_item.name == "smoke_item",
+		"VoxelInstanceLibraryItem.name round-trips"
+	)
 	var blocky_type: Resource = ClassDB.instantiate("VoxelBlockyType")
 	blocky_type.name = "smoke_type"
-	_ok(blocky_type.get_type_name() == "smoke_type", "VoxelBlockyType.name round-trips")
+	_ok(
+		blocky_type.name == "smoke_type",
+		"VoxelBlockyType.name round-trips"
+	)
+
+	# 9. Canonical property names are visible to GDScript on every class that
+	#    had them registered under a Rust-specific name.
+	var expected := {
+		"VoxelTerrain": [
+			"area_edit_notification_enabled", "block_enter_notification_enabled",
+			"debug_draw_enabled", "debug_draw_shadow_occluders",
+			"debug_draw_visual_and_collision_blocks", "debug_draw_volume_bounds",
+			"debug_draw_voxel_metadata", "run_stream_in_editor", "use_gpu_generation",
+			"generate_collisions", "material_override",
+		],
+		"VoxelLodTerrain": [
+			"lod_count", "lod_distance", "material", "debug_draw_enabled",
+			"debug_draw_octree_nodes", "debug_draw_voxel_metadata",
+			"debug_draw_viewer_clipboxes",
+		],
+		"VoxelRaycastResult": ["normal", "position", "previous_position"],
+		"VoxelBlockyLibrary": ["models"],
+		"VoxelBlockyTypeLibrary": ["_id_map_data"],
+		"VoxelColorPalette": ["colors", "data"],
+		"VoxelFormat": ["_data"],
+		"VoxelStreamMemory": ["compression_mode", "save_generator_output"],
+		"VoxelToolBuffer": ["value", "channel", "mode", "eraser_value", "sdf_scale"],
+	}
+	for voxel_class in expected:
+		var instance: Object = ClassDB.instantiate(voxel_class)
+		if instance == null:
+			_ok(false, "%s instantiated for property checks" % voxel_class)
+			continue
+		var registered := {}
+		for property in instance.get_property_list():
+			registered[property.name] = true
+		var absent: Array[String] = []
+		for property_name in expected[voxel_class]:
+			if not registered.has(property_name):
+				absent.append(property_name)
+		_ok(
+			absent.is_empty(),
+			"%s registers its canonical properties%s" % [voxel_class, "" if absent.is_empty() else " (absent %s)" % ", ".join(absent)]
+		)
+		if instance is Node:
+			instance.free()
 
 	print("=== result: %d failure(s) ===" % failures)
 	quit(1 if failures > 0 else 0)

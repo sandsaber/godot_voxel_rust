@@ -16,6 +16,7 @@ mod resources2;
 mod resources3;
 mod streams;
 mod terrain;
+mod variant_codec;
 mod voxel_buffer;
 mod voxel_tool;
 

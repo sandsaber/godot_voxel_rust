@@ -39,6 +39,16 @@ pub struct VoxelStreamMemory {
     /// The pinned GDScript-facing `artificial_save_latency_usec` property.
     #[var(get = get_artificial_save_latency_usec, set = set_artificial_save_latency_usec)]
     artificial_save_latency_usec: PhantomVar<i32>,
+    /// Inherited `compression_mode` (backing field): 0 None, 1 Lz4Be, 2 Lz4.
+    compression_mode_value: i32,
+    /// Inherited `save_generator_output` (backing field).
+    save_generator_output_value: bool,
+    /// The inherited GDScript-facing `compression_mode` property.
+    #[var(get = get_compression_mode, set = set_compression_mode)]
+    compression_mode: PhantomVar<i32>,
+    /// The inherited GDScript-facing `save_generator_output` property.
+    #[var(get = get_save_generator_output, set = set_save_generator_output)]
+    save_generator_output: PhantomVar<bool>,
 }
 
 #[godot_api]
@@ -49,12 +59,45 @@ impl IResource for VoxelStreamMemory {
             handle: MemoryStreamHandle::default(),
             artificial_save_latency_usec_value: 0,
             artificial_save_latency_usec: PhantomVar::default(),
+            compression_mode_value: 1,
+            save_generator_output_value: false,
+            compression_mode: PhantomVar::default(),
+            save_generator_output: PhantomVar::default(),
         }
     }
 }
 
 #[godot_api]
 impl VoxelStreamMemory {
+    /// Compression algorithm used when saving blocks (0=None, 1=Lz4Be,
+    /// 2=Lz4). Inherited from `VoxelStream`.
+    #[func]
+    fn get_compression_mode(&self) -> i32 {
+        self.compression_mode_value
+    }
+
+    #[func]
+    fn set_compression_mode(&mut self, mode: i32) {
+        if !(0..=2).contains(&mode) {
+            godot_error!(
+                "VoxelStreamMemory.set_compression_mode: mode must be one of 0 (None), 1 (Lz4Be), 2 (Lz4)"
+            );
+            return;
+        }
+        self.compression_mode_value = mode;
+    }
+
+    /// Whether generator output is persisted on save, not only modified
+    /// blocks. Inherited from `VoxelStream`.
+    #[func]
+    fn get_save_generator_output(&self) -> bool {
+        self.save_generator_output_value
+    }
+
+    #[func]
+    fn set_save_generator_output(&mut self, enabled: bool) {
+        self.save_generator_output_value = enabled;
+    }
     #[func]
     fn get_block_count(&self) -> i32 {
         i32::try_from(self.handle.block_count()).unwrap_or(i32::MAX)
@@ -153,6 +196,16 @@ pub struct VoxelStreamRegionFiles {
     /// The pinned GDScript-facing `sector_size` property.
     #[var(get = get_sector_size, set = set_sector_size)]
     sector_size: PhantomVar<i32>,
+    /// Inherited `compression_mode` (backing field): 0 None, 1 Lz4Be, 2 Lz4.
+    compression_mode_value: i32,
+    /// Inherited `save_generator_output` (backing field).
+    save_generator_output_value: bool,
+    /// The inherited GDScript-facing `compression_mode` property.
+    #[var(get = get_compression_mode, set = set_compression_mode)]
+    compression_mode: PhantomVar<i32>,
+    /// The inherited GDScript-facing `save_generator_output` property.
+    #[var(get = get_save_generator_output, set = set_save_generator_output)]
+    save_generator_output: PhantomVar<bool>,
 }
 
 #[godot_api]
@@ -167,12 +220,45 @@ impl IResource for VoxelStreamRegionFiles {
             block_size_po2: PhantomVar::default(),
             region_size_po2: PhantomVar::default(),
             sector_size: PhantomVar::default(),
+            compression_mode_value: 1,
+            save_generator_output_value: false,
+            compression_mode: PhantomVar::default(),
+            save_generator_output: PhantomVar::default(),
         }
     }
 }
 
 #[godot_api]
 impl VoxelStreamRegionFiles {
+    /// Compression algorithm used when saving blocks (0=None, 1=Lz4Be,
+    /// 2=Lz4). Inherited from `VoxelStream`.
+    #[func]
+    fn get_compression_mode(&self) -> i32 {
+        self.compression_mode_value
+    }
+
+    #[func]
+    fn set_compression_mode(&mut self, mode: i32) {
+        if !(0..=2).contains(&mode) {
+            godot_error!(
+                "VoxelStreamRegionFiles.set_compression_mode: mode must be one of 0 (None), 1 (Lz4Be), 2 (Lz4)"
+            );
+            return;
+        }
+        self.compression_mode_value = mode;
+    }
+
+    /// Whether generator output is persisted on save, not only modified
+    /// blocks. Inherited from `VoxelStream`.
+    #[func]
+    fn get_save_generator_output(&self) -> bool {
+        self.save_generator_output_value
+    }
+
+    #[func]
+    fn set_save_generator_output(&mut self, enabled: bool) {
+        self.save_generator_output_value = enabled;
+    }
     /// Build a voxel-core `Arc<dyn VoxelStream>` from this resource.
     /// Creates region files lazily in the configured directory.
     pub(crate) fn core_stream(&self) -> Arc<dyn VoxelStream> {

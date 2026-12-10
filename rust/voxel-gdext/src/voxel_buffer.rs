@@ -3,10 +3,13 @@
 //! `VoxelBufferGD` exposes a VoxelBuffer as a Godot RefCounted.
 //! `VoxelInstancerGD` is a Node3D for scatter-based instance placement.
 
+use godot::classes::image::Format as ImageFormat;
+use godot::classes::Image;
 use godot::prelude::*;
+use voxel_core::edition::voxel_tool::SdfRayHit;
 use voxel_core::instancing::scatter::{InstanceGenerator, RandomScatterGenerator};
 use voxel_core::instancing::{InstanceLibrary, ScatterConfig};
-use voxel_core::math::{Vector3f, Vector3i};
+use voxel_core::math::{Box3i, Vector3f, Vector3i};
 use voxel_core::storage::{VoxelBuffer, VoxelFormat};
 
 pub(crate) const MAX_SCRIPT_ITEMS: usize = 65_536;
@@ -273,8 +276,8 @@ impl VoxelBufferGD {
     const MAX_SIZE: i64 = 65535;
 
     #[func]
-    fn create(&mut self, size_x: i32, size_y: i32, size_z: i32) {
-        let Ok(size) = validate_buffer_size(size_x, size_y, size_z) else {
+    fn create(&mut self, sx: i32, sy: i32, sz: i32) {
+        let Ok(size) = validate_buffer_size(sx, sy, sz) else {
             godot_error!("VoxelBuffer.create: invalid buffer size");
             return;
         };
@@ -283,7 +286,7 @@ impl VoxelBufferGD {
     }
 
     #[func]
-    fn set_voxel(&mut self, x: i32, y: i32, z: i32, channel: i32, value: i64) {
+    fn set_voxel(&mut self, value: i64, x: i32, y: i32, z: i32, #[opt(default = 0)] channel: i32) {
         let Ok(channel) = validate_channel(channel) else {
             godot_error!("VoxelBuffer.set_voxel: invalid channel");
             return;
@@ -301,7 +304,7 @@ impl VoxelBufferGD {
     }
 
     #[func]
-    fn get_voxel(&self, x: i32, y: i32, z: i32, channel: i32) -> i64 {
+    fn get_voxel(&self, x: i32, y: i32, z: i32, #[opt(default = 0)] channel: i32) -> i64 {
         let Ok(channel) = validate_channel(channel) else {
             godot_error!("VoxelBuffer.get_voxel: invalid channel");
             return 0;
@@ -380,20 +383,29 @@ impl VoxelBufferGD {
     /// Returns the raw integer voxel at `position` from the given channel.
     /// Matches the C++ `get_voxel_v(Vector3i, channel)` overload.
     #[func]
-    fn get_voxel_v(&self, position: godot::builtin::Vector3i, channel: i32) -> i64 {
+    fn get_voxel_v(
+        &self,
+        position: godot::builtin::Vector3i,
+        #[opt(default = 0)] channel: i32,
+    ) -> i64 {
         self.get_voxel(position.x, position.y, position.z, channel)
     }
 
     /// Sets the raw integer voxel at `position` in the given channel.
     /// Matches the C++ `set_voxel_v(value, Vector3i, channel)` overload.
     #[func]
-    fn set_voxel_v(&mut self, value: i64, position: godot::builtin::Vector3i, channel: i32) {
-        self.set_voxel(position.x, position.y, position.z, channel, value);
+    fn set_voxel_v(
+        &mut self,
+        value: i64,
+        position: godot::builtin::Vector3i,
+        #[opt(default = 0)] channel: i32,
+    ) {
+        self.set_voxel(value, position.x, position.y, position.z, channel);
     }
 
     /// Returns the float-interpreted voxel value at the given position.
     #[func]
-    fn get_voxel_f(&self, x: i32, y: i32, z: i32, channel: i32) -> f32 {
+    fn get_voxel_f(&self, x: i32, y: i32, z: i32, #[opt(default = 0)] channel: i32) -> f32 {
         let Ok(channel) = validate_channel(channel) else {
             godot_error!("VoxelBuffer.get_voxel_f: invalid channel");
             return 0.0;
@@ -408,7 +420,14 @@ impl VoxelBufferGD {
 
     /// Sets the voxel value at the given position from a float.
     #[func]
-    fn set_voxel_f(&mut self, value: f32, x: i32, y: i32, z: i32, channel: i32) {
+    fn set_voxel_f(
+        &mut self,
+        value: f32,
+        x: i32,
+        y: i32,
+        z: i32,
+        #[opt(default = 0)] channel: i32,
+    ) {
         let Ok(channel) = validate_channel(channel) else {
             godot_error!("VoxelBuffer.set_voxel_f: invalid channel");
             return;
@@ -693,8 +712,8 @@ impl VoxelBufferGD {
     /// mismatch or invalid channel. Matches the C++
     /// `set_channel_from_byte_array(channel, source)` overload.
     #[func]
-    fn set_channel_from_byte_array(&mut self, channel: i32, source: PackedByteArray) -> bool {
-        let Ok(channel) = validate_channel(channel) else {
+    fn set_channel_from_byte_array(&mut self, channel_index: i32, data: PackedByteArray) -> bool {
+        let Ok(channel) = validate_channel(channel_index) else {
             godot_error!("VoxelBuffer.set_channel_from_byte_array: invalid channel");
             return false;
         };
@@ -702,7 +721,7 @@ impl VoxelBufferGD {
         let volume = (size.x as usize) * (size.y as usize) * (size.z as usize);
         let depth = self.buffer.channel_depth(channel);
         let needed = volume * depth.byte_size();
-        let src = source.as_slice();
+        let src = data.as_slice();
         if src.len() < needed {
             godot_error!(
                 "VoxelBuffer.set_channel_from_byte_array: source is too small ({} < {})",
@@ -717,139 +736,247 @@ impl VoxelBufferGD {
         true
     }
 
-    /// Returns a `VoxelTool` for editing this buffer. The voxel-core does not
-    /// expose a scriptable VoxelTool yet, so this is a stub that logs and
-    /// returns null. Matches the C++ `get_voxel_tool()` overload.
+    /// Returns a `VoxelToolBuffer` editing this buffer resource in place.
     #[func]
-    fn get_voxel_tool(&mut self) -> Variant {
-        let _ = &mut self.buffer;
-        godot_error!("VoxelBuffer.get_voxel_tool: not implemented in this port");
-        Variant::nil()
+    fn get_voxel_tool(&self) -> Gd<crate::voxel_tool::VoxelToolBufferGD> {
+        crate::voxel_tool::VoxelToolBufferGD::new_for_buffer(self.to_gd())
     }
 
-    // ---- Block metadata (C++ `VoxelBuffer::set_block_metadata` family) ----
-    // The voxel-core port does not model block metadata yet, so these are
-    // no-op stubs that log once. They keep the GDScript API surface intact.
+    // ---- Metadata (C++ `VoxelBuffer::set_block_metadata` family) ----
+    //
+    // Values are Variants the binding converts into `MetadataValue` blobs
+    // (`voxel_core::storage`, via `crate::variant_codec`). Objects, callables
+    // and signals cannot be stored as metadata. The blobs stay in memory:
+    // streams do not save metadata yet.
 
-    /// Sets opaque block metadata. Stubbed (voxel-core has no metadata yet).
+    /// Value describing the whole buffer. `null` removes it. Non-data values
+    /// (objects, callables) are rejected.
     #[func]
-    fn set_block_metadata(&mut self, _metadata: Variant) {
-        godot_error!("VoxelBuffer.set_block_metadata: not implemented in this port");
+    fn set_block_metadata(&mut self, meta: Variant) {
+        match Self::metadata_blob(&meta) {
+            Some(value) => self.buffer.set_block_metadata(value),
+            None => godot_error!(
+                "VoxelBuffer.set_block_metadata: metadata must be a data value, not an object or callable"
+            ),
+        }
     }
 
-    /// Returns opaque block metadata. Stubbed (voxel-core has no metadata yet).
     #[func]
     fn get_block_metadata(&self) -> Variant {
-        godot_error!("VoxelBuffer.get_block_metadata: not implemented in this port");
-        Variant::nil()
+        self.buffer
+            .block_metadata()
+            .map(crate::variant_codec::decode_variant)
+            .unwrap_or(None)
+            .unwrap_or_else(Variant::nil)
     }
 
-    // ---- Per-voxel metadata (C++ `VoxelBuffer::set_voxel_metadata` family) ----
-
-    /// Sets the metadata entry for a single voxel. Stubbed.
+    /// Attach `value` to the voxel at `pos`; `null` removes it.
     #[func]
-    fn set_voxel_metadata(&mut self, _position: godot::builtin::Vector3i, _metadata: Variant) {
-        godot_error!("VoxelBuffer.set_voxel_metadata: not implemented in this port");
+    fn set_voxel_metadata(&mut self, pos: godot::builtin::Vector3i, value: Variant) {
+        let position = Vector3i::new(pos.x, pos.y, pos.z);
+        match Self::metadata_blob(&value) {
+            Some(value) => {
+                if !self.buffer.set_voxel_metadata(position, value) {
+                    godot_error!("VoxelBuffer.set_voxel_metadata: position is outside the buffer");
+                }
+            }
+            None => godot_error!(
+                "VoxelBuffer.set_voxel_metadata: metadata must be a data value, not an object or callable"
+            ),
+        }
     }
 
-    /// Returns the metadata entry for a single voxel. Stubbed.
     #[func]
-    fn get_voxel_metadata(&self, _position: godot::builtin::Vector3i) -> Variant {
-        godot_error!("VoxelBuffer.get_voxel_metadata: not implemented in this port");
-        Variant::nil()
+    fn get_voxel_metadata(&self, position: godot::builtin::Vector3i) -> Variant {
+        self.buffer
+            .get_voxel_metadata(Vector3i::new(position.x, position.y, position.z))
+            .map(crate::variant_codec::decode_variant)
+            .unwrap_or(None)
+            .unwrap_or_else(Variant::nil)
     }
 
-    /// Clears the metadata entry for a single voxel. Stubbed.
+    /// Remove the value attached to every voxel. The block value is kept;
+    /// to remove one voxel's value pass `null` to `set_voxel_metadata`.
     #[func]
-    fn clear_voxel_metadata(&mut self, _position: godot::builtin::Vector3i) {
-        godot_error!("VoxelBuffer.clear_voxel_metadata: not implemented in this port");
+    fn clear_voxel_metadata(&mut self) {
+        self.buffer.clear_voxel_metadata();
     }
 
-    /// Returns the next voxel position carrying metadata, or
-    /// `(0,0,0)` if there is none (stubbed — always reports empty). Matches
-    /// the C++ `for_each_voxel_metadata_in_area` iterator pattern by
-    /// returning zero positions in this port.
+    /// Remove the values attached to every voxel within `min_pos..max_pos`
+    /// (inclusive).
     #[func]
-    fn next_voxel_metadata_pos_in_area(
-        &self,
-        _min: godot::builtin::Vector3i,
-        _max: godot::builtin::Vector3i,
-        _start: godot::builtin::Vector3i,
-    ) -> godot::builtin::Vector3i {
-        godot::builtin::Vector3i::ZERO
+    fn clear_voxel_metadata_in_area(
+        &mut self,
+        min_pos: godot::builtin::Vector3i,
+        max_pos: godot::builtin::Vector3i,
+    ) {
+        let (mut min, mut max) = (
+            Vector3i::new(min_pos.x, min_pos.y, min_pos.z),
+            Vector3i::new(max_pos.x, max_pos.y, max_pos.z),
+        );
+        Vector3i::sort_min_max(&mut min, &mut max);
+        self.buffer
+            .clear_voxel_metadata_in_area(&Box3i::from_min_max(min, max + Vector3i::splat(1)));
     }
 
-    /// Iterate every voxel metadata entry in an area, invoking `callback`
-    /// with `(position, metadata)`. Stubbed (voxel-core has no metadata yet).
+    /// Adopt the values of `src_buffer` within `src_min_pos..src_max_pos`
+    /// (inclusive), moved so `src_min_pos` lands on `dst_min_pos`.
+    #[func]
+    fn copy_voxel_metadata_in_area(
+        &mut self,
+        src_buffer: Gd<VoxelBufferGD>,
+        src_min_pos: godot::builtin::Vector3i,
+        src_max_pos: godot::builtin::Vector3i,
+        dst_min_pos: godot::builtin::Vector3i,
+    ) {
+        let (mut min, mut max) = (
+            Vector3i::new(src_min_pos.x, src_min_pos.y, src_min_pos.z),
+            Vector3i::new(src_max_pos.x, src_max_pos.y, src_max_pos.z),
+        );
+        Vector3i::sort_min_max(&mut min, &mut max);
+        let dst_origin = Vector3i::new(dst_min_pos.x, dst_min_pos.y, dst_min_pos.z) - min;
+        let src = src_buffer.bind().core_buffer().copy_to_owned();
+        self.buffer.copy_voxel_metadata_in_area(
+            &src,
+            Box3i::from_min_max(min, max + Vector3i::splat(1)),
+            dst_origin,
+        );
+    }
+
+    /// Call `callback(position: Vector3i, metadata: Variant)` for every voxel
+    /// carrying metadata within `min_pos..max_pos` (inclusive), in position
+    /// order. Editing metadata from the callback is not allowed.
     #[func]
     fn for_each_voxel_metadata_in_area(
         &mut self,
-        _min: godot::builtin::Vector3i,
-        _max: godot::builtin::Vector3i,
-        _callback: Callable,
+        callback: Callable,
+        min_pos: godot::builtin::Vector3i,
+        max_pos: godot::builtin::Vector3i,
     ) {
-        // No metadata storage in this port; the C++ overload iterates an
-        // internal map, but we have nothing to iterate. Stubbed to a no-op.
+        let (mut min, mut max) = (
+            Vector3i::new(min_pos.x, min_pos.y, min_pos.z),
+            Vector3i::new(max_pos.x, max_pos.y, max_pos.z),
+        );
+        Vector3i::sort_min_max(&mut min, &mut max);
+        let area = Box3i::from_min_max(min, max + Vector3i::splat(1));
+        let entries: Vec<(Vector3i, Vec<u8>)> = self
+            .buffer
+            .voxel_metadata_positions()
+            .into_iter()
+            .filter(|position| area.contains_point(*position))
+            .filter_map(|position| {
+                self.buffer
+                    .get_voxel_metadata(position)
+                    .map(|bytes| (position, bytes.to_vec()))
+            })
+            .collect();
+        Self::invoke_metadata_callback(&callback, entries);
     }
 
-    /// Iterate every voxel metadata entry in the whole buffer. Stubbed.
+    /// Call `callback(position: Vector3i, metadata: Variant)` for every voxel
+    /// carrying metadata, in position order.
     #[func]
-    fn for_each_voxel_metadata(&mut self, _callback: Callable) {
-        // No metadata storage in this port; stubbed to a no-op.
+    fn for_each_voxel_metadata(&mut self, callback: Callable) {
+        let entries: Vec<(Vector3i, Vec<u8>)> = self
+            .buffer
+            .voxel_metadata_positions()
+            .into_iter()
+            .filter_map(|position| {
+                self.buffer
+                    .get_voxel_metadata(position)
+                    .map(|bytes| (position, bytes.to_vec()))
+            })
+            .collect();
+        Self::invoke_metadata_callback(&callback, entries);
     }
 
     // ---- 3D texture helpers (C++ SDF-ZXY texture bridge) ----
 
-    /// Builds a 3D `ImageTexture` from the SDF channel laid out ZXY. Stubbed
-    /// because voxel-core does not bridge to Godot textures directly. Matches
-    /// the C++ `create_3d_texture_from_sdf_zxy` overload.
+    /// Build a `ImageTexture3D` from the SDF channel, one Z slice per layer in
+    /// ZXY layout. Only a 16-bit SDF channel in `FORMAT_R8` or `FORMAT_L8` is
+    /// supported (as upstream). Returns `null` otherwise.
     #[func]
-    fn create_3d_texture_from_sdf_zxy(&mut self, _texture: Gd<Object>, _channel: i32) -> bool {
-        godot_error!("VoxelBuffer.create_3d_texture_from_sdf_zxy: not implemented in this port");
-        false
+    fn create_3d_texture_from_sdf_zxy(
+        &mut self,
+        output_format: i32,
+    ) -> Option<Gd<godot::classes::ImageTexture3D>> {
+        let format = Self::texture_format(output_format)?;
+        let layers = self.sdf_texture_layers(format)?;
+        let size = self.buffer.size();
+        let mut texture = godot::classes::ImageTexture3D::new_gd();
+        let result = texture.create(format, size.y, size.x, size.z, false, &layers);
+        if result != godot::global::Error::OK {
+            godot_error!(
+                "VoxelBuffer.create_3d_texture_from_sdf_zxy: texture creation failed ({result:?})"
+            );
+            return None;
+        }
+        Some(texture)
     }
 
-    /// Refreshes a 3D `ImageTexture` from the SDF channel. Stubbed.
+    /// Replace the layers of `texture` with the current SDF channel. The
+    /// texture must have been created by [`Self::create_3d_texture_from_sdf_zxy`]
+    /// with the same buffer size and format.
     #[func]
-    fn update_3d_texture_from_sdf_zxy(&mut self, _texture: Gd<Object>, _channel: i32) -> bool {
-        godot_error!("VoxelBuffer.update_3d_texture_from_sdf_zxy: not implemented in this port");
-        false
+    fn update_3d_texture_from_sdf_zxy(
+        &mut self,
+        mut existing_texture: Gd<godot::classes::ImageTexture3D>,
+    ) {
+        let format = existing_texture.get_format();
+        let Some(layers) = self.sdf_texture_layers(format) else {
+            return;
+        };
+        existing_texture.update(&layers);
     }
 
-    /// Prints ASCII debug slices of the SDF channel along Y. The voxel-core
-    /// port does not implement a debug printer; this stub logs once.
+    /// One RGB image per height `y`, showing the SDF channel as blue
+    /// (negative) to orange (positive) shades. `scale` multiplies the SDF
+    /// before shading. Matches upstream `debug_print_sdf_y_slices`.
     #[func]
-    fn debug_print_sdf_y_slices(&self) {
-        godot_error!("VoxelBuffer.debug_print_sdf_y_slices: not implemented in this port");
+    fn debug_print_sdf_y_slices(&self, #[opt(default = 1.0)] scale: f32) -> Array<Gd<Image>> {
+        if !scale.is_finite() {
+            godot_error!("VoxelBuffer.debug_print_sdf_y_slices: scale must be finite");
+            return Array::new();
+        }
+        let size = self.buffer.size();
+        Array::from_iter((0..size.y).filter_map(|y| {
+            let pixels =
+                voxel_core::storage::image_export::sdf_y_slice_rgb8(&self.buffer, scale, y);
+            Image::create_from_data(
+                size.x,
+                size.z,
+                false,
+                ImageFormat::RGB8,
+                &PackedByteArray::from(pixels.as_slice()),
+            )
+        }))
     }
 
     // ---- Geometric transforms ----
 
     /// Mirror a channel along an axis (0=X, 1=Y, 2=Z).
     #[func]
-    fn mirror(&mut self, axis: i32, channel: i32) {
-        let ch = channel as usize;
-        if ch >= voxel_core::storage::voxel_buffer::MAX_CHANNELS {
-            godot_error!("VoxelBuffer.mirror: invalid channel");
+    fn mirror(&mut self, axis: i32) {
+        if !(0..3).contains(&axis) {
+            godot_error!("VoxelBuffer.mirror: axis must be 0, 1 or 2");
             return;
         }
-        self.buffer.mirror(ch, axis as usize);
+        self.buffer.mirror_all(axis as usize);
     }
 
     /// Rotate a channel 90° clockwise around an axis.
     #[func]
-    fn rotate_90(&mut self, axis: i32, channel: i32) {
-        let ch = channel as usize;
-        if ch >= voxel_core::storage::voxel_buffer::MAX_CHANNELS {
-            godot_error!("VoxelBuffer.rotate_90: invalid channel");
+    fn rotate_90(&mut self, axis: i32, turns: i32) {
+        if !(0..3).contains(&axis) {
+            godot_error!("VoxelBuffer.rotate_90: axis must be 0, 1 or 2");
             return;
         }
-        self.buffer.rotate_90(ch, axis as usize, true);
+        self.buffer.rotate_90_all(axis as usize, turns);
     }
 
     /// Re-encode channel values via a lookup table.
     #[func]
-    fn remap_values(&mut self, channel: i32, remap: PackedInt32Array) {
+    fn remap_values(&mut self, channel: i32, map: PackedInt32Array) {
         let ch = channel as usize;
         if ch >= voxel_core::storage::voxel_buffer::MAX_CHANNELS {
             godot_error!("VoxelBuffer.remap_values: invalid channel");
@@ -866,8 +993,8 @@ impl VoxelBufferGD {
                 (i / (size.x as usize * size.y as usize)) as i32,
                 ch,
             );
-            let idx = val.min(remap.len() as u64 - 1) as usize;
-            let mapped = remap.get(idx).unwrap_or(0).max(0) as u64;
+            let idx = val.min(map.len() as u64 - 1) as usize;
+            let mapped = map.get(idx).unwrap_or(0).max(0) as u64;
             data.set_voxel(
                 mapped,
                 (i % size.x as usize) as i32,
@@ -911,6 +1038,105 @@ impl VoxelBufferGD {
         };
         let bound = other_buf.bind();
         self.buffer.op_min_buffer_f(&bound.buffer, channel as usize);
+    }
+
+    /// `this = this + other`, voxel by voxel, reading both as floats.
+    #[func]
+    fn op_add_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+        self.buffer_op(other, channel, |buffer, other, channel| {
+            buffer.op_add_buffer_f(other, channel)
+        });
+    }
+
+    /// `this = this - other`, voxel by voxel, reading both as floats.
+    #[func]
+    fn op_sub_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+        self.buffer_op(other, channel, |buffer, other, channel| {
+            buffer.op_sub_buffer_f(other, channel)
+        });
+    }
+
+    /// `this = this * other`, voxel by voxel, reading both as floats.
+    #[func]
+    fn op_mul_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+        self.buffer_op(other, channel, |buffer, other, channel| {
+            buffer.op_mul_buffer_f(other, channel)
+        });
+    }
+
+    /// Element-wise minimum with `other`, reading both as floats.
+    #[func]
+    fn op_min_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+        self.buffer_op(other, channel, |buffer, other, channel| {
+            buffer.op_min_buffer_f(other, channel)
+        });
+    }
+
+    /// Element-wise maximum with `other`, reading both as floats.
+    #[func]
+    fn op_max_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+        self.buffer_op(other, channel, |buffer, other, channel| {
+            buffer.op_max_buffer_f(other, channel)
+        });
+    }
+
+    /// Multiplies every voxel of `channel` by `value`, read as a float.
+    #[func]
+    fn op_mul_value_f(&mut self, value: f32, channel: i32) {
+        let Ok(channel) = validate_channel(channel) else {
+            godot_error!("VoxelBuffer.op_mul_value_f: invalid channel");
+            return;
+        };
+        if !value.is_finite() {
+            godot_error!("VoxelBuffer.op_mul_value_f: value must be finite");
+            return;
+        }
+        self.buffer.op_mul_value_f(value, channel);
+    }
+
+    /// For every voxel, writes `value_if_less` into `dst_channel` when the
+    /// source buffer's `src_channel` (read as a float) is below `threshold`,
+    /// and `value_if_more` otherwise.
+    #[func]
+    #[allow(clippy::too_many_arguments)]
+    fn op_select_less_src_f_dst_i_values(
+        &mut self,
+        src: Gd<RefCounted>,
+        src_channel: i32,
+        threshold: f32,
+        value_if_less: i64,
+        value_if_more: i64,
+        dst_channel: i32,
+    ) {
+        let Ok(src_channel) = validate_channel(src_channel) else {
+            godot_error!("VoxelBuffer.op_select_less_src_f_dst_i_values: invalid source channel");
+            return;
+        };
+        let Ok(dst_channel) = validate_channel(dst_channel) else {
+            godot_error!(
+                "VoxelBuffer.op_select_less_src_f_dst_i_values: invalid destination channel"
+            );
+            return;
+        };
+        if !threshold.is_finite() {
+            godot_error!("VoxelBuffer.op_select_less_src_f_dst_i_values: threshold must be finite");
+            return;
+        }
+        let Ok(src_buffer) = src.try_cast::<Self>() else {
+            godot_error!(
+                "VoxelBuffer.op_select_less_src_f_dst_i_values: src must be a VoxelBuffer"
+            );
+            return;
+        };
+        let bound = src_buffer.bind();
+        self.buffer.op_select_less_src_f_dst_i_values(
+            &bound.buffer,
+            src_channel,
+            threshold,
+            value_if_less,
+            value_if_more,
+            dst_channel,
+        );
     }
 
     /// Paste another buffer's channels into this one at an offset.
@@ -1178,96 +1404,6 @@ impl VoxelInstancerGD {
 }
 
 // ---------------------------------------------------------------------------
-// VoxelToolTerrainGD — RefCounted terrain editing tool
-// ---------------------------------------------------------------------------
-
-/// A Godot `RefCounted` that wraps a reference to a [`VoxelTerrain`](crate::terrain::VoxelTerrain)
-/// for GDScript-callable terrain editing operations.
-#[derive(GodotClass)]
-#[class(base = RefCounted, tool, rename = VoxelToolTerrain)]
-pub struct VoxelToolTerrainGD {
-    base: Base<RefCounted>,
-    /// Weak reference to the terrain node path.
-    terrain_path: GString,
-}
-
-#[godot_api]
-impl IRefCounted for VoxelToolTerrainGD {
-    fn init(base: Base<RefCounted>) -> Self {
-        Self {
-            base,
-            terrain_path: "..".to_godot(),
-        }
-    }
-}
-
-#[godot_api]
-impl VoxelToolTerrainGD {
-    #[func]
-    fn set_terrain_path(&mut self, path: GString) {
-        self.terrain_path = path;
-    }
-
-    #[func]
-    fn get_terrain_path(&self) -> GString {
-        self.terrain_path.clone()
-    }
-
-    // -----------------------------------------------------------------
-    // Pinned VoxelToolTerrain methods
-    // (upstream 5828cbeb: VoxelToolTerrain.xml).
-    //
-    // The Rust binding wraps a terrain by node path and does not yet expose
-    // the live terrain data; these methods are faithful no-op stubs that
-    // round-trip the GDScript contract without panicking.
-    // -----------------------------------------------------------------
-
-    /// Operates on a hemisphere, where `flat_direction` points away from the
-    /// flat surface (like a normal). `smoothness` blends the flat part with
-    /// the rounded part (higher = softer edge). Matches upstream's pinned
-    /// `do_hemisphere`. Faithful stub: the live terrain edit is deferred.
-    #[func]
-    #[allow(clippy::too_many_arguments)]
-    fn do_hemisphere(
-        &mut self,
-        _center: Vector3,
-        _radius: f32,
-        _flat_direction: Vector3,
-        _smoothness: f32,
-    ) {
-        // TODO(port): route the hemisphere edit into the bound terrain.
-    }
-
-    /// Executes a function for each voxel holding metadata in the given area.
-    /// The callback takes two arguments: voxel position (`Vector3i`) and voxel
-    /// metadata (`Variant`). Matches upstream's pinned
-    /// `for_each_voxel_metadata_in_area`. Faithful stub: no metadata store is
-    /// bound yet, so the callback is never invoked.
-    #[func]
-    fn for_each_voxel_metadata_in_area(&self, _voxel_area: Aabb, _callback: Callable) {
-        // TODO(port): iterate the bound terrain's per-voxel metadata.
-    }
-
-    /// Picks random voxels within `area` and executes a function on those
-    /// whose model is `random_tickable` and whose `tags_mask` matches. The
-    /// callback takes voxel position (`Vector3i`) and voxel value (`int`).
-    /// `batch_count` tunes the internal picking strategy; `tags_mask` filters
-    /// models. Matches upstream's pinned `run_blocky_random_tick`. Faithful
-    /// stub: no live terrain is bound, so no ticks are produced.
-    #[func]
-    fn run_blocky_random_tick(
-        &mut self,
-        _area: Aabb,
-        _voxel_count: i32,
-        _callback: Callable,
-        _batch_count: i32,
-        _tags_mask: i32,
-    ) {
-        // TODO(port): drive the blocky random-tick loop against the terrain.
-    }
-}
-
-// ---------------------------------------------------------------------------
 // VoxelRaycastResultGD — RefCounted result container
 // ---------------------------------------------------------------------------
 
@@ -1298,20 +1434,20 @@ pub struct VoxelRaycastResultGD {
     #[var]
     distance: f32,
     #[var]
-    normal_x: i32,
+    normal_x: f32,
     #[var]
-    normal_y: i32,
+    normal_y: f32,
     #[var]
-    normal_z: i32,
+    normal_z: f32,
     /// The pinned GDScript-facing read-only `normal` property.
     #[var(get = get_normal, no_set)]
-    normal_prop: PhantomVar<Vector3>,
+    normal: PhantomVar<Vector3>,
     /// The pinned GDScript-facing read-only `position` property.
     #[var(get = get_position, no_set)]
-    position_prop: PhantomVar<godot::builtin::Vector3i>,
+    position: PhantomVar<godot::builtin::Vector3i>,
     /// The pinned GDScript-facing read-only `previous_position` property.
     #[var(get = get_previous_position, no_set)]
-    previous_position_prop: PhantomVar<godot::builtin::Vector3i>,
+    previous_position: PhantomVar<godot::builtin::Vector3i>,
 }
 
 #[godot_api]
@@ -1326,23 +1462,144 @@ impl IRefCounted for VoxelRaycastResultGD {
             prev_y: 0,
             prev_z: 0,
             distance: 0.0,
-            normal_x: 0,
-            normal_y: 0,
-            normal_z: 0,
-            normal_prop: PhantomVar::default(),
-            position_prop: PhantomVar::default(),
-            previous_position_prop: PhantomVar::default(),
+            normal_x: 0.0,
+            normal_y: 0.0,
+            normal_z: 0.0,
+            normal: PhantomVar::default(),
+            position: PhantomVar::default(),
+            previous_position: PhantomVar::default(),
+        }
+    }
+}
+
+impl VoxelBufferGD {
+    /// Shared checks of the two-buffer float operations: a valid channel,
+    /// a `VoxelBuffer` of the same size and channel depth.
+    fn buffer_op(
+        &mut self,
+        other: Gd<RefCounted>,
+        channel: i32,
+        operation: impl FnOnce(&mut VoxelBuffer, &VoxelBuffer, usize),
+    ) {
+        let Ok(channel) = validate_channel(channel) else {
+            godot_error!("VoxelBuffer: invalid channel");
+            return;
+        };
+        let Ok(other_buffer) = other.try_cast::<Self>() else {
+            godot_error!("VoxelBuffer: other must be a VoxelBuffer");
+            return;
+        };
+        let bound = other_buffer.bind();
+        if self.buffer.size() != bound.buffer.size() {
+            godot_error!("VoxelBuffer: both buffers must have the same size");
+            return;
+        }
+        if self.buffer.channel_depth(channel) != bound.buffer.channel_depth(channel) {
+            godot_error!("VoxelBuffer: both buffers must have the same channel depth");
+            return;
+        }
+        operation(&mut self.buffer, &bound.buffer, channel);
+    }
+
+    /// Encode a Variant for metadata storage, treating `null` as "no value".
+    fn metadata_blob(value: &Variant) -> Option<Option<Vec<u8>>> {
+        if value.is_nil() {
+            return Some(None);
+        }
+        crate::variant_codec::encode_variant(value).map(Some)
+    }
+
+    fn invoke_metadata_callback(callback: &Callable, entries: Vec<(Vector3i, Vec<u8>)>) {
+        if !callback.is_valid() {
+            godot_error!("VoxelBuffer metadata iteration: callback is null");
+            return;
+        }
+        for (position, bytes) in entries {
+            let metadata =
+                crate::variant_codec::decode_variant(&bytes).unwrap_or_else(Variant::nil);
+            let mut args = VarArray::new();
+            args.push(
+                &godot::builtin::Vector3i::new(position.x, position.y, position.z).to_variant(),
+            );
+            args.push(&metadata);
+            if let Err(error) = callback.callv(&args).try_to::<Variant>() {
+                godot_error!(
+                    "VoxelBuffer metadata iteration: callback failed at {position:?}: {error}"
+                );
+                return;
+            }
+        }
+    }
+
+    /// The two image formats the SDF texture bridge supports.
+    fn texture_format(output_format: i32) -> Option<ImageFormat> {
+        match ImageFormat::try_from_ord(output_format) {
+            Some(format @ (ImageFormat::R8 | ImageFormat::L8)) => Some(format),
+            _ => {
+                godot_error!(
+                    "VoxelBuffer.create_3d_texture_from_sdf_zxy: only FORMAT_R8 and FORMAT_L8 are supported"
+                );
+                None
+            }
+        }
+    }
+
+    /// The SDF channel as one image per Z level in `format`.
+    fn sdf_texture_layers(&self, format: ImageFormat) -> Option<Array<Gd<Image>>> {
+        let slices = match voxel_core::storage::image_export::sdf_to_unorm8_slices_zxy(&self.buffer)
+        {
+            Ok(slices) => slices,
+            Err(reason) => {
+                godot_error!("VoxelBuffer 3D texture: {reason} (the SDF channel must be 16-bit)");
+                return None;
+            }
+        };
+        let size = self.buffer.size();
+        let mut layers = Array::new();
+        for slice in slices {
+            let image = Image::create_from_data(
+                size.y,
+                size.x,
+                false,
+                format,
+                &PackedByteArray::from(slice.as_slice()),
+            )?;
+            layers.push(&image);
+        }
+        Some(layers)
+    }
+}
+
+impl VoxelRaycastResultGD {
+    /// Build a result from a core SDF raycast hit.
+    pub(crate) fn from_hit(base: Base<RefCounted>, hit: SdfRayHit) -> Self {
+        Self {
+            base,
+            hit_x: hit.position.x,
+            hit_y: hit.position.y,
+            hit_z: hit.position.z,
+            prev_x: hit.previous_position.x,
+            prev_y: hit.previous_position.y,
+            prev_z: hit.previous_position.z,
+            distance: hit.distance,
+            normal_x: hit.normal.x,
+            normal_y: hit.normal.y,
+            normal_z: hit.normal.z,
+            normal: PhantomVar::default(),
+            position: PhantomVar::default(),
+            previous_position: PhantomVar::default(),
         }
     }
 }
 
 #[godot_api]
 impl VoxelRaycastResultGD {
-    /// Whether this result represents a valid hit (distance > 0 and a
-    /// non-zero normal). A default-constructed result reports no hit.
+    /// Whether this result represents a valid hit. The DDA always advances at
+    /// least one voxel before a hit, so a hit's position differs from the one
+    /// before it; a default-constructed result reports no hit.
     #[func]
     fn did_hit(&self) -> bool {
-        self.distance > 0.0 && (self.normal_x != 0 || self.normal_y != 0 || self.normal_z != 0)
+        (self.hit_x, self.hit_y, self.hit_z) != (self.prev_x, self.prev_y, self.prev_z)
     }
 
     /// The hit position as a packed array [x, y, z].
@@ -1361,11 +1618,7 @@ impl VoxelRaycastResultGD {
     /// `VoxelTool` was configured to compute normals.
     #[func]
     fn get_normal(&self) -> Vector3 {
-        Vector3::new(
-            self.normal_x as f32,
-            self.normal_y as f32,
-            self.normal_z as f32,
-        )
+        Vector3::new(self.normal_x, self.normal_y, self.normal_z)
     }
 
     /// Integer position of the voxel that was hit (upstream default

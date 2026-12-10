@@ -12,9 +12,9 @@
     "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
   },
   "status_counts": {
-    "complete": 3,
-    "partial": 56,
-    "deferred": 14
+    "complete": 2,
+    "partial": 59,
+    "deferred": 12
   },
   "classes": [
     {
@@ -251,7 +251,7 @@
       "status": "partial",
       "binding_state": "registered",
       "registered_name": "VoxelBuffer",
-      "evidence": "46 canonical #[func] methods (37 real delegation to voxel-core: create/set/get/fill/fill_area/clear/is_uniform/compress/decompress/copy_channel/downscale/byte_array/mirror/rotate_90/remap/op_add/sub/min/max/paste/get_size/get_voxel_f/set_voxel_f/get_voxel_v/set_voxel_v/get_channel_depth/set_channel_depth/get_channel_compression/get_allocator; 9 stubs: get_voxel_tool returns nil, 5 metadata methods + 2 texture methods + 1 debug method require subsystems voxel-core does not implement) + 29 #[constant] declarations + behavioral tests (api_test.gd, parity_suite). Status partial because 8 methods lack matching observable behavior.",
+      "evidence": "46 canonical #[func] methods: 38 delegate to voxel-core (create/set/get/fill/fill_area/clear/is_uniform/compress/decompress/copy_channel/downscale/byte_array/mirror/rotate_90/remap/op_add/sub/min/max/paste/get_size/get_voxel_f/set_voxel_f/get_voxel_v/set_voxel_v/get_channel_depth/set_channel_depth/get_channel_compression/get_allocator, and get_voxel_tool returning a live VoxelToolBuffer) + 29 #[constant] declarations. 8 stubs remain: 5 metadata methods, 2 3D-texture methods and 1 debug method require subsystems voxel-core does not implement yet.",
       "source_paths": [
         "upstream:doc/classes/VoxelBuffer.xml",
         "rust/voxel-gdext/src/voxel_buffer.rs"
@@ -540,15 +540,16 @@
       "status": "partial",
       "binding_state": "registered",
       "registered_name": "VoxelLodTerrain",
-      "evidence": "Registered and now a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner, consumes mesh lifecycle events, uploads ArrayMeshes per block, and shuts down cleanly. 3-LOD paging convergence, viewer movement across negative coordinates, set_lod_count, set_generator, get_mesh_block_count and the render pipeline are exercised by the variable_lod_3 Godot smoke scene. Pinned API parity is still partial (transition masks, RenderTopologyChanged consumption and collision_surface collisions are follow-up work).",
+      "evidence": "Registered and now a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner, consumes mesh lifecycle events, uploads ArrayMeshes per block, and shuts down cleanly. 3-LOD paging convergence, viewer movement across negative coordinates, set_lod_count, set_generator, get_mesh_block_count and the render pipeline are exercised by the variable_lod_3 Godot smoke scene. `get_voxel_tool()` returns a live VoxelToolLodTerrain (verified in the voxel_tool Godot scene). Pinned API parity is still partial (transition masks, RenderTopologyChanged consumption and collision_surface collisions are follow-up work).",
       "source_paths": [
         "upstream:doc/classes/VoxelLodTerrain.xml",
         "rust/voxel-gdext/src/resources2.rs"
       ],
       "behavioral_tests": [
-        "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_ready",
         "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_process",
-        "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[variable_lod_3] building 3-LOD VoxelLodTerrain"
+        "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_ready",
+        "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[variable_lod_3] building 3-LOD VoxelLodTerrain",
+        "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_terrain_tool"
       ]
     },
     {
@@ -751,14 +752,15 @@
       "status": "partial",
       "binding_state": "registered",
       "registered_name": "VoxelTerrain",
-      "evidence": "Fixed-LOD paging, rendering, editing, remeshing and persistence are exercised. The four canonical signals (block_loaded, block_unloaded, mesh_block_entered, mesh_block_exited) are declared and emitted on lifecycle events. Most pinned methods, properties and the four DEBUG_DRAW constants remain unimplemented.",
+      "evidence": "Fixed-LOD paging, rendering, editing, remeshing and persistence are exercised. The four canonical signals (block_loaded, block_unloaded, mesh_block_entered, mesh_block_exited) are declared and emitted on lifecycle events. `get_voxel_tool()` returns a live VoxelToolTerrain whose edits remesh the affected block. Most pinned methods and properties remain unimplemented (see the source for the pinned surface).",
       "source_paths": [
         "upstream:doc/classes/VoxelTerrain.xml",
         "rust/voxel-gdext/src/terrain.rs"
       ],
       "behavioral_tests": [
+        "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run",
         "rust/voxel-gdext/smoke_test/runtime_process.gd#_process",
-        "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run"
+        "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_terrain_tool"
       ]
     },
     {
@@ -774,39 +776,50 @@
     },
     {
       "name": "VoxelTool",
-      "status": "deferred",
-      "binding_state": "unregistered",
-      "registered_name": null,
-      "evidence": "The canonical base voxel-tool class is not registered.",
+      "status": "partial",
+      "binding_state": "registered",
+      "registered_name": "VoxelTool",
+      "evidence": "Registered under its canonical name. gdext 0.5 cannot make one custom class inherit another, so VoxelTool registers as a RefCounted class whose Godot parent is RefCounted rather than upstream's chain root; the three concrete tools include its whole surface as siblings instead of inheriting it. The class itself edits nothing, like upstream: every brush reports an error when called on it. Its 9 properties, 28 methods and 4 Mode constants are implemented over the shared voxel-core engine (voxel-core/src/edition/voxel_tool.rs) except `do_mesh` (needs VoxelMeshSDF baking) and the two voxel-metadata methods (no metadata store yet).",
       "source_paths": [
-        "upstream:doc/classes/VoxelTool.xml"
+        "upstream:doc/classes/VoxelTool.xml",
+        "rust/voxel-gdext/src/voxel_tool.rs",
+        "rust/voxel-core/src/edition/voxel_tool.rs"
       ],
-      "behavioral_tests": []
+      "behavioral_tests": [
+        "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_buffer_tool",
+        "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_buffer_edits_its_buffer_in_place"
+      ]
     },
     {
       "name": "VoxelToolBuffer",
-      "status": "complete",
+      "status": "partial",
       "binding_state": "registered",
       "registered_name": "VoxelToolBuffer",
-      "evidence": "Registered with canonical name and correct parent class. The class has 0 pinned methods, properties, signals, and constants in the upstream XML, so the complete criterion is trivially satisfied for the API surface. At least one executable behavioral test exercises the class registration and core contract.",
+      "evidence": "Registered under its canonical name and returned by `VoxelBuffer.get_voxel_tool()`, which it edits in place. It exposes the whole VoxelTool surface (properties, brushes, paths, copy/paste/masked paste, grow/smooth, SDF raycast with binary search and normal, static encoding helpers) over voxel-core; out-of-bounds edits are clipped like upstream. Status partial rather than complete because the two voxel-metadata methods and `do_mesh` are not implemented yet, and its Godot parent is RefCounted: gdext 0.5 cannot inherit the custom VoxelTool class.",
       "source_paths": [
         "upstream:doc/classes/VoxelToolBuffer.xml",
         "rust/voxel-gdext/src/voxel_tool.rs"
       ],
       "behavioral_tests": [
-        "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_buffer_can_construct_and_edit"
+        "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_buffer_edits_its_buffer_in_place",
+        "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_buffer_tool"
       ]
     },
     {
       "name": "VoxelToolLodTerrain",
-      "status": "deferred",
-      "binding_state": "unregistered",
-      "registered_name": null,
-      "evidence": "The canonical LOD terrain editing tool is not registered.",
+      "status": "partial",
+      "binding_state": "registered",
+      "registered_name": "VoxelToolLodTerrain",
+      "evidence": "Registered under its canonical name and returned by `VoxelLodTerrain.get_voxel_tool()`. It edits the node's Variable-LOD terrain core: edits cascade to the parent LOD and remesh, rays are cast in world space and refined with `set_raycast_binary_search_iterations` (0..16), and `get_voxel_f_interpolated` samples the edited channel trilinearly. Implements the VoxelTool surface plus `do_hemisphere` and `run_blocky_random_tick`. Missing: `do_graph`, `separate_floating_chunks`, `do_sphere_async`, `stamp_sdf`, voxel metadata, and Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
       "source_paths": [
-        "upstream:doc/classes/VoxelToolLodTerrain.xml"
+        "upstream:doc/classes/VoxelToolLodTerrain.xml",
+        "rust/voxel-gdext/src/voxel_tool.rs",
+        "rust/voxel-core/src/edition/voxel_tool_terrain.rs"
       ],
-      "behavioral_tests": []
+      "behavioral_tests": [
+        "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_lod_terrain_cascades_edits_and_refines_rays",
+        "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_terrain_tool"
+      ]
     },
     {
       "name": "VoxelToolMultipassGenerator",
@@ -824,12 +837,17 @@
       "status": "partial",
       "binding_state": "registered",
       "registered_name": "VoxelToolTerrain",
-      "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+      "evidence": "Registered under its canonical name and returned by `VoxelTerrain.get_voxel_tool()`. It edits the node's paged terrain core: every written voxel is one terrain edit that marks its data block modified and remeshes the affected block (verified in the voxel_tool Godot scene). Implements the VoxelTool surface plus `do_hemisphere` and `run_blocky_random_tick` (batched random picks filtered by model random_tickable/tags_mask). Missing: voxel metadata, `do_mesh`, and Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
       "source_paths": [
         "upstream:doc/classes/VoxelToolTerrain.xml",
-        "rust/voxel-gdext/src/voxel_buffer.rs"
+        "rust/voxel-gdext/src/voxel_tool.rs",
+        "rust/voxel-core/src/edition/voxel_tool_terrain.rs"
       ],
-      "behavioral_tests": []
+      "behavioral_tests": [
+        "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_terrain_edits_mark_blocks_and_remesh",
+        "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_terrain_tool",
+        "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_blocky_terrain"
+      ]
     },
     {
       "name": "VoxelViewer",

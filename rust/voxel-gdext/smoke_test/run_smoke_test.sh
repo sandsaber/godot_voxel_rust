@@ -128,29 +128,34 @@ cp -f "$SRC" "$DST"
 echo ">> copied $SRC -> $DST"
 
 echo
-echo ">> [1/5] API test (class registration + func surface)..."
+echo ">> [1/6] API test (class registration + func surface)..."
 run_godot_check "API" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" --script api_test.gd
 
 echo
-echo ">> [2/5] runtime paging test (terrain + generator + viewer, real frames)..."
+echo ">> [2/6] runtime paging test (terrain + generator + viewer, real frames)..."
 run_godot_check "runtime paging" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_scene.tscn
 
 echo
-echo ">> [3/5] smoke scene (VoxelTerrain node in a scene)..."
+echo ">> [3/6] smoke scene (VoxelTerrain node in a scene)..."
 run_godot_check "smoke scene" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" smoke_test.tscn
 
 echo
-echo ">> [4/5] runtime correctness (remesh + unload + safety + persistence)..."
+echo ">> [4/6] runtime correctness (remesh + unload + safety + persistence)..."
 run_godot_check "runtime correctness" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_correctness.tscn
 
 echo
-echo ">> [5/5] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
+echo ">> [5/6] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
 run_godot_check "variable lod 3" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" variable_lod_3.tscn
+
+echo
+echo ">> [6/6] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
+run_godot_check "voxel tools" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" voxel_tool.tscn
 
 echo
 echo ">> all smoke tests complete"

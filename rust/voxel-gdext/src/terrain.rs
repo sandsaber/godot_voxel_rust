@@ -605,9 +605,18 @@ pub struct VoxelTerrain {
     #[var(get = get_stream, set = set_stream)]
     stream: PhantomVar<Option<Gd<Resource>>>,
     stream_resource: Option<Gd<Resource>>,
+    /// Volume bounds applied when the core is built (`bounds` property).
+    bounds_min: Vector3i,
+    bounds_size: Vector3i,
     lod_count: u8,
     /// Optional material override applied to all mesh blocks.
-    material_override: Option<Gd<Material>>,
+    material_override_value: Option<Gd<Material>>,
+    /// The pinned GDScript-facing `material_override` property.
+    #[var(get = get_material_override, set = set_material_override)]
+    material_override: PhantomVar<Option<Gd<Material>>>,
+    /// The pinned GDScript-facing `generate_collisions` property.
+    #[var(get = get_generate_collisions, set = set_generate_collisions)]
+    generate_collisions: PhantomVar<bool>,
     /// Whether to generate collision shapes for mesh blocks.
     generate_collision: bool,
     // -----------------------------------------------------------------
@@ -627,15 +636,15 @@ pub struct VoxelTerrain {
     collision_mask_value: i32,
     collision_margin_value: f32,
     mesh_block_size_value: i32,
-    area_edit_notification_enabled: bool,
-    block_enter_notification_enabled: bool,
-    debug_draw_enabled: bool,
-    debug_draw_shadow_occluders: bool,
-    debug_draw_visual_and_collision_blocks: bool,
-    debug_draw_volume_bounds: bool,
-    debug_draw_voxel_metadata: bool,
-    run_stream_in_editor: bool,
-    use_gpu_generation: bool,
+    area_edit_notification_enabled_value: bool,
+    block_enter_notification_enabled_value: bool,
+    debug_draw_enabled_value: bool,
+    debug_draw_shadow_occluders_value: bool,
+    debug_draw_visual_and_collision_blocks_value: bool,
+    debug_draw_volume_bounds_value: bool,
+    debug_draw_voxel_metadata_value: bool,
+    run_stream_in_editor_value: bool,
+    use_gpu_generation_value: bool,
     /// The pinned GDScript-facing `automatic_loading_enabled` property.
     #[var(get = get_automatic_loading_enabled, set = set_automatic_loading_enabled)]
     automatic_loading_enabled: PhantomVar<bool>,
@@ -654,33 +663,33 @@ pub struct VoxelTerrain {
     /// The pinned GDScript-facing read-only `mesh_block_size` property.
     #[var(get = get_mesh_block_size, no_set)]
     mesh_block_size: PhantomVar<i32>,
-    /// The pinned GDScript-facing `area_edit_notification_enabled` property.
+    /// The pinned GDScript-facing `area_edit_notification_enabled_value` property.
     #[var(get = get_area_edit_notification_enabled, set = set_area_edit_notification_enabled)]
-    area_edit_notification_enabled_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `block_enter_notification_enabled` property.
+    area_edit_notification_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `block_enter_notification_enabled_value` property.
     #[var(get = get_block_enter_notification_enabled, set = set_block_enter_notification_enabled)]
-    block_enter_notification_enabled_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_enabled` property.
+    block_enter_notification_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_enabled_value` property.
     #[var(get = get_debug_draw_enabled, set = set_debug_draw_enabled)]
-    debug_draw_enabled_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_shadow_occluders` property.
+    debug_draw_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_shadow_occluders_value` property.
     #[var(get = get_debug_draw_shadow_occluders, set = set_debug_draw_shadow_occluders)]
-    debug_draw_shadow_occluders_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_visual_and_collision_blocks` property.
+    debug_draw_shadow_occluders: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_visual_and_collision_blocks_value` property.
     #[var(get = get_debug_draw_visual_and_collision_blocks, set = set_debug_draw_visual_and_collision_blocks)]
-    debug_draw_visual_and_collision_blocks_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_volume_bounds` property.
+    debug_draw_visual_and_collision_blocks: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_volume_bounds_value` property.
     #[var(get = get_debug_draw_volume_bounds, set = set_debug_draw_volume_bounds)]
-    debug_draw_volume_bounds_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_voxel_metadata` property.
+    debug_draw_volume_bounds: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_voxel_metadata_value` property.
     #[var(get = get_debug_draw_voxel_metadata, set = set_debug_draw_voxel_metadata)]
-    debug_draw_voxel_metadata_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `run_stream_in_editor` property.
+    debug_draw_voxel_metadata: PhantomVar<bool>,
+    /// The pinned GDScript-facing `run_stream_in_editor_value` property.
     #[var(get = get_run_stream_in_editor, set = set_run_stream_in_editor)]
-    run_stream_in_editor_var: PhantomVar<bool>,
-    /// The pinned GDScript-facing `use_gpu_generation` property (stubbed).
+    run_stream_in_editor: PhantomVar<bool>,
+    /// The pinned GDScript-facing `use_gpu_generation_value` property (stubbed).
     #[var(get = get_use_gpu_generation, set = set_use_gpu_generation)]
-    use_gpu_generation_var: PhantomVar<bool>,
+    use_gpu_generation: PhantomVar<bool>,
 }
 
 #[godot_api]
@@ -695,8 +704,12 @@ impl INode3D for VoxelTerrain {
             mesher_resource: None,
             stream: Default::default(),
             stream_resource: None,
+            bounds_min: Vector3i::splat(-512),
+            bounds_size: Vector3i::splat(2048),
             lod_count: 1,
-            material_override: None,
+            material_override_value: None,
+            material_override: PhantomVar::default(),
+            generate_collisions: PhantomVar::default(),
             generate_collision: false,
             automatic_loading_enabled_value: true,
             max_view_distance_value: 192,
@@ -704,30 +717,30 @@ impl INode3D for VoxelTerrain {
             collision_mask_value: 1,
             collision_margin_value: 0.04,
             mesh_block_size_value: 16,
-            area_edit_notification_enabled: false,
-            block_enter_notification_enabled: false,
-            debug_draw_enabled: false,
-            debug_draw_shadow_occluders: false,
-            debug_draw_visual_and_collision_blocks: false,
-            debug_draw_volume_bounds: false,
-            debug_draw_voxel_metadata: false,
-            run_stream_in_editor: false,
-            use_gpu_generation: false,
+            area_edit_notification_enabled_value: false,
+            block_enter_notification_enabled_value: false,
+            debug_draw_enabled_value: false,
+            debug_draw_shadow_occluders_value: false,
+            debug_draw_visual_and_collision_blocks_value: false,
+            debug_draw_volume_bounds_value: false,
+            debug_draw_voxel_metadata_value: false,
+            run_stream_in_editor_value: false,
+            use_gpu_generation_value: false,
             automatic_loading_enabled: PhantomVar::default(),
             max_view_distance: PhantomVar::default(),
             collision_layer: PhantomVar::default(),
             collision_mask: PhantomVar::default(),
             collision_margin: PhantomVar::default(),
             mesh_block_size: PhantomVar::default(),
-            area_edit_notification_enabled_var: PhantomVar::default(),
-            block_enter_notification_enabled_var: PhantomVar::default(),
-            debug_draw_enabled_var: PhantomVar::default(),
-            debug_draw_shadow_occluders_var: PhantomVar::default(),
-            debug_draw_visual_and_collision_blocks_var: PhantomVar::default(),
-            debug_draw_volume_bounds_var: PhantomVar::default(),
-            debug_draw_voxel_metadata_var: PhantomVar::default(),
-            run_stream_in_editor_var: PhantomVar::default(),
-            use_gpu_generation_var: PhantomVar::default(),
+            area_edit_notification_enabled: PhantomVar::default(),
+            block_enter_notification_enabled: PhantomVar::default(),
+            debug_draw_enabled: PhantomVar::default(),
+            debug_draw_shadow_occluders: PhantomVar::default(),
+            debug_draw_visual_and_collision_blocks: PhantomVar::default(),
+            debug_draw_volume_bounds: PhantomVar::default(),
+            debug_draw_voxel_metadata: PhantomVar::default(),
+            run_stream_in_editor: PhantomVar::default(),
+            use_gpu_generation: PhantomVar::default(),
         }
     }
 
@@ -739,8 +752,8 @@ impl INode3D for VoxelTerrain {
 
         let mut data = VoxelData::new();
         data.set_bounds(voxel_core::math::Box3i::new(
-            Vector3i::splat(-512),
-            Vector3i::splat(2048),
+            self.bounds_min,
+            self.bounds_size,
         ));
         data.set_streaming_enabled(false);
         data.set_full_load_completed(true);
@@ -1910,16 +1923,13 @@ impl VoxelTerrain {
 
     /// Material override applied to all terrain mesh blocks.
     #[func]
-    fn get_material_override(&self) -> Variant {
-        match &self.material_override {
-            Some(m) => m.to_variant(),
-            None => Variant::nil(),
-        }
+    fn get_material_override(&self) -> Option<Gd<Material>> {
+        self.material_override_value.clone()
     }
 
     #[func]
-    fn set_material_override(&mut self, value: Gd<Material>) {
-        self.material_override = Some(value);
+    fn set_material_override(&mut self, value: Option<Gd<Material>>) {
+        self.material_override_value = value;
     }
 
     /// Whether to generate trimesh collision for terrain blocks.
@@ -1997,22 +2007,85 @@ impl VoxelTerrain {
         voxel_core::storage::voxel_buffer::raw_voxel_to_real(raw, settings.format.depths[channel])
     }
 
-    /// Returns the terrain bounds as [min_x, min_y, min_z, size_x, size_y, size_z].
+    /// Returns the terrain bounds as [min_x, min_y, min_z, size_x, size_y,
+    /// size_z]: the live core's volume once ready, else the configured one.
     #[func]
     fn get_bounds(&self) -> PackedInt32Array {
-        if let Some(core) = self.core.as_ref() {
-            let bounds = core.data().bounds();
-            PackedInt32Array::from(&[
-                bounds.position.x,
-                bounds.position.y,
-                bounds.position.z,
-                bounds.size.x,
-                bounds.size.y,
-                bounds.size.z,
-            ])
-        } else {
-            PackedInt32Array::new()
+        let (min, size) = match self.core.as_ref() {
+            Some(core) => {
+                let bounds = core.data().bounds();
+                (bounds.position, bounds.size)
+            }
+            None => (self.bounds_min, self.bounds_size),
+        };
+        PackedInt32Array::from(&[min.x, min.y, min.z, size.x, size.y, size.z])
+    }
+
+    /// Setter of the `bounds` property: the volume the terrain streams within.
+    /// It applies when the core is (re)built in `_ready`; a negative size is
+    /// rejected.
+    #[func]
+    fn set_bounds(&mut self, min: Vector3iGd, size: Vector3iGd) {
+        let (min, size) = (
+            core_vector3i_from_godot(min),
+            core_vector3i_from_godot(size),
+        );
+        if size.x < 0 || size.y < 0 || size.z < 0 {
+            godot_error!("VoxelTerrain.set_bounds: size must not be negative");
+            return;
         }
+        self.bounds_min = min;
+        self.bounds_size = size;
+    }
+
+    /// Getter of the `area_edit_notification_enabled` property under its
+    /// upstream name.
+    #[func]
+    fn is_area_edit_notification_enabled(&self) -> bool {
+        self.area_edit_notification_enabled_value
+    }
+
+    #[func]
+    fn is_block_enter_notification_enabled(&self) -> bool {
+        self.block_enter_notification_enabled_value
+    }
+
+    /// Getter of the `run_stream_in_editor` property under its upstream name.
+    #[func]
+    fn is_stream_running_in_editor(&self) -> bool {
+        self.run_stream_in_editor_value
+    }
+
+    /// Accessors of the debug draw flags under their upstream names.
+    #[func]
+    fn debug_is_draw_enabled(&self) -> bool {
+        self.debug_draw_enabled_value
+    }
+
+    #[func]
+    fn debug_set_draw_enabled(&mut self, enabled: bool) {
+        self.debug_draw_enabled_value = enabled;
+    }
+
+    #[func]
+    fn debug_get_draw_shadow_occluders(&self) -> bool {
+        self.debug_draw_shadow_occluders_value
+    }
+
+    #[func]
+    fn debug_set_draw_shadow_occluders(&mut self, enabled: bool) {
+        self.debug_draw_shadow_occluders_value = enabled;
+    }
+
+    /// Accessors of `use_gpu_generation` under their upstream names.
+    #[func]
+    fn get_generator_use_gpu(&self) -> bool {
+        self.use_gpu_generation_value
+    }
+
+    #[func]
+    fn set_generator_use_gpu(&mut self, enabled: bool) {
+        self.use_gpu_generation_value = enabled;
     }
 
     /// SDF raycast: march along a ray from `origin` in `direction` (normalized)
@@ -2238,11 +2311,13 @@ impl VoxelTerrain {
         false
     }
 
-    /// Returns a `VoxelTool` bound to this terrain. Not implemented in
-    /// voxel-core; always returns `null`.
+    /// Returns a `VoxelToolTerrain` bound to this node, for voxel queries and
+    /// edits in its voxel space.
     #[func]
-    fn get_voxel_tool(&self) -> Variant {
-        Variant::nil()
+    fn get_voxel_tool(&self) -> Option<Gd<crate::voxel_tool::VoxelToolTerrainGD>> {
+        Some(crate::voxel_tool::VoxelToolTerrainGD::new_for_terrain(
+            self.to_gd(),
+        ))
     }
 
     /// Toggles a `DebugDrawFlag` for the terrain's gizmo. No debug rendering
@@ -2250,11 +2325,15 @@ impl VoxelTerrain {
     #[func]
     fn debug_set_draw_flag(&mut self, flag_index: i64, enabled: bool) {
         match flag_index {
-            x if x == Self::DEBUG_DRAW_VOLUME_BOUNDS => self.debug_draw_volume_bounds = enabled,
-            x if x == Self::DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS => {
-                self.debug_draw_visual_and_collision_blocks = enabled;
+            x if x == Self::DEBUG_DRAW_VOLUME_BOUNDS => {
+                self.debug_draw_volume_bounds_value = enabled
             }
-            x if x == Self::DEBUG_DRAW_VOXEL_METADATA => self.debug_draw_voxel_metadata = enabled,
+            x if x == Self::DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS => {
+                self.debug_draw_visual_and_collision_blocks_value = enabled;
+            }
+            x if x == Self::DEBUG_DRAW_VOXEL_METADATA => {
+                self.debug_draw_voxel_metadata_value = enabled
+            }
             _ => {
                 godot_error!("VoxelTerrain.debug_set_draw_flag: unknown flag index {flag_index}");
             }
@@ -2266,11 +2345,11 @@ impl VoxelTerrain {
     #[func]
     fn debug_get_draw_flag(&self, flag_index: i64) -> bool {
         match flag_index {
-            x if x == Self::DEBUG_DRAW_VOLUME_BOUNDS => self.debug_draw_volume_bounds,
+            x if x == Self::DEBUG_DRAW_VOLUME_BOUNDS => self.debug_draw_volume_bounds_value,
             x if x == Self::DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS => {
-                self.debug_draw_visual_and_collision_blocks
+                self.debug_draw_visual_and_collision_blocks_value
             }
-            x if x == Self::DEBUG_DRAW_VOXEL_METADATA => self.debug_draw_voxel_metadata,
+            x if x == Self::DEBUG_DRAW_VOXEL_METADATA => self.debug_draw_voxel_metadata_value,
             _ => {
                 godot_error!("VoxelTerrain.debug_get_draw_flag: unknown flag index {flag_index}");
                 false
@@ -2414,96 +2493,96 @@ impl VoxelTerrain {
     /// for edited areas. Stubbed: not surfaced to voxel-core.
     #[func]
     fn get_area_edit_notification_enabled(&self) -> bool {
-        self.area_edit_notification_enabled
+        self.area_edit_notification_enabled_value
     }
 
     #[func]
     fn set_area_edit_notification_enabled(&mut self, enabled: bool) {
-        self.area_edit_notification_enabled = enabled;
+        self.area_edit_notification_enabled_value = enabled;
     }
 
     /// When `true`, emits `block_entered` notifications when data blocks
     /// enter the streaming area. Stubbed: not surfaced to voxel-core.
     #[func]
     fn get_block_enter_notification_enabled(&self) -> bool {
-        self.block_enter_notification_enabled
+        self.block_enter_notification_enabled_value
     }
 
     #[func]
     fn set_block_enter_notification_enabled(&mut self, enabled: bool) {
-        self.block_enter_notification_enabled = enabled;
+        self.block_enter_notification_enabled_value = enabled;
     }
 
     /// Master toggle for the terrain's debug gizmo rendering. Stubbed: no
     /// debug rendering is performed in the headless binding.
     #[func]
     fn get_debug_draw_enabled(&self) -> bool {
-        self.debug_draw_enabled
+        self.debug_draw_enabled_value
     }
 
     #[func]
     fn set_debug_draw_enabled(&mut self, enabled: bool) {
-        self.debug_draw_enabled = enabled;
+        self.debug_draw_enabled_value = enabled;
     }
 
     /// Debug-draw flag for shadow occluders. Stubbed: no debug rendering is
     /// performed in the headless binding.
     #[func]
     fn get_debug_draw_shadow_occluders(&self) -> bool {
-        self.debug_draw_shadow_occluders
+        self.debug_draw_shadow_occluders_value
     }
 
     #[func]
     fn set_debug_draw_shadow_occluders(&mut self, enabled: bool) {
-        self.debug_draw_shadow_occluders = enabled;
+        self.debug_draw_shadow_occluders_value = enabled;
     }
 
     /// Debug-draw flag for the visual and collision block bounds. Stubbed:
     /// no debug rendering is performed in the headless binding.
     #[func]
     fn get_debug_draw_visual_and_collision_blocks(&self) -> bool {
-        self.debug_draw_visual_and_collision_blocks
+        self.debug_draw_visual_and_collision_blocks_value
     }
 
     #[func]
     fn set_debug_draw_visual_and_collision_blocks(&mut self, enabled: bool) {
-        self.debug_draw_visual_and_collision_blocks = enabled;
+        self.debug_draw_visual_and_collision_blocks_value = enabled;
     }
 
     /// Debug-draw flag for the streamed volume bounds. Stubbed: no debug
     /// rendering is performed in the headless binding.
     #[func]
     fn get_debug_draw_volume_bounds(&self) -> bool {
-        self.debug_draw_volume_bounds
+        self.debug_draw_volume_bounds_value
     }
 
     #[func]
     fn set_debug_draw_volume_bounds(&mut self, enabled: bool) {
-        self.debug_draw_volume_bounds = enabled;
+        self.debug_draw_volume_bounds_value = enabled;
     }
 
     /// Debug-draw flag for voxel-metadata markers. Stubbed: no debug
     /// rendering is performed in the headless binding.
     #[func]
     fn get_debug_draw_voxel_metadata(&self) -> bool {
-        self.debug_draw_voxel_metadata
+        self.debug_draw_voxel_metadata_value
     }
 
     #[func]
     fn set_debug_draw_voxel_metadata(&mut self, enabled: bool) {
-        self.debug_draw_voxel_metadata = enabled;
+        self.debug_draw_voxel_metadata_value = enabled;
     }
 
     /// When `true`, the terrain runs its stream in the editor. Stubbed: not
     /// surfaced to voxel-core.
     #[func]
     fn get_run_stream_in_editor(&self) -> bool {
-        self.run_stream_in_editor
+        self.run_stream_in_editor_value
     }
 
     #[func]
     fn set_run_stream_in_editor(&mut self, enabled: bool) {
-        self.run_stream_in_editor = enabled;
+        self.run_stream_in_editor_value = enabled;
     }
 
     /// When `true`, mesh generation runs on the GPU. GPU generation is
@@ -2512,7 +2591,7 @@ impl VoxelTerrain {
     /// `false`-style behavior at runtime.
     #[func]
     fn get_use_gpu_generation(&self) -> bool {
-        self.use_gpu_generation
+        self.use_gpu_generation_value
     }
 
     #[func]
@@ -2522,7 +2601,7 @@ impl VoxelTerrain {
                 "VoxelTerrain.set_use_gpu_generation: GPU generation is intentionally deferred in this build"
             );
         }
-        self.use_gpu_generation = enabled;
+        self.use_gpu_generation_value = enabled;
     }
 }
 
@@ -2573,6 +2652,29 @@ pub(crate) fn resolve_core_generator(
     Arc::new(waves)
 }
 
+impl VoxelTerrain {
+    /// The paging core, once the node is ready.
+    pub(crate) fn core(&self) -> Option<&VoxelTerrainCore> {
+        self.core.as_ref()
+    }
+
+    /// The paging core, once the node is ready.
+    pub(crate) fn core_mut(&mut self) -> Option<&mut VoxelTerrainCore> {
+        self.core.as_mut()
+    }
+
+    /// The baked model library of this node's `VoxelMesherBlocky`, if it uses
+    /// one with a `VoxelBlockyLibrary`.
+    pub(crate) fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
+        let mesher = self.mesher_resource.clone()?;
+        let mesher = mesher
+            .try_cast::<crate::resources::VoxelMesherBlockyGD>()
+            .ok()?;
+        let library = mesher.bind().blocky_library();
+        library
+    }
+}
+
 /// Resolve a Godot mesher resource into a voxel-core mesher. Defaults to
 /// transvoxel when unset or unrecognised. Shared by `VoxelTerrain` and
 /// `VoxelLodTerrain`.
@@ -2596,12 +2698,18 @@ pub(crate) fn resolve_core_mesher(
         }
         if let Ok(mesher) = res.clone().try_cast::<VoxelMesherBlockyGD>() {
             let bound = mesher.bind();
+            // Carry the assigned library into paging; without one nothing can
+            // be meshed, since model 0 is air.
+            let library = bound.blocky_library().unwrap_or_else(|| {
+                godot_warn!(
+                    "VoxelMesherBlocky: no VoxelBlockyLibrary assigned; blocky terrain stays empty"
+                );
+                Arc::new(voxel_core::meshers::blocky::BakedLibrary::default())
+            });
             return Arc::new(
-                voxel_core::meshers::BlockyMesher::new(Arc::new(
-                    voxel_core::meshers::blocky::BakedLibrary::default(),
-                ))
-                .with_type_channel(bound.type_channel_index().max(0) as usize)
-                .with_occlusion(bound.is_baking_occlusion(), 0.8),
+                voxel_core::meshers::BlockyMesher::new(library)
+                    .with_type_channel(bound.type_channel_index().max(0) as usize)
+                    .with_occlusion(bound.is_baking_occlusion(), 0.8),
             );
         }
         godot_error!(
@@ -2613,7 +2721,7 @@ pub(crate) fn resolve_core_mesher(
 
 impl VoxelTerrain {
     fn apply_render_op(&mut self, op: PendingRenderOp) {
-        let material_override = self.material_override.clone();
+        let material_override = self.material_override_value.clone();
         let generate_collision = self.generate_collision;
         let mut base_node = self.to_gd().upcast::<Node3D>();
         apply_pending_render_op(

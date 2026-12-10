@@ -1691,6 +1691,9 @@ pub struct VoxelBlockyModelCubeGD {
     height_value: f32,
     /// Pinned `mesh_ortho_rotation_index` (backing field). Upstream default 0.
     mesh_ortho_rotation_index_value: i32,
+    /// Atlas tile used by each of the six sides, in `VoxelBlockyModel.Side`
+    /// order. All default to `(0, 0)`.
+    tiles: [(i32, i32); 6],
     /// The pinned GDScript-facing `atlas_size_in_tiles` property.
     #[var(get = get_atlas_size_in_tiles, set = set_atlas_size_in_tiles)]
     atlas_size_in_tiles: PhantomVar<Vector2i>,
@@ -1723,6 +1726,7 @@ impl IResource for VoxelBlockyModelCubeGD {
             collision_aabbs_value,
             height_value: 1.0,
             mesh_ortho_rotation_index_value: 0,
+            tiles: [(0, 0); 6],
             atlas_size_in_tiles: PhantomVar::default(),
             collision_aabbs: PhantomVar::default(),
             height: PhantomVar::default(),
@@ -1741,7 +1745,7 @@ impl VoxelBlockyModelCubeGD {
 
     /// Set the RGBA color.
     #[func]
-    fn set_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
+    pub(crate) fn set_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
         self.r = r;
         self.g = g;
         self.b = b;
@@ -1753,21 +1757,33 @@ impl VoxelBlockyModelCubeGD {
     // (upstream 5828cbeb: VoxelBlockyModelCube.xml).
     // -----------------------------------------------------------------
 
-    /// Get the tile position assigned to `side` in the texture atlas. The Rust
-    /// binding does not yet store per-side tiles; the call is a faithful stub
-    /// returning the default tile (0, 0). Matches upstream's pinned `get_tile`.
+    /// Tile position assigned to `side` (a `VoxelBlockyModel.Side` value) in
+    /// the texture atlas.
     #[func]
-    fn get_tile(&self, _side: i32) -> Vector2i {
-        Vector2i::ZERO
+    fn get_tile(&self, side: i32) -> Vector2i {
+        match usize::try_from(side)
+            .ok()
+            .and_then(|side| self.tiles.get(side))
+        {
+            Some(tile) => Vector2i::new(tile.0, tile.1),
+            None => {
+                godot_error!("VoxelBlockyModelCube.get_tile: invalid side {side}");
+                Vector2i::ZERO
+            }
+        }
     }
 
-    /// Assign a tile position to `side`. The Rust binding does not yet store
-    /// per-side tiles; the call is a faithful no-op stub. Matches upstream's
-    /// pinned `set_tile`.
+    /// Assign a tile position to `side` (a `VoxelBlockyModel.Side` value). The
+    /// library holding this model must be baked again for meshes to use it.
     #[func]
-    fn set_tile(&mut self, _side: i32, _position: Vector2i) {
-        // TODO(port): store per-side tile positions and feed them into the
-        // baked model. Currently a no-op so GDScript round-trips correctly.
+    fn set_tile(&mut self, side: i32, position: Vector2i) {
+        match usize::try_from(side)
+            .ok()
+            .and_then(|side| self.tiles.get_mut(side))
+        {
+            Some(tile) => *tile = (position.x, position.y),
+            None => godot_error!("VoxelBlockyModelCube.set_tile: invalid side {side}"),
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1822,17 +1838,18 @@ impl VoxelBlockyModelCubeGD {
 }
 
 impl VoxelBlockyModelCubeGD {
-    /// Produce the engine-agnostic [`BakedModel`] for this cube. Used by the
-    /// blocky library binding to assemble a real model table.
-    #[allow(dead_code)]
+    /// Produce the engine-agnostic [`BakedModel`] for this cube: a full unit
+    /// cube in this model's color, with each face mapped onto its atlas tile.
+    /// Used by the blocky library binding to assemble its model table.
     pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
-        voxel_core::meshers::blocky::BakedModel {
-            color: voxel_core::math::Color::new(self.r, self.g, self.b, self.a),
-            empty: false,
-            culls_neighbors: true,
-            contributes_to_ao: true,
-            ..voxel_core::meshers::blocky::BakedModel::default()
-        }
+        voxel_core::meshers::blocky::bake::make_cube_model(
+            voxel_core::math::Color::new(self.r, self.g, self.b, self.a),
+            &self.tiles,
+            (
+                self.atlas_size_in_tiles_value.x,
+                self.atlas_size_in_tiles_value.y,
+            ),
+        )
     }
 }
 

@@ -328,6 +328,12 @@ pub struct VoxelStreamGD {
     /// Whether generator output is persisted on save (backing field for the
     /// canonical `save_generator_output` property).
     save_generator_output_value: bool,
+    /// The pinned GDScript-facing `compression_mode` property.
+    #[var(get = get_compression_mode, set = set_compression_mode)]
+    compression_mode: PhantomVar<i32>,
+    /// The pinned GDScript-facing `save_generator_output` property.
+    #[var(get = get_save_generator_output, set = set_save_generator_output)]
+    save_generator_output: PhantomVar<bool>,
 }
 #[godot_api]
 impl IResource for VoxelStreamGD {
@@ -336,6 +342,8 @@ impl IResource for VoxelStreamGD {
             base,
             compression_mode_value: 1,
             save_generator_output_value: false,
+            compression_mode: PhantomVar::default(),
+            save_generator_output: PhantomVar::default(),
         }
     }
 }
@@ -856,10 +864,10 @@ pub struct VoxelLodTerrainGD {
     stream_resource: Option<Gd<Resource>>,
     /// Number of LOD levels (default 4; clamped to 2..=6). Plain field exposed
     /// via the `get_lod_count`/`set_lod_count` #[func]s.
-    lod_count: i32,
+    lod_count_value: i32,
     /// Distance (voxels) at which LOD0 is kept resident around a viewer.
     /// Secondary rings use `secondary_lod_distance_value`.
-    lod_distance: f32,
+    lod_distance_value: f32,
     /// Optional material override applied to all mesh blocks.
     material_override: Option<Gd<Material>>,
     /// Whether to generate collision shapes for mesh blocks.
@@ -909,6 +917,7 @@ pub struct VoxelLodTerrainGD {
     debug_draw_viewer_clipboxes_value: bool,
     debug_draw_loaded_visual_and_collision_blocks_value: bool,
     debug_draw_active_visual_and_collision_blocks_value: bool,
+    debug_draw_voxel_metadata_value: bool,
     voxel_bounds_value: Aabb,
     /// The pinned GDScript-facing `mesh_block_size` property. Must match the
     /// data block size (currently 16) and is locked after `_ready`.
@@ -991,6 +1000,40 @@ pub struct VoxelLodTerrainGD {
     /// The pinned GDScript-facing `voxel_bounds` property.
     #[var(get = get_voxel_bounds, set = set_voxel_bounds)]
     voxel_bounds: PhantomVar<Aabb>,
+    /// The pinned GDScript-facing `lod_count` property.
+    #[var(get = get_lod_count, set = set_lod_count)]
+    lod_count: PhantomVar<i32>,
+    /// The pinned GDScript-facing `lod_distance` property.
+    #[var(get = get_lod_distance, set = set_lod_distance)]
+    lod_distance: PhantomVar<f32>,
+    /// The pinned GDScript-facing `material` property.
+    #[var(get = get_material, set = set_material)]
+    material: PhantomVar<Option<Gd<Material>>>,
+    /// The pinned GDScript-facing debug draw flags.
+    #[var(get = get_debug_draw_active_mesh_blocks, set = set_debug_draw_active_mesh_blocks)]
+    debug_draw_active_mesh_blocks: PhantomVar<bool>,
+    #[var(get = get_debug_draw_active_visual_and_collision_blocks, set = set_debug_draw_active_visual_and_collision_blocks)]
+    debug_draw_active_visual_and_collision_blocks: PhantomVar<bool>,
+    #[var(get = get_debug_draw_edit_boxes, set = set_debug_draw_edit_boxes)]
+    debug_draw_edit_boxes: PhantomVar<bool>,
+    #[var(get = get_debug_draw_edited_blocks, set = set_debug_draw_edited_blocks)]
+    debug_draw_edited_blocks: PhantomVar<bool>,
+    #[var(get = get_debug_draw_loaded_visual_and_collision_blocks, set = set_debug_draw_loaded_visual_and_collision_blocks)]
+    debug_draw_loaded_visual_and_collision_blocks: PhantomVar<bool>,
+    #[var(get = get_debug_draw_mesh_updates, set = set_debug_draw_mesh_updates)]
+    debug_draw_mesh_updates: PhantomVar<bool>,
+    #[var(get = get_debug_draw_modifier_bounds, set = set_debug_draw_modifier_bounds)]
+    debug_draw_modifier_bounds: PhantomVar<bool>,
+    #[var(get = get_debug_draw_octree_bounds, set = set_debug_draw_octree_bounds)]
+    debug_draw_octree_bounds: PhantomVar<bool>,
+    #[var(get = get_debug_draw_octree_nodes, set = set_debug_draw_octree_nodes)]
+    debug_draw_octree_nodes: PhantomVar<bool>,
+    #[var(get = get_debug_draw_viewer_clipboxes, set = set_debug_draw_viewer_clipboxes)]
+    debug_draw_viewer_clipboxes: PhantomVar<bool>,
+    #[var(get = get_debug_draw_volume_bounds, set = set_debug_draw_volume_bounds)]
+    debug_draw_volume_bounds: PhantomVar<bool>,
+    #[var(get = get_debug_draw_voxel_metadata, set = set_debug_draw_voxel_metadata)]
+    debug_draw_voxel_metadata: PhantomVar<bool>,
 }
 #[godot_api]
 impl INode3D for VoxelLodTerrainGD {
@@ -1004,8 +1047,8 @@ impl INode3D for VoxelLodTerrainGD {
             mesher_resource: None,
             stream: Default::default(),
             stream_resource: None,
-            lod_count: 4,
-            lod_distance: 64.0,
+            lod_count_value: 4,
+            lod_distance_value: 64.0,
             material_override: None,
             generate_collision: false,
             mesh_block_size_value: 16,
@@ -1046,6 +1089,7 @@ impl INode3D for VoxelLodTerrainGD {
             debug_draw_viewer_clipboxes_value: false,
             debug_draw_loaded_visual_and_collision_blocks_value: false,
             debug_draw_active_visual_and_collision_blocks_value: false,
+            debug_draw_voxel_metadata_value: false,
             voxel_bounds_value: Aabb::new(Vector3::splat(-512.0), Vector3::splat(2560.0)),
             mesh_block_size: PhantomVar::default(),
             secondary_lod_distance: PhantomVar::default(),
@@ -1073,6 +1117,21 @@ impl INode3D for VoxelLodTerrainGD {
             debug_draw_enabled: PhantomVar::default(),
             debug_draw_shadow_occluders: PhantomVar::default(),
             voxel_bounds: PhantomVar::default(),
+            lod_count: PhantomVar::default(),
+            lod_distance: PhantomVar::default(),
+            material: PhantomVar::default(),
+            debug_draw_active_mesh_blocks: PhantomVar::default(),
+            debug_draw_active_visual_and_collision_blocks: PhantomVar::default(),
+            debug_draw_edit_boxes: PhantomVar::default(),
+            debug_draw_edited_blocks: PhantomVar::default(),
+            debug_draw_loaded_visual_and_collision_blocks: PhantomVar::default(),
+            debug_draw_mesh_updates: PhantomVar::default(),
+            debug_draw_modifier_bounds: PhantomVar::default(),
+            debug_draw_octree_bounds: PhantomVar::default(),
+            debug_draw_octree_nodes: PhantomVar::default(),
+            debug_draw_viewer_clipboxes: PhantomVar::default(),
+            debug_draw_volume_bounds: PhantomVar::default(),
+            debug_draw_voxel_metadata: PhantomVar::default(),
         }
     }
 
@@ -1082,7 +1141,7 @@ impl INode3D for VoxelLodTerrainGD {
             return;
         }
 
-        let lod_count_u8 = match resolve_lod_count_u8(self.lod_count) {
+        let lod_count_u8 = match resolve_lod_count_u8(self.lod_count_value) {
             Ok(value) => value,
             Err(message) => {
                 godot_error!("VoxelLodTerrain.ready: {message}");
@@ -1104,7 +1163,7 @@ impl INode3D for VoxelLodTerrainGD {
         };
         let (bounds, settings) = match resolve_variable_lod_volume(
             lod_count_u8,
-            self.lod_distance,
+            self.lod_distance_value,
             self.secondary_lod_distance_value,
             requested_bounds,
         ) {
@@ -1115,7 +1174,7 @@ impl INode3D for VoxelLodTerrainGD {
                 );
                 match resolve_variable_lod_volume(
                     lod_count_u8,
-                    self.lod_distance,
+                    self.lod_distance_value,
                     self.secondary_lod_distance_value,
                     default_variable_lod_bounds(),
                 ) {
@@ -1265,6 +1324,27 @@ impl INode3D for VoxelLodTerrainGD {
 
 #[godot_api]
 impl VoxelLodTerrainGD {
+    /// The paging core, once the node is ready.
+    pub(crate) fn core(&self) -> Option<&voxel_core::terrain::VoxelTerrainCore> {
+        self.core.as_ref()
+    }
+
+    /// The paging core, once the node is ready.
+    pub(crate) fn core_mut(&mut self) -> Option<&mut voxel_core::terrain::VoxelTerrainCore> {
+        self.core.as_mut()
+    }
+
+    /// The baked model library of this node's `VoxelMesherBlocky`, if it uses
+    /// one with a `VoxelBlockyLibrary`.
+    pub(crate) fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
+        let mesher = self.mesher_resource.clone()?;
+        let mesher = mesher
+            .try_cast::<crate::resources::VoxelMesherBlockyGD>()
+            .ok()?;
+        let library = mesher.bind().blocky_library();
+        library
+    }
+
     /// Returns the number of loaded mesh blocks (all LODs).
     #[func]
     fn get_mesh_block_count(&self) -> i32 {
@@ -1361,7 +1441,7 @@ impl VoxelLodTerrainGD {
     /// Number of LOD levels.
     #[func]
     fn get_lod_count(&self) -> i32 {
-        self.lod_count
+        self.lod_count_value
     }
 
     /// Set the LOD level count (2..=6). Must be called before `_ready`; the
@@ -1381,13 +1461,13 @@ impl VoxelLodTerrainGD {
             );
             return;
         };
-        self.lod_count = lod_count;
+        self.lod_count_value = lod_count;
     }
 
     /// LOD split distance (voxels).
     #[func]
     fn get_lod_distance(&self) -> f32 {
-        self.lod_distance
+        self.lod_distance_value
     }
 
     #[func]
@@ -1398,7 +1478,7 @@ impl VoxelLodTerrainGD {
             );
             return;
         }
-        self.lod_distance = distance;
+        self.lod_distance_value = distance;
         self.apply_live_clipbox_distances();
     }
 
@@ -1630,11 +1710,13 @@ impl VoxelLodTerrainGD {
         self.process_callback_value = i32::try_from(mode).unwrap_or(0).clamp(0, 2);
     }
 
-    /// Returns a `VoxelTool` bound to this volume, allowing voxel queries and
-    /// edits. Stubbed: the binding does not yet expose a live `VoxelTool`.
+    /// Returns a `VoxelToolLodTerrain` bound to this node, for voxel queries
+    /// and edits in its voxel space.
     #[func]
-    fn get_voxel_tool(&self) -> Variant {
-        Variant::nil()
+    fn get_voxel_tool(&self) -> Option<Gd<crate::voxel_tool::VoxelToolLodTerrainGD>> {
+        Some(crate::voxel_tool::VoxelToolLodTerrainGD::new_for_terrain(
+            self.to_gd(),
+        ))
     }
 
     /// Returns `true` if the area has been processed by meshing. Conservative
@@ -1775,16 +1857,13 @@ impl VoxelLodTerrainGD {
 
     /// Material used for the surface (alias of `material_override`).
     #[func]
-    fn get_material(&self) -> Variant {
-        match &self.material_override {
-            Some(m) => m.to_variant(),
-            None => Variant::nil(),
-        }
+    fn get_material(&self) -> Option<Gd<Material>> {
+        self.material_override.clone()
     }
 
     #[func]
-    fn set_material(&mut self, value: Gd<Material>) {
-        self.material_override = Some(value);
+    fn set_material(&mut self, value: Option<Gd<Material>>) {
+        self.material_override = value;
     }
 
     /// Physics collision layer. Stubbed: not surfaced to voxel-core; stored
@@ -2068,6 +2147,138 @@ impl VoxelLodTerrainGD {
 
     /// Returns the current value of a `DebugDrawFlag`. No debug rendering is
     /// performed in the headless binding; reports the stored flag value.
+    /// Getter for the canonical `debug_draw_active_mesh_blocks` debug draw flag.
+    #[func]
+    fn get_debug_draw_active_mesh_blocks(&self) -> bool {
+        self.debug_draw_active_mesh_blocks_value
+    }
+
+    #[func]
+    fn set_debug_draw_active_mesh_blocks(&mut self, enabled: bool) {
+        self.debug_draw_active_mesh_blocks_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_active_visual_and_collision_blocks` debug draw flag.
+    #[func]
+    fn get_debug_draw_active_visual_and_collision_blocks(&self) -> bool {
+        self.debug_draw_active_visual_and_collision_blocks_value
+    }
+
+    #[func]
+    fn set_debug_draw_active_visual_and_collision_blocks(&mut self, enabled: bool) {
+        self.debug_draw_active_visual_and_collision_blocks_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_edit_boxes` debug draw flag.
+    #[func]
+    fn get_debug_draw_edit_boxes(&self) -> bool {
+        self.debug_draw_edit_boxes_value
+    }
+
+    #[func]
+    fn set_debug_draw_edit_boxes(&mut self, enabled: bool) {
+        self.debug_draw_edit_boxes_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_edited_blocks` debug draw flag.
+    #[func]
+    fn get_debug_draw_edited_blocks(&self) -> bool {
+        self.debug_draw_edited_blocks_value
+    }
+
+    #[func]
+    fn set_debug_draw_edited_blocks(&mut self, enabled: bool) {
+        self.debug_draw_edited_blocks_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_loaded_visual_and_collision_blocks` debug draw flag.
+    #[func]
+    fn get_debug_draw_loaded_visual_and_collision_blocks(&self) -> bool {
+        self.debug_draw_loaded_visual_and_collision_blocks_value
+    }
+
+    #[func]
+    fn set_debug_draw_loaded_visual_and_collision_blocks(&mut self, enabled: bool) {
+        self.debug_draw_loaded_visual_and_collision_blocks_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_mesh_updates` debug draw flag.
+    #[func]
+    fn get_debug_draw_mesh_updates(&self) -> bool {
+        self.debug_draw_mesh_updates_value
+    }
+
+    #[func]
+    fn set_debug_draw_mesh_updates(&mut self, enabled: bool) {
+        self.debug_draw_mesh_updates_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_modifier_bounds` debug draw flag.
+    #[func]
+    fn get_debug_draw_modifier_bounds(&self) -> bool {
+        self.debug_draw_modifier_bounds_value
+    }
+
+    #[func]
+    fn set_debug_draw_modifier_bounds(&mut self, enabled: bool) {
+        self.debug_draw_modifier_bounds_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_octree_bounds` debug draw flag.
+    #[func]
+    fn get_debug_draw_octree_bounds(&self) -> bool {
+        self.debug_draw_octree_bounds_value
+    }
+
+    #[func]
+    fn set_debug_draw_octree_bounds(&mut self, enabled: bool) {
+        self.debug_draw_octree_bounds_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_octree_nodes` debug draw flag.
+    #[func]
+    fn get_debug_draw_octree_nodes(&self) -> bool {
+        self.debug_draw_octree_nodes_value
+    }
+
+    #[func]
+    fn set_debug_draw_octree_nodes(&mut self, enabled: bool) {
+        self.debug_draw_octree_nodes_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_viewer_clipboxes` debug draw flag.
+    #[func]
+    fn get_debug_draw_viewer_clipboxes(&self) -> bool {
+        self.debug_draw_viewer_clipboxes_value
+    }
+
+    #[func]
+    fn set_debug_draw_viewer_clipboxes(&mut self, enabled: bool) {
+        self.debug_draw_viewer_clipboxes_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_volume_bounds` debug draw flag.
+    #[func]
+    fn get_debug_draw_volume_bounds(&self) -> bool {
+        self.debug_draw_volume_bounds_value
+    }
+
+    #[func]
+    fn set_debug_draw_volume_bounds(&mut self, enabled: bool) {
+        self.debug_draw_volume_bounds_value = enabled;
+    }
+
+    /// Getter for the canonical `debug_draw_voxel_metadata` debug draw flag.
+    #[func]
+    fn get_debug_draw_voxel_metadata(&self) -> bool {
+        self.debug_draw_voxel_metadata_value
+    }
+
+    #[func]
+    fn set_debug_draw_voxel_metadata(&mut self, enabled: bool) {
+        self.debug_draw_voxel_metadata_value = enabled;
+    }
+
     #[func]
     fn debug_get_draw_flag(&self, flag_index: i64) -> bool {
         match flag_index {
@@ -2120,13 +2331,13 @@ impl VoxelLodTerrainGD {
         let Some(core) = self.core.as_mut() else {
             return;
         };
-        let Ok(lod_count) = resolve_lod_count_u8(self.lod_count) else {
+        let Ok(lod_count) = resolve_lod_count_u8(self.lod_count_value) else {
             return;
         };
         let bounds = core.data().bounds();
         match resolve_variable_lod_volume(
             lod_count,
-            self.lod_distance,
+            self.lod_distance_value,
             self.secondary_lod_distance_value,
             bounds,
         ) {
@@ -3569,6 +3780,41 @@ impl IResource for VoxelBlockyModelGD {
     }
 }
 
+impl VoxelBlockyModelGD {
+    /// Engine-agnostic model carrying this resource's flags. The base model
+    /// has no geometry of its own; subclasses such as the cube provide it.
+    pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
+        let color = voxel_core::math::Color::new(
+            self.color_value.r,
+            self.color_value.g,
+            self.color_value.b,
+            self.color_value.a,
+        );
+        let box_collision_aabbs = self
+            .collision_aabbs_value
+            .iter_shared()
+            .map(|aabb| {
+                let (min, max) = (aabb.position, aabb.position + aabb.size);
+                voxel_core::meshers::blocky::Aabb::new(
+                    voxel_core::math::Vector3f::new(min.x, min.y, min.z),
+                    voxel_core::math::Vector3f::new(max.x, max.y, max.z),
+                )
+            })
+            .collect();
+        voxel_core::meshers::blocky::BakedModel {
+            color,
+            culls_neighbors: self.culls_neighbors_value,
+            is_random_tickable: self.random_tickable_value,
+            tags_mask: self.tags_mask_value as u32,
+            transparency_index: self.transparency_index_value.clamp(0, 255) as u8,
+            lod_skirts: self.lod_skirts_enabled_value,
+            box_collision_mask: self.collision_mask_value as u32,
+            box_collision_aabbs,
+            ..Default::default()
+        }
+    }
+}
+
 #[godot_api]
 impl VoxelBlockyModelGD {
     /// Whether this model has a material assigned (material_index > 0).
@@ -4251,7 +4497,7 @@ pub struct VoxelBlockyTypeLibraryGD {
     types: PhantomVar<Array<Gd<VoxelBlockyTypeGD>>>,
     /// The pinned GDScript-facing `_id_map_data` property.
     #[var(get = _get_id_map_data, set = _set_id_map_data)]
-    _id_map_data_prop: PhantomVar<PackedStringArray>,
+    _id_map_data: PhantomVar<PackedStringArray>,
 }
 #[godot_api]
 impl IResource for VoxelBlockyTypeLibraryGD {
@@ -4264,7 +4510,7 @@ impl IResource for VoxelBlockyTypeLibraryGD {
             id_map_data: PackedStringArray::new(),
             id_map: HashMap::new(),
             types: PhantomVar::default(),
-            _id_map_data_prop: PhantomVar::default(),
+            _id_map_data: PhantomVar::default(),
         }
     }
 }

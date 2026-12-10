@@ -7,7 +7,9 @@ use godot::classes::Material;
 use godot::prelude::*;
 
 use crate::resources2::VoxelBlockyModelGD;
+use crate::resources3::{VoxelBlockyModelCubeGD, VoxelBlockyModelEmptyGD, VoxelBlockyModelMeshGD};
 use std::collections::HashMap;
+use std::sync::Arc;
 use voxel_core::math::Vector3i;
 
 /// Godot's own `Vector3i` (aliased to avoid clashing with the voxel-core
@@ -813,6 +815,12 @@ impl VoxelMesherCubesGD {
 pub struct VoxelColorPaletteGD {
     base: Base<Resource>,
     palette: voxel_core::meshers::cubes::palette::ColorPalette,
+    /// The pinned GDScript-facing `colors` property.
+    #[var(get = get_colors, set = set_colors)]
+    colors: PhantomVar<PackedColorArray>,
+    /// The pinned GDScript-facing `data` property.
+    #[var(get = get_data, set = set_data)]
+    data: PhantomVar<PackedInt32Array>,
 }
 
 #[godot_api]
@@ -821,6 +829,8 @@ impl IResource for VoxelColorPaletteGD {
         Self {
             base,
             palette: voxel_core::meshers::cubes::palette::ColorPalette::default(),
+            colors: PhantomVar::default(),
+            data: PhantomVar::default(),
         }
     }
 }
@@ -922,20 +932,58 @@ impl VoxelColorPaletteGD {
     }
 }
 
+impl VoxelMesherBlockyGD {
+    /// The baked model library assigned through `library`, when that is a
+    /// `VoxelBlockyLibrary`.
+    pub fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
+        let library = self.library_resource.clone()?;
+        let library = library.try_cast::<VoxelBlockyLibraryGD>().ok()?;
+        let baked = library.bind().baked_library();
+        Some(baked)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // VoxelBlockyLibraryGD — Resource for blocky model library
 // ---------------------------------------------------------------------------
 
-/// A library of baked blocky models. The functional API maintains a real
-/// [`voxel_core::meshers::blocky::BakedLibrary`] model table.
+/// Bake one model resource into the engine-agnostic table entry. A cube gives
+/// a full unit cube, an empty model gives air, and any other blocky model
+/// keeps its flags without geometry. Unknown resources are baked as air.
+fn bake_model_resource(model: &Gd<Resource>) -> voxel_core::meshers::blocky::BakedModel {
+    if let Ok(cube) = model.clone().try_cast::<VoxelBlockyModelCubeGD>() {
+        let baked = cube.bind().to_baked_model();
+        drop(cube);
+        return baked;
+    }
+    if let Ok(mesh) = model.clone().try_cast::<VoxelBlockyModelMeshGD>() {
+        return mesh.bind().to_baked_model();
+    }
+    if let Ok(base) = model.clone().try_cast::<VoxelBlockyModelGD>() {
+        return base.bind().to_baked_model();
+    }
+    if model.clone().try_cast::<VoxelBlockyModelEmptyGD>().is_err() {
+        godot_warn!("VoxelBlockyLibrary: models must be VoxelBlockyModel resources; the slot is baked as air");
+    }
+    voxel_core::meshers::blocky::BakedModel::default()
+}
+
+/// A library of blocky models. Holds model resources (the canonical `models`
+/// property) and bakes them into the engine-agnostic
+/// `BakedLibrary` the blocky mesher runs on. Baked index 0 is always air;
+/// model `i` of `models` bakes to index `i + 1`, the voxel value that places it.
+///
+/// The library re-bakes itself on first use and whenever `models` changes.
+/// After editing a model resource, call `bake()` so terrains pick it up.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelBlockyLibrary)]
 pub struct VoxelBlockyLibraryGD {
     base: Base<Resource>,
-    /// Number of models (plain field; exposed via get_model_count #[func]).
-    model_count: i32,
-    /// The real baked model table.
-    library: voxel_core::meshers::blocky::BakedLibrary,
+    model_resources: Vec<Gd<Resource>>,
+    /// The last bake; `None` while the model list has changed since.
+    baked: std::sync::Mutex<Option<Arc<voxel_core::meshers::blocky::BakedLibrary>>>,
+    #[var(get = get_models, set = set_models)]
+    models: PhantomVar<VarArray>,
 }
 
 #[godot_api]
@@ -943,114 +991,161 @@ impl IResource for VoxelBlockyLibraryGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            model_count: 0,
-            library: voxel_core::meshers::blocky::BakedLibrary::default(),
+            model_resources: Vec::new(),
+            baked: std::sync::Mutex::new(None),
+            models: PhantomVar::default(),
         }
+    }
+}
+
+impl VoxelBlockyLibraryGD {
+    /// Build the baked table from the current model resources and bake it.
+    fn build_baked_library(&self) -> voxel_core::meshers::blocky::BakedLibrary {
+        let mut library = voxel_core::meshers::blocky::BakedLibrary {
+            models: Vec::with_capacity(self.model_resources.len() + 1),
+            ..Default::default()
+        };
+        // Index 0 is the air model.
+        library
+            .models
+            .push(voxel_core::meshers::blocky::BakedModel::default());
+        for model in &self.model_resources {
+            library.models.push(bake_model_resource(model));
+        }
+        voxel_core::meshers::blocky::bake_library(&mut library);
+        library
+    }
+
+    /// The baked model table meshers run on. Bakes first if the model list
+    /// changed since the last bake.
+    pub fn baked_library(&self) -> Arc<voxel_core::meshers::blocky::BakedLibrary> {
+        let mut baked = self
+            .baked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if baked.is_none() {
+            *baked = Some(Arc::new(self.build_baked_library()));
+        }
+        baked.as_ref().map(Arc::clone).unwrap_or_default()
+    }
+
+    fn invalidate_bake(&mut self) {
+        *self
+            .baked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
 #[godot_api]
 impl VoxelBlockyLibraryGD {
-    /// Append a solid-color model and return its index.
+    /// Re-bake every model. Call after changing a model resource; terrains
+    /// using the library pick the result up when they (re)build their mesher.
+    #[func]
+    fn bake(&mut self) {
+        let library = self.build_baked_library();
+        *self
+            .baked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(library));
+    }
+
+    /// Append a cube model with `color` and return the voxel value placing it
+    /// (index 0 stays air). Convenience over creating a `VoxelBlockyModelCube`.
     #[func]
     fn add_solid_model(&mut self, r: f32, g: f32, b: f32) -> i32 {
-        let model = voxel_core::meshers::blocky::BakedModel {
-            color: voxel_core::math::Color::from_rgb(r, g, b),
-            empty: false,
-            culls_neighbors: true,
-            ..voxel_core::meshers::blocky::BakedModel::default()
-        };
-        let idx = self.library.models.len() as i32;
-        self.library.models.push(model);
-        self.model_count = self.library.models.len() as i32;
-        idx
+        let cube: Gd<Resource> = Gd::from_init_fn(|base| {
+            let mut model = VoxelBlockyModelCubeGD::init(base);
+            model.set_color(r, g, b, 1.0);
+            model
+        })
+        .upcast();
+        self.add_model(cube)
     }
 
-    /// Number of models in the library.
+    /// Append a model resource and return the voxel value that places it
+    /// (index 0 stays air). Matches `VoxelBlockyLibrary::add_model`.
+    #[func]
+    fn add_model(&mut self, model: Gd<Resource>) -> i32 {
+        let index = i32::try_from(self.model_resources.len() + 1).unwrap_or(i32::MAX);
+        if (index as usize) < voxel_core::meshers::blocky::MAX_MODELS {
+            self.model_resources.push(model);
+            self.invalidate_bake();
+            index
+        } else {
+            godot_error!(
+                "VoxelBlockyLibrary: cannot hold more than {} models",
+                voxel_core::meshers::blocky::MAX_MODELS
+            );
+            -1
+        }
+    }
+
+    /// The model baking to `index`, or `null` when `index` is out of range.
+    /// Index 0 is air and has no resource. Matches `VoxelBlockyLibrary::get_model`.
+    #[func]
+    fn get_model(&self, index: i32) -> Option<Gd<Resource>> {
+        if index <= 0 {
+            return None;
+        }
+        usize::try_from(index - 1)
+            .ok()
+            .and_then(|index| self.model_resources.get(index).cloned())
+    }
+
+    /// Index of the first model whose resource name is `name`, or `-1`.
+    /// Matches `VoxelBlockyLibrary::get_model_index_from_resource_name`.
+    #[func]
+    fn get_model_index_from_resource_name(&self, name: GString) -> i32 {
+        let found = self.model_resources.iter().position(|model| {
+            model
+                .is_instance_valid()
+                .then(|| model.get_name())
+                .is_some_and(|candidate| candidate == name)
+        });
+        match found {
+            Some(index) => i32::try_from(index + 1).unwrap_or(-1),
+            None => -1,
+        }
+    }
+
+    /// Number of model resources (air is not counted).
     #[func]
     fn get_model_count(&self) -> i32 {
-        self.model_count
+        i32::try_from(self.model_resources.len()).unwrap_or(i32::MAX)
     }
 
-    /// Whether the library is empty.
+    /// Whether the library holds no model.
     #[func]
     fn is_empty(&self) -> bool {
-        self.library.models.is_empty()
+        self.model_resources.is_empty()
     }
 
-    // ----- Canonical pinned methods (upstream 5828cbeb: VoxelBlockyLibrary.xml) -----
-
-    /// Adds a model to the library and returns its index (the voxel value that
-    /// will represent it). The model is appended as a solid placeholder
-    /// (the engine-agnostic `BakedModel` has no Godot-side peer yet). Matches
-    /// `VoxelBlockyLibrary::add_model`.
-    #[func]
-    fn add_model(&mut self, _model: Gd<Resource>) -> i32 {
-        let baked = voxel_core::meshers::blocky::BakedModel {
-            color: voxel_core::math::Color::from_rgb(0.5, 0.5, 0.5),
-            empty: false,
-            culls_neighbors: true,
-            ..voxel_core::meshers::blocky::BakedModel::default()
-        };
-        let idx = self.library.models.len() as i32;
-        self.library.models.push(baked);
-        self.model_count = self.library.models.len() as i32;
-        idx
-    }
-
-    /// Gets a model from its index. Returns the `VoxelBlockyModel` resource, or
-    /// `null` if the index is out of range. Matches
-    /// `VoxelBlockyLibrary::get_model`.
-    #[func]
-    fn get_model(&self, index: i32) -> Variant {
-        let Ok(index) = usize::try_from(index) else {
-            return Variant::nil();
-        };
-        if index >= self.library.models.len() {
-            return Variant::nil();
-        }
-        // The engine-agnostic BakedModel has no Godot-side resource peer yet;
-        // return a fresh VoxelBlockyModel placeholder so the slot is non-null.
-        VoxelBlockyModelGD::new_gd().to_variant()
-    }
-
-    /// Finds the index of the first model whose resource name matches `name`.
-    /// The engine-agnostic `BakedModel` does not carry a Godot resource name,
-    /// so this returns -1 (not found). Matches
-    /// `VoxelBlockyLibrary::get_model_index_from_resource_name`.
-    #[func]
-    fn get_model_index_from_resource_name(&self, _name: GString) -> i32 {
-        -1
-    }
-
-    /// Array of all models (canonical `models` property getter). Each entry is
-    /// a `VoxelBlockyModel`. Matches `VoxelBlockyLibrary::get_models`.
+    /// The model resources, in index order (canonical `models` property).
+    /// Matches `VoxelBlockyLibrary::get_models`.
     #[func]
     fn get_models(&self) -> VarArray {
         let mut array = VarArray::new();
-        for _ in &self.library.models {
-            array.push(&VoxelBlockyModelGD::new_gd());
+        for model in &self.model_resources {
+            array.push(&model.to_variant());
         }
         array
     }
 
-    /// Replace the entire model array (canonical `models` property setter).
-    /// Each entry must be a `VoxelBlockyModel`. Matches
-    /// `VoxelBlockyLibrary::set_models`.
+    /// Replace the model resources (canonical `models` property). Each entry
+    /// must be a `VoxelBlockyModel`. Matches `VoxelBlockyLibrary::set_models`.
     #[func]
     fn set_models(&mut self, models: VarArray) {
-        self.library.models.clear();
-        for _item in models.iter_shared() {
-            self.library
-                .models
-                .push(voxel_core::meshers::blocky::BakedModel {
-                    color: voxel_core::math::Color::from_rgb(0.5, 0.5, 0.5),
-                    empty: false,
-                    culls_neighbors: true,
-                    ..voxel_core::meshers::blocky::BakedModel::default()
-                });
+        self.model_resources.clear();
+        for item in models.iter_shared() {
+            match item.try_to::<Gd<Resource>>() {
+                Ok(model) => self.model_resources.push(model),
+                Err(_) => godot_warn!(
+                    "VoxelBlockyLibrary: models must be VoxelBlockyModel resources; entry skipped"
+                ),
+            }
         }
-        self.model_count = self.library.models.len() as i32;
+        self.invalidate_bake();
     }
 }
 
@@ -1067,6 +1162,9 @@ pub struct VoxelFormatGD {
     base: Base<Resource>,
     /// The real engine-agnostic format.
     format: voxel_core::storage::VoxelFormat,
+    /// The pinned GDScript-facing `_data` property.
+    #[var(get = _get_data, set = _set_data)]
+    _data: PhantomVar<VarArray>,
 }
 
 #[godot_api]
@@ -1075,6 +1173,7 @@ impl IResource for VoxelFormatGD {
         Self {
             base,
             format: voxel_core::storage::VoxelFormat::new(),
+            _data: PhantomVar::default(),
         }
     }
 }
@@ -1764,7 +1863,7 @@ impl VoxelInstanceLibraryGD {
         for id in ids {
             if let Some(item) = self.items.get(&id) {
                 let bind = item.bind();
-                if bind.name.to_string() == target {
+                if bind.name_value.to_string() == target {
                     return id;
                 }
             }
@@ -1876,7 +1975,7 @@ impl VoxelInstanceLibraryGD {
 pub struct VoxelInstanceLibraryItemGD {
     base: Base<Resource>,
     #[var(get = get_item_name, set = set_item_name)]
-    name: GString,
+    name_value: GString,
     #[var]
     density: f32,
     #[var]
@@ -1913,7 +2012,7 @@ pub struct VoxelInstanceLibraryItemGD {
     /// The pinned GDScript-facing `name` property (uses the canonical
     /// `set_item_name`/`get_item_name` accessors).
     #[var(get = get_item_name, set = set_item_name)]
-    item_name: PhantomVar<GString>,
+    name: PhantomVar<GString>,
     /// The pinned GDScript-facing `persistent` property.
     #[var(get = is_persistent, set = set_persistent)]
     persistent: PhantomVar<bool>,
@@ -1924,7 +2023,7 @@ impl IResource for VoxelInstanceLibraryItemGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            name: "Item".to_godot(),
+            name_value: "Item".to_godot(),
             density: 0.1,
             min_scale: 0.8,
             max_scale: 1.2,
@@ -1938,7 +2037,7 @@ impl IResource for VoxelInstanceLibraryItemGD {
             floating_sdf_threshold: PhantomVar::default(),
             generator: PhantomVar::default(),
             lod_index: PhantomVar::default(),
-            item_name: PhantomVar::default(),
+            name: PhantomVar::default(),
             persistent: PhantomVar::default(),
         }
     }
@@ -1950,12 +2049,12 @@ impl VoxelInstanceLibraryItemGD {
     /// preserving the canonical `name` property in GDScript.
     #[func]
     fn get_item_name(&self) -> GString {
-        self.name.clone()
+        self.name_value.clone()
     }
 
     #[func]
     fn set_item_name(&mut self, name: GString) {
-        self.name = name;
+        self.name_value = name;
     }
 
     /// Effective scale range midpoint (functional delegate).
