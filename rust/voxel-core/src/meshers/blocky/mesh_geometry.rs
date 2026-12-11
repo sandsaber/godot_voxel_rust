@@ -214,6 +214,23 @@ pub fn rotate_model_ortho(mesh: &mut BakedModelMesh, index: usize) {
     *mesh = rotated;
 }
 
+/// Turn a baked model by the orthogonal rotation `index`, about the center of
+/// the voxel: its geometry, side and inner, and its collision boxes. The
+/// cutout sides a bake derives are dropped, for the next bake to derive
+/// again. This is what a type does to its model for each rotation of its
+/// rotation attribute.
+pub fn rotate_baked_model(model: &mut BakedModel, index: usize) {
+    if index == ORTHOGONAL_BASIS_IDENTITY_INDEX || index >= ORTHO_BASES.len() {
+        return;
+    }
+    let basis = ORTHO_BASES[index];
+    rotate_model_ortho(&mut model.model, index);
+    for aabb in &mut model.box_collision_aabbs {
+        *aabb = aabb.rotated_around_voxel_center(&basis);
+    }
+    model.cutout_side_surfaces.clear();
+}
+
 /// Rotate an already-baked model's geometry by an ortho index. Identity is a
 /// no-op. Used for cube models that already have side quads.
 pub fn apply_ortho_rotation(model: BakedModel, ortho_rotation: usize) -> BakedModel {
@@ -421,7 +438,7 @@ mod tests {
     use super::*;
     use crate::constants::cube_tables::Side;
     use crate::math::ortho_basis::OrthoRotationId;
-    use crate::meshers::blocky::{bake_library, solid_cube_model, BakedLibrary};
+    use crate::meshers::blocky::{bake_library, solid_cube_model, Aabb, BakedLibrary};
 
     fn quad_on_positive_x() -> MeshGeometry {
         // Two triangles covering x=1, y/z in [0,1].
@@ -517,5 +534,43 @@ mod tests {
         bake_library(&mut lib);
         assert_eq!(lib.models[1].model.empty_sides_mask, 0);
         assert_eq!(lib.models[1].model.full_sides_mask, 0b0011_1111);
+    }
+
+    #[test]
+    fn a_turned_model_turns_its_box_and_inner_geometry() {
+        // A slab on the floor of the voxel, a quarter high, with a box.
+        let mut model = BakedModel {
+            empty: false,
+            box_collision_aabbs: vec![Aabb::new(
+                Vector3f::new(0.0, 0.0, 0.0),
+                Vector3f::new(1.0, 0.25, 1.0),
+            )],
+            ..BakedModel::default()
+        };
+        model.model.surface_count = 1;
+        model.model.surfaces[0].positions = vec![Vector3f::new(0.25, 0.5, 0.25)];
+        model.model.surfaces[0].normals = vec![Vector3f::new(1.0, 0.0, 0.0)];
+        let basis = ORTHO_BASES[OrthoRotationId::X90 as usize];
+        rotate_baked_model(&mut model, OrthoRotationId::X90 as usize);
+
+        // Looking up turns the floor into a wall: the slab is a quarter thick
+        // along Z, and whole along Y.
+        let [box_] = model.box_collision_aabbs[..] else {
+            panic!("one box")
+        };
+        assert!((box_.max.y - box_.min.y - 1.0).abs() < 1e-6);
+        assert!((box_.max.z - box_.min.z - 0.25).abs() < 1e-6);
+        assert!((box_.max.x - box_.min.x - 1.0).abs() < 1e-6);
+        assert_eq!(
+            model.model.surfaces[0].positions,
+            vec![
+                basis.xform_f(Vector3f::new(0.25, 0.5, 0.25) - Vector3f::splat(0.5))
+                    + Vector3f::splat(0.5),
+            ]
+        );
+        assert_eq!(
+            model.model.surfaces[0].normals,
+            vec![basis.xform_f(Vector3f::new(1.0, 0.0, 0.0))]
+        );
     }
 }

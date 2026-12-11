@@ -27,6 +27,7 @@ pub mod lod_skirts;
 pub mod mesh_geometry;
 pub mod mesher;
 pub mod shadow_occluders;
+pub mod types;
 
 pub use bake::{bake_library, make_cube_model};
 pub use baked_library::{
@@ -37,10 +38,15 @@ pub use baked_library::{
 };
 pub use lod_skirts::append_skirts;
 pub use mesh_geometry::{
-    apply_ortho_rotation, bake_mesh_model, bake_mesh_surfaces, rotate_model_ortho, MeshGeometry,
-    DEFAULT_SIDE_VERTEX_TOLERANCE,
+    apply_ortho_rotation, bake_mesh_model, bake_mesh_surfaces, rotate_baked_model,
+    rotate_model_ortho, MeshGeometry, DEFAULT_SIDE_VERTEX_TOLERANCE,
 };
 pub use mesher::{generate_mesh, BlockyArrays};
 pub use shadow_occluders::{
     generate_occluders_geometry, generate_shadow_occluders, ShadowOccluderArrays,
+};
+pub use types::{
+    gather_attributes, generate_keys, longest_axis, parse_attribute_value, place_variants,
+    take_slot, Attribute, AttributeValue, TypeError, VariantKey, VariantSource, VoxelId,
+    AIR_TYPE_NAME, MAX_ATTRIBUTES, MAX_TYPES, MAX_VALUES, MAX_VARIANTS,
 };
