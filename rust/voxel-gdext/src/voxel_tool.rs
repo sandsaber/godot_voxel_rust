@@ -104,10 +104,13 @@ fn report_input_error(error: ToolInputError) {
             godot_error!("VoxelTool: this target cannot hold voxel metadata yet");
         }
         ToolInputError::InvalidTransform => {
-            godot_error!("VoxelTool: the mesh transform must be finite and invertible");
+            godot_error!("VoxelTool: the brush transform must be finite and invertible");
         }
         ToolInputError::BrushTooLarge => {
-            godot_error!("VoxelTool: the mesh covers too many voxels for one operation");
+            godot_error!("VoxelTool: the brush covers too many voxels for one operation");
+        }
+        ToolInputError::GraphWithoutOutput => {
+            godot_error!("VoxelTool: the graph has no SDF output, so it cannot be a brush");
         }
     }
 }
@@ -932,6 +935,54 @@ macro_rules! finish_lod_with {
                 };
                 let transform = to_core_transform(transform);
                 self.run_tool_checked(|ops| ops.stamp_sdf(mesh_sdf, transform, isolevel, sdf_scale));
+            }
+
+            /// Apply the brush within a sphere without stalling the frame:
+            /// the edit spreads over the terrain's next updates, a bounded
+            /// share of blocks each, so a large sphere is carved or added
+            /// over several frames. Each share blends the brush over the
+            /// values found when it applies, as `do_sphere` called then
+            /// would. Upstream runs the edit on a thread instead. Refused
+            /// like `do_sphere` when the area is not editable.
+            #[func]
+            fn do_sphere_async(&mut self, center: Vector3, radius: f32) {
+                let center = to_core_vec3(center);
+                self.run_tool_checked(|ops| ops.do_sphere_async(center, radius));
+            }
+
+            /// Use a `VoxelGeneratorGraph` as a brush, which lets a brush be
+            /// programmed. The graph reads the terrain's signed distance at
+            /// each voxel through its `InputSDF` node, and what its `SDF`
+            /// output returns replaces it, blended by `sdf_strength`. The
+            /// graph should describe a shape of `area_size` voxels, a unit
+            /// one by default: `transform` places, turns and scales it, in
+            /// the terrain's own coordinates. For example, an additive
+            /// sphere brush is an `SdfSphere` of radius 1 combined with the
+            /// input by a `Min`. Requires `channel` SDF.
+            #[func]
+            fn do_graph(
+                &mut self,
+                graph: Gd<crate::voxel_buffer::VoxelGeneratorGraphGD>,
+                transform: Transform3DGd,
+                area_size: Vector3,
+            ) {
+                let compiled = {
+                    let resource = graph.bind();
+                    match voxel_core::generators::graph::CompiledGraph::compile(resource.graph()) {
+                        Ok(compiled) => compiled,
+                        Err(error) => {
+                            godot_error!(
+                                "VoxelToolLodTerrain.do_graph: the graph does not compile: {}",
+                                crate::voxel_buffer::graph_compile_error_report(&error).1
+                            );
+                            return;
+                        }
+                    }
+                };
+                let area_size = to_core_vec3(area_size);
+                self.run_tool_checked(|ops| {
+                    ops.do_graph(&compiled, to_core_transform(transform), area_size)
+                });
             }
         }
     };

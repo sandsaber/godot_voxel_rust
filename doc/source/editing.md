@@ -84,6 +84,42 @@ makes no changes. The source snapshot is limited to 16,777,216 voxels;
 oversized requests report an error. Only voxels inside the brush sphere are
 changed, including when the sphere crosses a data-block boundary.
 
+## Brushes that do not stall: `do_sphere_async` and `do_graph`
+
+Both are only on `VoxelToolLodTerrain`.
+
+`do_sphere_async(center, radius)` applies the brush within a sphere without
+stalling the frame. It returns once a first share is applied, and the rest
+follows over the terrain's next updates, rows of at most 8 blocks per share
+inside a time budget, so a large sphere is carved or added over several
+frames. Each share blends the brush over the values found when it applies.
+Upstream runs the edit on a thread instead. The area is refused like
+`do_sphere` when it is not editable.
+
+`do_graph(graph, transform, area_size)` uses a `VoxelGeneratorGraph` as a
+brush, which lets a brush be programmed. The graph reads the terrain's signed
+distance at each voxel through its `InputSdf` node, and what its `OutputSdf`
+returns replaces it, blended by `sdf_strength`. Describe a shape of
+`area_size` voxels (a unit one by default): `transform` places, turns and
+scales it in the terrain's coordinates. For example, an additive sphere
+brush is an `SdfSphere` of radius 1 combined with the input by a `Min`.
+
+```gdscript
+var graph := VoxelGeneratorGraph.new()
+var sdf := graph.add_node("InputSdf", -1, -1, -1, -1, 0.0)
+var x := graph.add_node("InputX", -1, -1, -1, -1, 0.0)
+var y := graph.add_node("InputY", -1, -1, -1, -1, 0.0)
+var z := graph.add_node("InputZ", -1, -1, -1, -1, 0.0)
+var one := graph.add_node("Constant", -1, -1, -1, -1, 1.0)
+var sphere := graph.add_node("SdfSphere", x, y, z, one, 0.0)
+var union := graph.add_node("Min", sdf, sphere, -1, -1, 0.0)
+graph.add_node("OutputSdf", union, -1, -1, -1, 0.0)
+
+# A sphere 8 voxels wide, as a brush.
+tool.mode = tool.MODE_ADD
+tool.do_graph(graph, Transform3D(Basis().scaled(Vector3(4, 4, 4)), Vector3(100, 40, 100)), Vector3(2, 2, 2))
+```
+
 ## SDF modifier nodes
 
 A modifier blends a shape into the SDF terrain. Add one as a child of a

@@ -3349,6 +3349,11 @@ impl VoxelGeneratorGraphGD {
 }
 
 impl VoxelGeneratorGraphGD {
+    /// The graph under construction, as `do_graph` compiles it.
+    pub(crate) fn graph(&self) -> &voxel_core::generators::graph::Graph {
+        &self.graph
+    }
+
     /// Build the engine-agnostic generator assigned to terrain. An empty graph
     /// becomes a default origin sphere so assigning this resource never
     /// silently turns into Waves. The pinned `use_xz_caching` property gates
@@ -3423,7 +3428,9 @@ fn waves_preset_graph() -> voxel_core::generators::graph::Graph {
 /// Map a core topology error to the pinned `compile()` report fields:
 /// `(node_id, message)`. `node_id` is `-1` when the error is not about a
 /// particular node (cycles). Engine-free for unit testing.
-fn graph_compile_error_report(error: &voxel_core::generators::graph::TopoError) -> (i64, String) {
+pub(crate) fn graph_compile_error_report(
+    error: &voxel_core::generators::graph::TopoError,
+) -> (i64, String) {
     use voxel_core::generators::graph::TopoError;
     match error {
         TopoError::Cycle => (

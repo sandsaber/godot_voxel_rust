@@ -497,6 +497,15 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
         self.recent_draft = 0;
     }
 
+    fn defer_edit(&mut self, area: &Box3i, editor: super::voxel_tool::BoxedBlockEditor) -> bool {
+        // Writes buffered so far belong below the queued edit.
+        if let Err(error) = self.flush() {
+            self.edit_error = Some(error);
+            return false;
+        }
+        self.core.try_defer_edit(*area, editor).is_ok()
+    }
+
     fn copy(&mut self, pos: Vector3i, dst: &mut VoxelBuffer, channels_mask: u8) {
         let Some(max_pos) = add_checked(pos, dst.size()) else {
             return VoxelToolAccess::copy(self, pos, dst, channels_mask);
@@ -1829,5 +1838,137 @@ mod tests {
             ops.do_sphere(Vector3f::new(0.0, -8.0, 0.0), 3.0).unwrap();
             assert!(ops.get_voxel_f(Vector3i::new(0, -8, 0)) > 0.0);
         }
+    }
+
+    /// `do_sphere_async` returns before the whole sphere is edited, and
+    /// finishes over the next updates with the result of `do_sphere`.
+    #[test]
+    fn sphere_async_spreads_over_updates_and_matches_the_immediate_sphere() {
+        let sdf = ChannelId::Sdf.index();
+        let center = Vector3f::new(0.0, 8.0, 0.0);
+        let state = sdf_state(false);
+        let mut immediate = fixed_lod_core();
+        load_around_origin(&mut immediate);
+        let mut deferred = fixed_lod_core();
+        load_around_origin(&mut deferred);
+
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut immediate);
+            VoxelToolOps::new(&state, &mut access)
+                .do_sphere(center, 12.0)
+                .unwrap();
+        }
+        assert!(immediate
+            .data()
+            .block_snapshot(Vector3i::zero(), 0)
+            .is_some_and(|block| block.is_modified()));
+        assert_eq!(immediate.pending_deferred_edit_count(), 0);
+
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut deferred);
+            let mut ops = VoxelToolOps::new(&state, &mut access);
+            assert!(ops.is_area_editable(&crate::math::Box3i::from_min_max(
+                Vector3i::splat(-6),
+                Vector3i::splat(22)
+            )));
+            ops.do_sphere_async(center, 12.0).unwrap();
+            assert!(access.take_edit_error().is_none());
+        }
+        assert_eq!(deferred.pending_deferred_edit_count(), 1);
+        // The first row of blocks went through, not the one at the center:
+        // rows are applied from the low corner.
+        assert!(deferred
+            .data()
+            .block_snapshot(Vector3i::new(-1, -1, -1), 0)
+            .is_some_and(|block| block.is_modified()));
+        assert!(!deferred
+            .data()
+            .block_snapshot(Vector3i::zero(), 0)
+            .is_some_and(|block| block.is_modified()));
+        assert!(
+            resident_voxel_f(&deferred, Vector3i::zero(), Vector3i::splat(8), sdf).unwrap() > 0.0
+        );
+
+        for _ in 0..8 {
+            tick(&mut deferred);
+        }
+        assert_eq!(deferred.pending_deferred_edit_count(), 0);
+        for local in [Vector3i::splat(8), Vector3i::splat(0), Vector3i::splat(15)] {
+            for block in [
+                Vector3i::new(-1, -1, -1),
+                Vector3i::zero(),
+                Vector3i::new(1, 1, 1),
+            ] {
+                assert_eq!(
+                    resident_voxel_f(&deferred, block, local, sdf),
+                    resident_voxel_f(&immediate, block, local, sdf),
+                    "{block:?} {local:?}"
+                );
+            }
+        }
+        assert!(
+            resident_voxel_f(&deferred, Vector3i::zero(), Vector3i::splat(8), sdf).unwrap() < 0.0
+        );
+    }
+
+    /// A graph brush edits the terrain like the other brushes: the blocks
+    /// it reaches are marked and the values change.
+    #[test]
+    fn graph_brush_adds_a_bump_to_the_terrain() {
+        use crate::generators::graph::{CompiledGraph, Graph, NodeKind};
+        let sdf = ChannelId::Sdf.index();
+        let mut graph = Graph::new();
+        let input_sdf = graph.push(NodeKind::InputSdf);
+        let x = graph.push(NodeKind::InputX);
+        let y = graph.push(NodeKind::InputY);
+        let z = graph.push(NodeKind::InputZ);
+        let radius = graph.push(NodeKind::Constant(1.0));
+        let sphere = graph.push(NodeKind::SdfSphere {
+            x: Some(crate::generators::graph::GraphPort::new(x)),
+            y: Some(crate::generators::graph::GraphPort::new(y)),
+            z: Some(crate::generators::graph::GraphPort::new(z)),
+            radius: Some(crate::generators::graph::GraphPort::new(radius)),
+        });
+        let union = graph.push(NodeKind::Min {
+            a: Some(crate::generators::graph::GraphPort::new(input_sdf)),
+            b: Some(crate::generators::graph::GraphPort::new(sphere)),
+        });
+        graph.push(NodeKind::OutputSdf {
+            a: Some(crate::generators::graph::GraphPort::new(union)),
+        });
+        let graph = CompiledGraph::compile(&graph).unwrap();
+
+        let mut core = fixed_lod_core();
+        load_around_origin(&mut core);
+        let state = sdf_state(false);
+        let center = Vector3f::new(0.0, 8.0, 0.0);
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut core);
+            let mut ops = VoxelToolOps::new(&state, &mut access);
+            assert!(ops.get_voxel_f(Vector3i::new(0, 8, 0)) > 0.0);
+            ops.do_graph(
+                &graph,
+                crate::math::Transform3f {
+                    basis: crate::math::Basis3f {
+                        rows: [
+                            Vector3f::new(4.0, 0.0, 0.0),
+                            Vector3f::new(0.0, 4.0, 0.0),
+                            Vector3f::new(0.0, 0.0, 4.0),
+                        ],
+                    },
+                    origin: center,
+                },
+                Vector3f::splat(2.0),
+            )
+            .unwrap();
+        }
+        assert!(
+            resident_voxel_f(&core, Vector3i::zero(), Vector3i::new(0, 8, 0), sdf).unwrap() < -3.0
+        );
+        assert!(core
+            .data()
+            .block_snapshot(Vector3i::zero(), 0)
+            .unwrap()
+            .is_modified());
     }
 }

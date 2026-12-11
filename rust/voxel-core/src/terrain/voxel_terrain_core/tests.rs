@@ -15696,3 +15696,64 @@ fn refresh_reaches_blocks_of_level_one_and_leaves_saved_data_alone() {
     assert!(sdf_at(&core, Vector3i::new(4, 0, 0), 1, probe) < 0.0);
     assert!(sdf_at(&core, Vector3i::new(8, 0, 0), 1, probe) < 0.0);
 }
+
+#[test]
+fn deferred_edit_applies_disjoint_shares_over_updates() {
+    let (mut core, _stack) = refresh_terrain(Arc::new(MemoryStream::new()));
+    for x in 0..5 {
+        for y in 0..2 {
+            for z in 0..5 {
+                load_generated(&core, Vector3i::new(x, y, z), 0);
+            }
+        }
+    }
+    let visited: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<Vector3i>>> =
+        Default::default();
+    let seen = Arc::clone(&visited);
+    let area = Box3i::new(Vector3i::zero(), Vector3i::new(80, 32, 80));
+    let editor = Box::new(move |voxels: &mut VoxelBuffer, origin: Vector3i| {
+        let sdf = ChannelId::Sdf.index();
+        let mut written = false;
+        for z in 0..16 {
+            for y in 0..16 {
+                for x in 0..16 {
+                    let position = origin + Vector3i::new(x, y, z);
+                    seen.lock().unwrap().insert(position);
+                    voxels.set_voxel_f(1.5, x, y, z, sdf);
+                    written = true;
+                }
+            }
+        }
+        written
+    });
+    core.try_defer_edit(area, editor).unwrap();
+    // One row of the five blocks along X, not more.
+    assert_eq!(core.pending_deferred_edit_count(), 1);
+    assert_eq!(visited.lock().unwrap().len(), 5 * 16 * 16 * 16);
+
+    core.try_process(&[]).unwrap();
+    assert_eq!(
+        core.pending_deferred_edit_count(),
+        1,
+        "an update applies a bounded number of rows"
+    );
+    assert!(core.try_flush_deferred_edits().is_ok());
+    assert_eq!(core.pending_deferred_edit_count(), 0);
+
+    // Ten rows of five blocks, every voxel exactly once.
+    let visited = visited.lock().unwrap();
+    assert_eq!(visited.len(), 80 * 32 * 80);
+    assert!(visited.contains(&Vector3i::zero()));
+    assert!(visited.contains(&Vector3i::new(79, 31, 79)));
+    // The channel quantizes the written `1.5`.
+    assert!(
+        (sdf_at(&core, Vector3i::new(4, 1, 4), 0, Vector3i::splat(15)) - 1.5).abs() < 0.01,
+        "the last block of the last row is edited"
+    );
+    assert!(core
+        .data()
+        .block_snapshot(Vector3i::new(4, 1, 4), 0)
+        .unwrap()
+        .is_modified());
+    assert!(!core.take_edited_areas().is_empty());
+}

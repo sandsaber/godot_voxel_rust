@@ -17,13 +17,16 @@ use crate::math::vector3::math as v3;
 
 use super::mesh_sdf::MeshSdf;
 use super::raycast::voxel_raycast;
+use crate::generators::graph::{CompiledGraph, CompiledScratch, GraphInputs, GraphOutput};
 use crate::math::{Box3i, Color, Color8, Transform3f, Vector3f, Vector3i, Vector4i};
 use crate::storage::mixel4;
 use crate::storage::voxel_buffer::{
     channel_id_from_index, get_default_raw_value, raw_voxel_to_real, real_to_raw_voxel,
     MAX_CHANNELS, SDF_FAR_INSIDE, SDF_FAR_OUTSIDE,
 };
-use crate::storage::{Allocator, ChannelDepth, ChannelId, MetadataValue, VoxelBuffer};
+use crate::storage::{
+    Allocator, ChannelDepth, ChannelId, MetadataValue, VoxelAreaEditor, VoxelBuffer,
+};
 use std::sync::Arc;
 
 /// How a brush combines its shape with existing voxels. Matches upstream
@@ -125,6 +128,8 @@ pub enum ToolInputError {
     InvalidTransform,
     /// A mesh brush covers more voxels than the port edits in one operation.
     BrushTooLarge,
+    /// A graph brush has no SDF output node.
+    GraphWithoutOutput,
 }
 
 /// Shared brush state of every `VoxelTool` implementation. Defaults match the
@@ -303,6 +308,14 @@ impl VoxelToolState {
     }
 }
 
+/// A block edit that can be kept and applied later, during the target's
+/// updates.
+pub trait DeferredBlockEditor: VoxelAreaEditor + Send + Sync {}
+impl<T: VoxelAreaEditor + Send + Sync> DeferredBlockEditor for T {}
+
+/// An edit queued with [`VoxelToolAccess::defer_edit`].
+pub type BoxedBlockEditor = Box<dyn DeferredBlockEditor>;
+
 /// Lower-level voxel access implemented by each tool target.
 ///
 /// Positions are in the target's voxel space. Reads and writes outside the
@@ -328,6 +341,14 @@ pub trait VoxelToolAccess {
 
     /// Called once after an operation wrote `area`.
     fn post_edit(&mut self, area: &Box3i);
+
+    /// Queue `editor` over `area`, to apply over the target's next updates,
+    /// and return `true`. A target that only edits at once returns `false`,
+    /// and the caller edits now.
+    fn defer_edit(&mut self, area: &Box3i, editor: BoxedBlockEditor) -> bool {
+        let _ = (area, editor);
+        false
+    }
 
     /// Value attached to the voxel at `pos`, or `None` when it carries none,
     /// lies outside the target, or the target has no metadata.
@@ -514,6 +535,173 @@ fn mesh_voxel_bounds(mesh_sdf: &MeshSdf, local_to_world: &Transform3f) -> Option
     let extent = |axis: i32| axis.max(0) as u128;
     let volume = extent(bounds.size.x) * extent(bounds.size.y) * extent(bounds.size.z);
     (volume <= MAX_MESH_BRUSH_VOXELS).then_some(bounds)
+}
+
+/// Voxels a graph brush covers at most: the distances of its whole area are
+/// read before the graph runs.
+pub const MAX_GRAPH_BRUSH_VOXELS: u64 = 1 << 24;
+
+/// Scratch of [`evaluate_graph_brush`], reused from slice to slice.
+#[derive(Default)]
+struct GraphBrushScratch {
+    x: Vec<f32>,
+    z: Vec<f32>,
+    outputs: Vec<(GraphOutput, Vec<f32>)>,
+    graph: CompiledScratch,
+}
+
+/// First SDF output of `graph` at each position of `scratch`-reused slices.
+fn first_sdf_output(outputs: &[(GraphOutput, Vec<f32>)]) -> &[f32] {
+    outputs
+        .iter()
+        .find(|(kind, _)| matches!(kind, GraphOutput::Sdf))
+        .map(|(_, values)| values.as_slice())
+        .unwrap_or(&[])
+}
+
+/// Output SDF of `graph` at each position, given the distance `sdf` it reads
+/// there. Positions are in the graph's own space: those sharing their Y are
+/// evaluated in one slice, the others are split apart until they do.
+fn evaluate_graph_brush(
+    graph: &CompiledGraph,
+    positions: &[Vector3f],
+    sdf: &[f32],
+    out: &mut [f32],
+    scratch: &mut GraphBrushScratch,
+) {
+    let Some(&first) = positions.first() else {
+        return;
+    };
+    if positions.iter().all(|position| position.y == first.y) {
+        scratch.x.clear();
+        scratch.z.clear();
+        for position in positions {
+            scratch.x.push(position.x);
+            scratch.z.push(position.z);
+        }
+        graph.generate_slice_with_sdf_input(
+            &GraphInputs {
+                x: &scratch.x,
+                y: first.y,
+                z: &scratch.z,
+            },
+            sdf,
+            positions.len(),
+            &mut scratch.graph,
+            &mut scratch.outputs,
+        );
+        let result = first_sdf_output(&scratch.outputs);
+        out.copy_from_slice(result);
+        return;
+    }
+    let (low, high) = positions.split_at(positions.len() / 2);
+    let (sdf_low, sdf_high) = sdf.split_at(low.len());
+    let (out_low, out_high) = out.split_at_mut(low.len());
+    evaluate_graph_brush(graph, low, sdf_low, out_low, scratch);
+    evaluate_graph_brush(graph, high, sdf_high, out_high, scratch);
+}
+
+/// A brush as a block editor: what `VoxelToolOps::rasterize` writes, into the
+/// voxels of whichever block it is given. Lets a target apply one brush over
+/// several updates.
+struct BrushEdit {
+    shape: BrushShape,
+    state: VoxelToolState,
+    /// Voxels the brush reaches, in the target's space.
+    area: Box3i,
+}
+
+impl BrushEdit {
+    /// Write the brush into the part of the block that it reaches. Returns
+    /// whether any voxel changed.
+    fn write(&self, voxels: &mut VoxelBuffer, origin_in_voxels: Vector3i) -> bool {
+        let part = self
+            .area
+            .clipped(Box3i::new(origin_in_voxels, voxels.size()));
+        if part.is_empty() {
+            return false;
+        }
+        let channel = self.state.channel_index();
+        let mode = self.state.mode;
+        let sdf_scale = self.state.sdf_scale;
+        let strength = self.state.sdf_strength;
+        let mut written = false;
+        for pos in part.iter_cells() {
+            let local = pos - origin_in_voxels;
+            let fpos = conv::vec3i_to_vec3f(pos);
+            if channel == ChannelId::Sdf.index() {
+                if mode == ToolMode::TexturePaint {
+                    let depth = self.shape.paint_depth(fpos);
+                    if self.shape.sdf(fpos, 1.0) <= 0.0 && self.paint(voxels, local, depth) {
+                        written = true;
+                    }
+                    continue;
+                }
+                let depth = voxels.channel_depth(channel);
+                let existing = voxels.get_voxel(local.x, local.y, local.z, channel);
+                let blended = blend_sdf(
+                    raw_voxel_to_real(existing, depth),
+                    self.shape.sdf(fpos, sdf_scale),
+                    mode,
+                    strength,
+                );
+                if real_to_raw_voxel(blended, depth) == existing {
+                    continue;
+                }
+                voxels.set_voxel_f(blended, local.x, local.y, local.z, channel);
+            } else {
+                if !self.shape.is_inside(fpos) {
+                    continue;
+                }
+                let value = if mode == ToolMode::Remove {
+                    self.state.eraser_value
+                } else {
+                    self.state.value
+                };
+                if value == voxels.get_voxel(local.x, local.y, local.z, channel) {
+                    continue;
+                }
+                voxels.set_voxel(value, local.x, local.y, local.z, channel);
+            }
+            written = true;
+        }
+        written
+    }
+
+    /// `VoxelToolOps::paint` over a buffer. Returns whether the voxel changed.
+    fn paint(&self, voxels: &mut VoxelBuffer, local: Vector3i, depth: f32) -> bool {
+        let params = self.state.texture;
+        let indices_channel = ChannelId::Indices.index();
+        let weights_channel = ChannelId::Weights.index();
+        let (before_indices, before_weights) = (
+            voxels.get_voxel(local.x, local.y, local.z, indices_channel),
+            voxels.get_voxel(local.x, local.y, local.z, weights_channel),
+        );
+        let target_weight = params.opacity * funcs::clamp(params.sharpness * depth, 0.0, 1.0);
+        let (mut packed_indices, mut packed_weights) =
+            (before_indices as u16, before_weights as u16);
+        mixel4::blend_texture_packed_u16(
+            params.index as u8,
+            target_weight,
+            &mut packed_indices,
+            &mut packed_weights,
+        );
+        let indices = u64::from(packed_indices);
+        let weights = u64::from(packed_weights);
+        voxels.set_voxel(indices, local.x, local.y, local.z, indices_channel);
+        voxels.set_voxel(weights, local.x, local.y, local.z, weights_channel);
+        indices != before_indices || weights != before_weights
+    }
+}
+
+impl VoxelAreaEditor for BrushEdit {
+    fn wants_block(&mut self, _block_position: Vector3i) -> bool {
+        true
+    }
+
+    fn edit_block(&mut self, voxels: &mut VoxelBuffer, origin_in_voxels: Vector3i) -> bool {
+        self.write(voxels, origin_in_voxels)
+    }
 }
 
 /// A brush shape: a signed distance plus an inside test, in voxel space.
@@ -934,6 +1122,113 @@ impl<'a> VoxelToolOps<'a> {
         let shape = BrushShape::Sphere { center, radius };
         let area = self.editable_area(shape.bounds())?;
         self.rasterize(&area, &shape);
+        self.access.post_edit(&area);
+        Ok(())
+    }
+
+    /// Apply the brush within a sphere without stalling the caller: a target
+    /// that can defer edits applies it over its next updates, a bounded share
+    /// each, and any other applies it at once. Matches `do_sphere_async`.
+    pub fn do_sphere_async(&mut self, center: Vector3f, radius: f32) -> Result<(), ToolInputError> {
+        validate_finite(center)?;
+        if !radius.is_finite() {
+            return Err(ToolInputError::NonFiniteInput);
+        }
+        let shape = BrushShape::Sphere { center, radius };
+        let area = self.editable_area(shape.bounds())?;
+        let edit = BrushEdit {
+            shape,
+            state: self.state.clone(),
+            area,
+        };
+        if self.access.defer_edit(&area, Box::new(edit)) {
+            return Ok(());
+        }
+        let shape = BrushShape::Sphere { center, radius };
+        self.rasterize(&area, &shape);
+        self.access.post_edit(&area);
+        Ok(())
+    }
+
+    /// Use a compiled graph as a brush, which lets a brush be programmed:
+    /// the graph reads the distance already stored at each voxel of the area
+    /// through its `InputSdf` nodes, and what its SDF output returns replaces
+    /// it, blended by `sdf_strength`. `transform` places, turns and scales
+    /// `graph_base_size`, the size the shape was designed at: positions reach
+    /// the graph in that local space, distances come back scaled like it.
+    /// Matches `do_graph`.
+    pub fn do_graph(
+        &mut self,
+        graph: &CompiledGraph,
+        transform: Transform3f,
+        graph_base_size: Vector3f,
+    ) -> Result<(), ToolInputError> {
+        validate_finite(transform.origin)?;
+        validate_finite(graph_base_size)?;
+        if !transform
+            .basis
+            .rows
+            .iter()
+            .all(|row| validate_finite(*row).is_ok())
+        {
+            return Err(ToolInputError::NonFiniteInput);
+        }
+        let Some(inverse) = transform.inverse() else {
+            return Err(ToolInputError::InvalidTransform);
+        };
+        // The length of the scale vector, as upstream.
+        let graph_scale = v3::length(transform.basis.get_scale_abs());
+        if !graph_scale.is_finite() || graph_scale <= 0.0 {
+            return Err(ToolInputError::InvalidTransform);
+        }
+        if self.channel_index() != ChannelId::Sdf.index() {
+            return Err(ToolInputError::RequiresSdfChannel);
+        }
+        if !graph.nodes().iter().any(|node| node.kind.is_output()) {
+            return Err(ToolInputError::GraphWithoutOutput);
+        }
+        // The box the shape covers once placed, however it is turned, and
+        // the two voxels the SDF blends over.
+        let [row_x, row_y, row_z] = transform.basis.rows;
+        let extent = |row: Vector3f| {
+            row.x.abs() * graph_base_size.x
+                + row.y.abs() * graph_base_size.y
+                + row.z.abs() * graph_base_size.z
+        };
+        let half = Vector3f::new(extent(row_x), extent(row_y), extent(row_z)) * 0.5;
+        let shape = BrushShape::Box {
+            center: transform.origin,
+            half_size: half,
+        };
+        let area = self.editable_area(shape.bounds())?;
+        if area.size.volume_u64() > MAX_GRAPH_BRUSH_VOXELS {
+            return Err(ToolInputError::BrushTooLarge);
+        }
+        let channel = self.channel_index();
+        let strength = self.state.sdf_strength;
+        let inv_graph_scale = 1.0 / graph_scale;
+
+        // Distances the graph reads, one per voxel, in the graph's scale.
+        let mut positions = Vec::new();
+        let mut sdf = Vec::new();
+        for pos in area.iter_cells() {
+            positions.push(inverse.xform(conv::vec3i_to_vec3f(pos)));
+            sdf.push(self.access.get_voxel_f(pos, channel) * inv_graph_scale);
+        }
+        let mut output = vec![0.0; sdf.len()];
+        evaluate_graph_brush(
+            graph,
+            &positions,
+            &sdf,
+            &mut output,
+            &mut GraphBrushScratch::default(),
+        );
+        for ((pos, existing), result) in area.iter_cells().zip(&sdf).zip(&output) {
+            let blended = funcs::lerp_f32(*existing, *result, strength) * graph_scale;
+            if blended.is_finite() {
+                self.access.set_voxel_f(pos, channel, blended);
+            }
+        }
         self.access.post_edit(&area);
         Ok(())
     }
@@ -3118,5 +3413,364 @@ mod tests {
         );
         assert!(sphere.is_inside(Vector3f::new(10.0, 10.0, 10.0)));
         assert!(!sphere.is_inside(Vector3f::new(13.0, 10.0, 10.0)));
+    }
+
+    /// A buffer of every channel the brush writes, with values the brush
+    /// changes.
+    fn brush_buffer(sdf_fill: f32) -> VoxelBuffer {
+        let mut buffer = sdf_buffer(32, ChannelDepth::Bit16, sdf_fill);
+        for (channel, depth, value) in [
+            (ChannelId::Type, ChannelDepth::Bit16, 5),
+            (ChannelId::Indices, ChannelDepth::Bit16, 0x2103),
+            (ChannelId::Weights, ChannelDepth::Bit16, 0x4000),
+        ] {
+            buffer.set_channel_depth(channel.index(), depth);
+            buffer.clear_channel(channel.index(), value);
+        }
+        buffer
+    }
+
+    /// `BrushEdit`, handed block by block the way a target that defers edits
+    /// does, writes what the immediate brush writes, in every mode.
+    #[test]
+    fn brush_edit_over_blocks_matches_the_immediate_brush() {
+        let center = Vector3f::splat(16.0);
+        let radius = 4.0;
+        // Adding only shows on empty ground; removing and setting on solid.
+        let cases = [
+            (ChannelId::Sdf, ToolMode::Add, SDF_FAR_OUTSIDE),
+            (ChannelId::Sdf, ToolMode::Remove, SDF_FAR_INSIDE),
+            (ChannelId::Sdf, ToolMode::Set, SDF_FAR_INSIDE),
+            (ChannelId::Sdf, ToolMode::TexturePaint, SDF_FAR_INSIDE),
+            (ChannelId::Type, ToolMode::Add, SDF_FAR_INSIDE),
+            (ChannelId::Type, ToolMode::Remove, SDF_FAR_INSIDE),
+        ];
+        for (channel, mode, fill) in cases {
+            let state = VoxelToolState {
+                channel: channel as u8,
+                mode,
+                value: 7,
+                eraser_value: 3,
+                ..VoxelToolState::default()
+            };
+            let mut immediate = brush_buffer(fill);
+            {
+                let mut access = BufferToolAccess::new(&mut immediate);
+                VoxelToolOps::new(&state, &mut access)
+                    .do_sphere(center, radius)
+                    .unwrap();
+            }
+
+            let mut deferred = brush_buffer(fill);
+            let shape = BrushShape::Sphere { center, radius };
+            let area = shape.bounds();
+            let edit = BrushEdit {
+                shape,
+                state: state.clone(),
+                area,
+            };
+            assert_eq!(area, Box3i::new(Vector3i::splat(10), Vector3i::splat(12)));
+            let mut any_change = false;
+            for z in [8, 16] {
+                for y in [8, 16] {
+                    for x in [8, 16] {
+                        let origin = Vector3i::new(x, y, z);
+                        let mut block = VoxelBuffer::with_size(Vector3i::splat(8));
+                        for channel in 0..MAX_CHANNELS {
+                            block.set_channel_depth(channel, deferred.channel_depth(channel));
+                        }
+                        for dz in 0..8 {
+                            for dy in 0..8 {
+                                for dx in 0..8 {
+                                    for channel in 0..MAX_CHANNELS {
+                                        let value = deferred.get_voxel(
+                                            origin.x + dx,
+                                            origin.y + dy,
+                                            origin.z + dz,
+                                            channel,
+                                        );
+                                        block.set_voxel(value, dx, dy, dz, channel);
+                                    }
+                                }
+                            }
+                        }
+                        if edit.write(&mut block, origin) {
+                            any_change = true;
+                        }
+                        for dz in 0..8 {
+                            for dy in 0..8 {
+                                for dx in 0..8 {
+                                    for channel in 0..MAX_CHANNELS {
+                                        let value = block.get_voxel(dx, dy, dz, channel);
+                                        deferred.set_voxel(
+                                            value,
+                                            origin.x + dx,
+                                            origin.y + dy,
+                                            origin.z + dz,
+                                            channel,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(any_change, "{channel:?} {mode:?} changes something");
+            for z in 0..32 {
+                for y in 0..32 {
+                    for x in 0..32 {
+                        for channel in 0..MAX_CHANNELS {
+                            assert_eq!(
+                                immediate.get_voxel(x, y, z, channel),
+                                deferred.get_voxel(x, y, z, channel),
+                                "{channel:?} {mode:?} at ({x}, {y}, {z})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A target that cannot defer edits gets the brush at once.
+    #[test]
+    fn sphere_async_on_a_buffer_edits_at_once() {
+        let state = VoxelToolState {
+            channel: ChannelId::Sdf as u8,
+            ..VoxelToolState::default()
+        };
+        let mut buffer = sdf_buffer(32, ChannelDepth::Bit16, SDF_FAR_OUTSIDE);
+        {
+            let mut access = BufferToolAccess::new(&mut buffer);
+            VoxelToolOps::new(&state, &mut access)
+                .do_sphere_async(Vector3f::splat(16.0), 4.0)
+                .unwrap();
+        }
+        let sdf = ChannelId::Sdf.index();
+        assert!(buffer.get_voxel_f(16, 16, 16, sdf) < -3.0);
+        assert!(
+            approximate(buffer.get_voxel_f(0, 0, 0, sdf), SDF_FAR_OUTSIDE, 1.0),
+            "the far corner is left alone"
+        );
+    }
+
+    /// A unit sphere unioned with the SDF the brush reads: an additive
+    /// brush, designed for a shape of unit size.
+    fn additive_sphere_graph() -> CompiledGraph {
+        use crate::generators::graph::{Graph, NodeKind};
+        let mut graph = Graph::new();
+        let sdf = graph.push(NodeKind::InputSdf);
+        let x = graph.push(NodeKind::InputX);
+        let y = graph.push(NodeKind::InputY);
+        let z = graph.push(NodeKind::InputZ);
+        let radius = graph.push(NodeKind::Constant(1.0));
+        let port = crate::generators::graph::GraphPort::new;
+        let sphere = graph.push(NodeKind::SdfSphere {
+            x: Some(port(x)),
+            y: Some(port(y)),
+            z: Some(port(z)),
+            radius: Some(port(radius)),
+        });
+        let union = graph.push(NodeKind::Min {
+            a: Some(port(sdf)),
+            b: Some(port(sphere)),
+        });
+        graph.push(NodeKind::OutputSdf {
+            a: Some(port(union)),
+        });
+        CompiledGraph::compile(&graph).expect("the brush graph compiles")
+    }
+
+    #[test]
+    fn sdf_input_feeds_the_graph_and_defaults_to_zero() {
+        use crate::generators::graph::{Graph, NodeKind};
+        let mut graph = Graph::new();
+        let sdf = graph.push(NodeKind::InputSdf);
+        graph.push(NodeKind::OutputSdf {
+            a: Some(crate::generators::graph::GraphPort::new(sdf)),
+        });
+        let compiled = CompiledGraph::compile(&graph).unwrap();
+        // The node spec round-trips, for the Godot binding and the editor.
+        let spec = crate::generators::graph::node_kind_to_spec(&NodeKind::InputSdf);
+        assert_eq!(spec.kind, "InputSdf");
+        assert!(matches!(
+            crate::generators::graph::node_kind_from_spec("InputSdf", -1, -1, -1, -1, 0.0),
+            Some(NodeKind::InputSdf)
+        ));
+
+        let x = [1.0, 2.0, 3.0];
+        let z = [0.0, 0.0, 0.0];
+        let inputs = GraphInputs {
+            x: &x,
+            y: 0.0,
+            z: &z,
+        };
+        let mut scratch = CompiledScratch::new();
+        let mut outputs = Vec::new();
+        compiled.generate_slice_with_sdf_input(
+            &inputs,
+            &[5.0, 6.0, 7.0],
+            3,
+            &mut scratch,
+            &mut outputs,
+        );
+        assert_eq!(outputs[0].1, vec![5.0, 6.0, 7.0]);
+        // Generating terrain without an input reads zero, as upstream.
+        compiled.generate_slice(&inputs, 3, &mut scratch, &mut outputs, false);
+        assert_eq!(outputs[0].1, vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn graph_brush_adds_a_unit_sphere_placed_by_the_transform() {
+        use crate::generators::graph::GraphPort;
+        let _ = GraphPort::new;
+        let graph = additive_sphere_graph();
+        let sdf = ChannelId::Sdf.index();
+        let center = Vector3f::splat(16.0);
+        // The brush was designed for a shape of size 1; the transform makes
+        // it 4 voxels wide, turned or not.
+        let run = |rows: [Vector3f; 3]| -> VoxelBuffer {
+            let mut buffer = sdf_buffer(32, ChannelDepth::Bit16, SDF_FAR_OUTSIDE);
+            let state = VoxelToolState {
+                channel: ChannelId::Sdf as u8,
+                ..VoxelToolState::default()
+            };
+            let transform = Transform3f {
+                basis: crate::math::Basis3f { rows },
+                origin: center,
+            };
+            {
+                let mut access = BufferToolAccess::new(&mut buffer);
+                VoxelToolOps::new(&state, &mut access)
+                    .do_graph(&graph, transform, Vector3f::splat(2.0))
+                    .unwrap();
+            }
+            buffer
+        };
+        let scaled = run([
+            Vector3f::new(4.0, 0.0, 0.0),
+            Vector3f::new(0.0, 4.0, 0.0),
+            Vector3f::new(0.0, 0.0, 4.0),
+        ]);
+        // A unit sphere is 4 voxels wide. Distances come back multiplied by
+        // the length of the scale vector, as upstream does: `4 * sqrt(3)`.
+        let graph_scale = 4.0 * 3f32.sqrt();
+        assert!(
+            approximate(scaled.get_voxel_f(16, 16, 16, sdf), -graph_scale, 0.2),
+            "center {}",
+            scaled.get_voxel_f(16, 16, 16, sdf)
+        );
+        assert!(
+            scaled.get_voxel_f(20, 16, 16, sdf).abs() < 0.3,
+            "surface {}",
+            scaled.get_voxel_f(20, 16, 16, sdf)
+        );
+        // A quarter radius out, still inside the brush's area: a quarter of
+        // a scaled radius.
+        assert!(
+            approximate(scaled.get_voxel_f(21, 16, 16, sdf), graph_scale * 0.25, 0.3),
+            "{}",
+            scaled.get_voxel_f(21, 16, 16, sdf)
+        );
+        assert!(
+            approximate(scaled.get_voxel_f(0, 0, 0, sdf), SDF_FAR_OUTSIDE, 1.0),
+            "outside the brush nothing changes"
+        );
+
+        // Turned by 30 degrees around Y: the same sphere. Its area is
+        // larger, so the two agree over the smaller one.
+        let (sin, cos) = (0.5, 3f32.sqrt() * 0.5);
+        let turned = run([
+            Vector3f::new(4.0 * cos, 0.0, 4.0 * sin),
+            Vector3f::new(0.0, 4.0, 0.0),
+            Vector3f::new(-4.0 * sin, 0.0, 4.0 * cos),
+        ]);
+        for z in 10..22 {
+            for y in 10..22 {
+                for x in 10..22 {
+                    assert!(
+                        approximate(
+                            turned.get_voxel_f(x, y, z, sdf),
+                            scaled.get_voxel_f(x, y, z, sdf),
+                            0.02
+                        ),
+                        "({x}, {y}, {z}): {} vs {}",
+                        turned.get_voxel_f(x, y, z, sdf),
+                        scaled.get_voxel_f(x, y, z, sdf)
+                    );
+                }
+            }
+        }
+        // Neither brush truncates the sphere: within three voxels of its
+        // center every voxel is solid.
+        for brush in [&scaled, &turned] {
+            let mut solid = 0;
+            for z in -3..=3 {
+                for y in -3..=3 {
+                    for x in -3..=3 {
+                        if x * x + y * y + z * z <= 9 {
+                            assert!(brush.get_voxel_f(16 + x, 16 + y, 16 + z, sdf) < 0.0);
+                            solid += 1;
+                        }
+                    }
+                }
+            }
+            assert!(solid > 100);
+        }
+    }
+
+    #[test]
+    fn graph_brush_reports_what_it_cannot_do() {
+        use crate::generators::graph::{Graph, NodeKind};
+        let graph = additive_sphere_graph();
+        let center = Vector3f::splat(16.0);
+        let size = Vector3f::splat(2.0);
+        let transform = |rows: [Vector3f; 3]| Transform3f {
+            basis: crate::math::Basis3f { rows },
+            origin: center,
+        };
+        let unit = [
+            Vector3f::new(1.0, 0.0, 0.0),
+            Vector3f::new(0.0, 1.0, 0.0),
+            Vector3f::new(0.0, 0.0, 1.0),
+        ];
+        let mut buffer = sdf_buffer(32, ChannelDepth::Bit16, SDF_FAR_OUTSIDE);
+        let mut state = VoxelToolState::default();
+        {
+            let mut access = BufferToolAccess::new(&mut buffer);
+            assert_eq!(
+                VoxelToolOps::new(&state, &mut access).do_graph(&graph, transform(unit), size),
+                Err(ToolInputError::RequiresSdfChannel)
+            );
+        }
+        state.channel = ChannelId::Sdf as u8;
+        {
+            let mut access = BufferToolAccess::new(&mut buffer);
+            assert_eq!(
+                VoxelToolOps::new(&state, &mut access).do_graph(
+                    &graph,
+                    transform([Vector3f::zero(); 3]),
+                    size
+                ),
+                Err(ToolInputError::InvalidTransform)
+            );
+            assert_eq!(
+                VoxelToolOps::new(&state, &mut access).do_graph(
+                    &graph,
+                    transform(unit),
+                    Vector3f::new(f32::NAN, 2.0, 2.0)
+                ),
+                Err(ToolInputError::NonFiniteInput)
+            );
+        }
+        let mut outputless = Graph::new();
+        outputless.push(NodeKind::Constant(1.0));
+        let outputless = CompiledGraph::compile(&outputless).unwrap();
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert_eq!(
+            VoxelToolOps::new(&state, &mut access).do_graph(&outputless, transform(unit), size),
+            Err(ToolInputError::GraphWithoutOutput)
+        );
     }
 }

@@ -781,6 +781,65 @@ func _exercise_terrain_tool(lod: bool) -> void:
 			"VoxelToolLodTerrain.stamp_sdf applies the mesh brush"
 		)
 
+		# A large sphere that does not stall the frame: the edit spreads over
+		# the following frames and ends like `do_sphere` would.
+		var async_center := _air_above_ground(tool)
+		tool.mode = tool.MODE_ADD
+		tool.do_sphere_async(Vector3(async_center), 9.0)
+		var async_far := Vector3i(4096, 0, -4096)
+		tool.do_sphere_async(Vector3(async_far), 3.0)
+		for i in 12:
+			await get_tree().process_frame
+		var async_rise := async_center + Vector3i(0, 5, 0)
+		_ok(
+			float(tool.get_voxel_f(async_center)) < -1.0
+			and float(tool.get_voxel_f(async_rise)) < 0.0
+			and float(tool.get_voxel_f(async_center + Vector3i(0, 12, 0))) > 0.0,
+			"VoxelToolLodTerrain.do_sphere_async adds a sphere over the following frames"
+		)
+		_ok(
+			int(tool.get_voxel(async_far)) == 0,
+			"do_sphere_async is refused outside the loaded area"
+		)
+
+		# A graph as a brush: a unit sphere unioned with the SDF it reads,
+		# scaled by the transform.
+		var brush: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+		var brush_sdf: int = brush.add_node("InputSdf", -1, -1, -1, -1, 0.0)
+		var brush_x: int = brush.add_node("InputX", -1, -1, -1, -1, 0.0)
+		var brush_y: int = brush.add_node("InputY", -1, -1, -1, -1, 0.0)
+		var brush_z: int = brush.add_node("InputZ", -1, -1, -1, -1, 0.0)
+		var brush_one: int = brush.add_node("Constant", -1, -1, -1, -1, 1.0)
+		var brush_sphere: int = brush.add_node("SdfSphere", brush_x, brush_y, brush_z, brush_one, 0.0)
+		var brush_union: int = brush.add_node("Min", brush_sdf, brush_sphere, -1, -1, 0.0)
+		brush.add_node("OutputSdf", brush_union, -1, -1, -1, 0.0)
+		var graph_probe := _air_above_ground(tool)
+		tool.mode = tool.MODE_ADD
+		tool.do_graph(
+			brush,
+			Transform3D(Basis().scaled(Vector3(4, 4, 4)), Vector3(graph_probe)),
+			Vector3(2, 2, 2)
+		)
+		_ok(
+			float(tool.get_voxel_f(graph_probe)) < -3.0
+			and float(tool.get_voxel_f(graph_probe + Vector3i(0, 5, 0))) > 0.0,
+			"VoxelToolLodTerrain.do_graph adds the shape the graph describes"
+		)
+		# A graph without an SDF output is not a brush.
+		var outputless: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+		outputless.add_node("Constant", -1, -1, -1, -1, -1.0)
+		var plain_probe := _air_above_ground(tool)
+		var plain_before := float(tool.get_voxel_f(plain_probe))
+		tool.do_graph(
+			outputless,
+			Transform3D(Basis().scaled(Vector3(4, 4, 4)), Vector3(plain_probe)),
+			Vector3(2, 2, 2)
+		)
+		_ok(
+			float(tool.get_voxel_f(plain_probe)) == plain_before,
+			"do_graph is refused for a graph without an SDF output"
+		)
+
 	# Edits outside the paged area are refused, not applied.
 	var far := Vector3i(4096, 0, -4096)
 	tool.mode = tool.MODE_SET

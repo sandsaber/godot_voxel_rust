@@ -3159,6 +3159,9 @@ pub struct VoxelTerrainCore {
     /// number per call. The set holds the same blocks, so none is queued twice.
     generated_refresh_queue: VecDeque<(Vector3i, u8)>,
     generated_refresh_queued: HashSet<(Vector3i, u8)>,
+    /// Edits asked to spread over the updates, oldest first. See
+    /// [`Self::try_defer_edit`].
+    deferred_edits: VecDeque<DeferredEdit>,
     #[cfg(test)]
     fail_next_completion_normalization_for_test: bool,
     #[cfg(test)]
@@ -3391,6 +3394,7 @@ impl VoxelTerrainCore {
             edited_area_outbox: Vec::new(),
             generated_refresh_queue: VecDeque::new(),
             generated_refresh_queued: HashSet::new(),
+            deferred_edits: VecDeque::new(),
             #[cfg(test)]
             fail_next_completion_normalization_for_test: false,
             #[cfg(test)]
@@ -3530,6 +3534,121 @@ impl VoxelTerrainCore {
             return Ok(None);
         };
         self.publish_area_edit(prepared_edit, true)
+    }
+
+    /// Queues `editor` over `area` and returns once a first share of it is
+    /// applied. The rest follows during the next [`Self::try_process`] calls:
+    /// rows of at most 8 level-0 blocks per share, inside a time budget, so a
+    /// large edit cannot stall a frame. Shares do not overlap, so the editor
+    /// sees every voxel at most once. Blocks that are not editable when their
+    /// share comes are skipped. Queued edits apply in order; when more than
+    /// 64 are waiting, the new one is applied at once. A share that gets
+    /// applied edits like any other: its blocks are saved and remeshed.
+    pub fn try_defer_edit(
+        &mut self,
+        area: Box3i,
+        editor: crate::edition::voxel_tool::BoxedBlockEditor,
+    ) -> Result<(), VoxelTerrainRuntimeError> {
+        if self.shutdown_epoch.is_some() {
+            return Err(VoxelTerrainRuntimeError::ShutdownRetryPending);
+        }
+        let settings = self.data.settings_snapshot();
+        let area = area.clipped(settings.bounds_in_voxels);
+        if area.is_empty() {
+            return Ok(());
+        }
+        let first = area.position >> u32::from(self.data.block_size_po2());
+        self.deferred_edits
+            .try_reserve(1)
+            .map_err(|_| VoxelTerrainRuntimeError::CapacityReservationFailed)?;
+        self.deferred_edits.push_back(DeferredEdit {
+            area,
+            next: first,
+            editor,
+        });
+        if self.deferred_edits.len() > MAX_DEFERRED_EDITS {
+            self.try_flush_deferred_edits()
+        } else {
+            self.apply_deferred_edit_share()
+        }
+    }
+
+    /// Edits still spreading over the updates, of those queued by
+    /// [`Self::try_defer_edit`].
+    pub fn pending_deferred_edit_count(&self) -> usize {
+        self.deferred_edits.len()
+    }
+
+    /// Applies every queued deferred edit now instead of over the following
+    /// updates.
+    pub fn try_flush_deferred_edits(&mut self) -> Result<(), VoxelTerrainRuntimeError> {
+        while !self.deferred_edits.is_empty() {
+            self.apply_deferred_edit_share()?;
+        }
+        Ok(())
+    }
+
+    /// Applies one share of the oldest deferred edit.
+    fn apply_deferred_edit_share(&mut self) -> Result<(), VoxelTerrainRuntimeError> {
+        if self.shutdown_epoch.is_some() {
+            return Err(VoxelTerrainRuntimeError::ShutdownRetryPending);
+        }
+        let Some(mut edit) = self.deferred_edits.pop_front() else {
+            return Ok(());
+        };
+        let block_size_po2 = self.data.block_size_po2();
+        let last =
+            (edit.area.position + edit.area.size - Vector3i::splat(1)) >> u32::from(block_size_po2);
+        // A share is one row of blocks, along X.
+        let row_end = Vector3i::new(
+            (edit.next.x + DEFERRED_EDIT_ROW_BLOCKS).min(last.x + 1),
+            edit.next.y + 1,
+            edit.next.z + 1,
+        );
+        let share = Box3i::from_min_max(
+            edit.next << u32::from(block_size_po2),
+            row_end << u32::from(block_size_po2),
+        )
+        .clipped(edit.area);
+        let first = edit.area.position >> u32::from(block_size_po2);
+        // The row that follows: past this one along X, or the first of the
+        // next row.
+        let mut following = Vector3i::new(row_end.x, edit.next.y, edit.next.z);
+        if following.x > last.x {
+            following.x = first.x;
+            following.y += 1;
+            if following.y > last.y {
+                following.y = first.y;
+                following.z += 1;
+            }
+        }
+        let result = self.try_edit_voxels(&share, &mut *edit.editor);
+        if result.is_err() {
+            // The share is retried with the next one.
+            self.deferred_edits.push_front(edit);
+            return result.map(|_| ());
+        }
+        if following.z <= last.z {
+            edit.next = following;
+            self.deferred_edits.push_front(edit);
+        }
+        Ok(())
+    }
+
+    /// Applies shares of the queued edits until a time budget is spent, so
+    /// they spread over updates without a slow one holding a frame. One
+    /// share always goes through.
+    fn apply_deferred_edits_within_budget(&mut self) -> Result<(), VoxelTerrainRuntimeError> {
+        const MAX_SHARES: usize = 4;
+        const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+        let started = std::time::Instant::now();
+        for _ in 0..MAX_SHARES {
+            self.apply_deferred_edit_share()?;
+            if self.deferred_edits.is_empty() || started.elapsed() >= TIME_BUDGET {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Queues a refresh of every loaded block inside `area` that came out of
@@ -12811,8 +12930,10 @@ impl VoxelTerrainCore {
         if self.shut_down {
             self.generated_refresh_queue.clear();
             self.generated_refresh_queued.clear();
+            self.deferred_edits.clear();
         } else {
             self.refresh_generated_blocks_within_budget()?;
+            self.apply_deferred_edits_within_budget()?;
         }
         if self.lod_count == 1 {
             let committed_tail = if self.shut_down {
@@ -17353,6 +17474,22 @@ impl TerrainLoadOutput {
             request_tag,
         }
     }
+}
+
+/// Blocks one share of a deferred edit spans at most, along X.
+const DEFERRED_EDIT_ROW_BLOCKS: i32 = 8;
+
+/// Deferred edits waiting beyond this many are applied at once when queued.
+const MAX_DEFERRED_EDITS: usize = 64;
+
+/// An edit queued by [`VoxelTerrainCore::try_defer_edit`], applied one row of
+/// blocks at a time from `next` on.
+struct DeferredEdit {
+    /// Voxels the edit reaches.
+    area: Box3i,
+    /// Level-0 block the next share starts at.
+    next: Vector3i,
+    editor: crate::edition::voxel_tool::BoxedBlockEditor,
 }
 
 /// Refresher of [`VoxelTerrainCore::try_refresh_generated_area`]: replaces

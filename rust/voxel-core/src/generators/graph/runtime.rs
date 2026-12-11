@@ -62,6 +62,10 @@ pub enum NodeKind {
     InputY,
     /// World Z coordinate.
     InputZ,
+    /// Signed distance already stored at the voxel, for a graph used as a
+    /// brush over existing terrain. Matches upstream `NODE_INPUT_SDF`. It is
+    /// `0.0` when the graph generates.
+    InputSdf,
     /// Constant value. Carries the value as a parameter.
     Constant(f32),
     /// `a + b`.
@@ -254,9 +258,11 @@ impl NodeKind {
     /// Used by the interpreter to schedule upstream evaluations.
     pub fn inputs(&self) -> Vec<Option<GraphPort>> {
         match self {
-            NodeKind::InputX | NodeKind::InputY | NodeKind::InputZ | NodeKind::Constant(_) => {
-                Vec::new()
-            }
+            NodeKind::InputX
+            | NodeKind::InputY
+            | NodeKind::InputZ
+            | NodeKind::InputSdf
+            | NodeKind::Constant(_) => Vec::new(),
             NodeKind::Add { a, b }
             | NodeKind::Subtract { a, b }
             | NodeKind::Multiply { a, b }
@@ -460,6 +466,7 @@ impl Graph {
                 NodeKind::InputX => scratch.put(id, inputs.x.to_vec()),
                 NodeKind::InputY => scratch.put(id, vec![inputs.y; slice_size]),
                 NodeKind::InputZ => scratch.put(id, inputs.z.to_vec()),
+                NodeKind::InputSdf => scratch.put(id, vec![0.0; slice_size]),
                 NodeKind::Constant(v) => scratch.put(id, vec![*v; slice_size]),
                 NodeKind::Add { a, b } => {
                     let r = binop(scratch, a, b, slice_size, |x, y| x + y);
@@ -795,6 +802,7 @@ pub fn node_kind_from_spec(
         "InputX" => NodeKind::InputX,
         "InputY" => NodeKind::InputY,
         "InputZ" => NodeKind::InputZ,
+        "InputSdf" => NodeKind::InputSdf,
         "Constant" => NodeKind::Constant(value),
         "Add" => NodeKind::Add { a: pa, b: pb },
         "Subtract" => NodeKind::Subtract { a: pa, b: pb },
@@ -910,6 +918,10 @@ pub fn node_kind_to_spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::InputZ => NodeSpec {
             kind: "InputZ".into(),
+            ..unset
+        },
+        NodeKind::InputSdf => NodeSpec {
+            kind: "InputSdf".into(),
             ..unset
         },
         NodeKind::Constant(value) => NodeSpec {
@@ -1237,7 +1249,8 @@ impl CompiledGraph {
         // guarantees inputs are already classified when their consumers run.
         let mut depends_on_y = vec![false; nodes.len()];
         for (i, node) in nodes.iter().enumerate() {
-            let self_y = matches!(node.kind, NodeKind::InputY);
+            // An SDF input varies with Y too, as a brush's does.
+            let self_y = matches!(node.kind, NodeKind::InputY | NodeKind::InputSdf);
             let any_input_y = node.kind.inputs().into_iter().flatten().any(|port| {
                 let src = *id_to_index.get(&port.node).unwrap_or(&usize::MAX);
                 *depends_on_y.get(src).unwrap_or(&false)
@@ -1322,6 +1335,7 @@ impl CompiledGraph {
                 NodeKind::InputX => x,
                 NodeKind::InputY => y,
                 NodeKind::InputZ => z,
+                NodeKind::InputSdf => iv::Interval::single(0.0),
                 NodeKind::Constant(v) => iv::Interval::single(*v),
                 // Easy binary ops (interval arithmetic available).
                 NodeKind::Add { a, b } => resolve(&ranges, a) + resolve(&ranges, b),
@@ -1432,6 +1446,35 @@ impl CompiledGraph {
         outputs: &mut Vec<(GraphOutput, Vec<f32>)>,
         xz_prefix_cached: bool,
     ) {
+        self.run_slice(inputs, slice_size, scratch, outputs, xz_prefix_cached, None);
+    }
+
+    /// [`Self::generate_slice`](Self::generate_slice) where the voxels also
+    /// carry a signed distance the graph reads: every `InputSdf` node returns
+    /// it, as when the graph is a brush over existing terrain. `sdf_input`
+    /// holds one value per voxel. Nothing is cached across slices, since the
+    /// input varies with Y.
+    pub fn generate_slice_with_sdf_input(
+        &self,
+        inputs: &GraphInputs,
+        sdf_input: &[f32],
+        slice_size: usize,
+        scratch: &mut CompiledScratch,
+        outputs: &mut Vec<(GraphOutput, Vec<f32>)>,
+    ) {
+        debug_assert_eq!(sdf_input.len(), slice_size);
+        self.run_slice(inputs, slice_size, scratch, outputs, false, Some(sdf_input));
+    }
+
+    fn run_slice(
+        &self,
+        inputs: &GraphInputs,
+        slice_size: usize,
+        scratch: &mut CompiledScratch,
+        outputs: &mut Vec<(GraphOutput, Vec<f32>)>,
+        xz_prefix_cached: bool,
+        sdf_input: Option<&[f32]>,
+    ) {
         let start = if xz_prefix_cached {
             self.xz_prefix_len
         } else {
@@ -1448,6 +1491,12 @@ impl CompiledGraph {
         for (i, node) in self.nodes.iter().enumerate() {
             if i < start {
                 continue;
+            }
+            if let Some(sdf_input) = sdf_input {
+                if matches!(node.kind, NodeKind::InputSdf) {
+                    scratch.set(i, sdf_input.to_vec());
+                    continue;
+                }
             }
             self.eval_node(node, i, inputs, slice_size, scratch);
         }
@@ -1479,6 +1528,7 @@ impl CompiledGraph {
             NodeKind::InputX => scratch.set(node_index, inputs.x.to_vec()),
             NodeKind::InputY => scratch.set(node_index, vec![inputs.y; slice_size]),
             NodeKind::InputZ => scratch.set(node_index, inputs.z.to_vec()),
+            NodeKind::InputSdf => scratch.set(node_index, vec![0.0; slice_size]),
             NodeKind::Constant(v) => scratch.set(node_index, vec![*v; slice_size]),
             NodeKind::Add { a, b } => scratch.set(
                 node_index,
