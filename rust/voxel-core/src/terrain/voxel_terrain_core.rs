@@ -5064,13 +5064,21 @@ impl VoxelTerrainCore {
                 });
             }
         }
-        let mut viewer_mesh_boxes = Vec::new();
-        for viewer in &self.paired_viewers {
-            for (lod, mesh_box) in viewer.state.mesh_box_per_lod.iter().enumerate() {
-                if mesh_box.size.x <= 0 || mesh_box.size.y <= 0 || mesh_box.size.z <= 0 {
-                    continue;
+        // The clipbox coordinator tells what the viewers load; the boxes kept
+        // per paired viewer belong to the path the planner replaced.
+        let mut viewer_mesh_boxes = self
+            .variable_lod
+            .as_ref()
+            .map(|runtime| runtime.coordinator.viewer_mesh_boxes())
+            .unwrap_or_default();
+        if viewer_mesh_boxes.is_empty() {
+            for viewer in &self.paired_viewers {
+                for (lod, mesh_box) in viewer.state.mesh_box_per_lod.iter().enumerate() {
+                    if mesh_box.size.x <= 0 || mesh_box.size.y <= 0 || mesh_box.size.z <= 0 {
+                        continue;
+                    }
+                    viewer_mesh_boxes.push((lod as u8, *mesh_box));
                 }
-                viewer_mesh_boxes.push((lod as u8, *mesh_box));
             }
         }
         let mut edited_blocks = Vec::new();
@@ -8648,13 +8656,16 @@ impl VoxelTerrainCore {
             let DurableCompletion::LoadFinished { output, .. } = completion else {
                 unreachable!("prepared load escrow points to a load completion")
             };
+            // As upstream: only a block the stream held is edited. One the
+            // generator made in its place follows the generator.
+            let was_loaded = output.block_data.kind == BlockDataOutputKind::Loaded;
             let voxels = output
                 .block_data
                 .voxels
                 .take()
                 .expect("prepared load escrow retained its exact voxel payload");
             let mut block = VoxelDataBlock::with_voxels(voxels, insert.location.lod_index);
-            block.set_edited(true);
+            block.set_edited(was_loaded);
             data_operations.push(SharedVoxelDataTransactionOperation::Insert {
                 location: insert.location,
                 block,
@@ -16362,13 +16373,16 @@ impl VoxelTerrainCore {
                 // This is the final ownership take. Every fallible capacity
                 // reservation above succeeded, and both prepare/commit error
                 // paths below restore this exact allocation into `output`.
+                // As upstream: only a block the stream held is edited. One the
+                // generator made in its place follows the generator.
+                let was_loaded = output.block_data.kind == BlockDataOutputKind::Loaded;
                 let voxels = output
                     .block_data
                     .voxels
                     .take()
                     .ok_or(VoxelTerrainRuntimeError::MissingSavePayload)?;
                 let mut block = VoxelDataBlock::with_voxels(voxels, lod_index);
-                block.set_edited(true);
+                block.set_edited(was_loaded);
                 let operation = SharedVoxelDataTransactionOperation::Insert {
                     location,
                     block,
@@ -17653,8 +17667,10 @@ impl ThreadedTask for LoadBlockForTerrainTask {
                     if self.request_is_cancelled() {
                         return crate::tasks::TaskRunStatus::Postponed;
                     }
+                    // Not the stream's block: it is not an edit, and keeps
+                    // following the generator.
                     self.output = Some(TerrainLoadOutput::new_optional(
-                        BlockDataOutput::loaded(self.position, lod, voxels, false),
+                        BlockDataOutput::needs_generation(self.position, lod, voxels),
                         generation,
                         self.request_tag,
                     ));

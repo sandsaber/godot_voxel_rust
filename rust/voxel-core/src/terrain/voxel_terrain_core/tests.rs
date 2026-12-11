@@ -4593,6 +4593,52 @@ fn paging_loads_and_meshes_blocks_around_a_viewer() {
 }
 
 #[test]
+fn paged_generated_blocks_are_not_edited_but_streamed_ones_are() {
+    // One block of the area is in the stream; the generator makes the rest.
+    let stream = Arc::new(MemoryStream::new());
+    let mut saved = VoxelBuffer::with_size(Vector3i::splat(16));
+    saved.set_voxel(3, 1, 2, 3, ChannelId::Type.index());
+    stream.save_block(Vector3i::new(2, 0, 0), 0, &saved);
+    let streamed = Vector3i::new(2, 0, 0);
+    let mut core = build_core_with_stream(stream);
+    let bs = core.data_block_size();
+    let viewers = vec![ViewerUpdate {
+        id: 1,
+        world_position_voxels: Vector3i::new(32, 0, 0),
+        horizontal_view_distance_voxels: bs,
+        vertical_view_distance_voxels: bs,
+        demand: MeshDemand {
+            visuals: true,
+            collisions: false,
+        },
+    }];
+    process_until(&mut core, &viewers, |core, events| {
+        events
+            .iter()
+            .any(|e| matches!(e, VoxelTerrainEvent::MeshBlockEntered(_)))
+            && core
+                .mesh_blocks()
+                .get(&Vector3i::new(2, 0, 0))
+                .is_some_and(|e| e.is_loaded)
+    });
+    let mut saw_streamed = false;
+    for position in core.data().block_positions(0) {
+        let block = core
+            .data()
+            .block_snapshot(position, 0)
+            .expect("a resident block");
+        assert!(!block.is_modified(), "{position:?} is not saved back");
+        if position == streamed {
+            saw_streamed = true;
+            assert!(block.is_edited(), "a block the stream held is edited");
+        } else {
+            assert!(!block.is_edited(), "{position:?} was generated");
+        }
+    }
+    assert!(saw_streamed);
+}
+
+#[test]
 fn paging_unloads_blocks_when_viewer_moves_away() {
     let mut core = build_core();
     let bs = core.data_block_size();

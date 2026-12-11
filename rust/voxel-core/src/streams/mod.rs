@@ -36,6 +36,7 @@ pub mod load_block_data_task;
 mod persistence_task;
 pub mod region;
 pub mod save_block_data_task;
+pub mod save_latency;
 pub mod stream_cache;
 pub mod stream_memory;
 pub mod variant_wire;
@@ -52,6 +53,7 @@ pub use persistence_task::{
 };
 pub use region::RegionFilesStream;
 pub use save_block_data_task::SaveBlockDataTask;
+pub use save_latency::SaveLatencyStream;
 pub use stream_cache::BlockCache;
 pub use stream_memory::MemoryStream;
 pub use voxel_stream::{

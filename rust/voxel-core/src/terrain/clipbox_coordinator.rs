@@ -293,6 +293,20 @@ impl ClipboxCoordinator {
         self.state.revision
     }
 
+    /// The box each viewer loads meshes in, per level: `(lod, box)`, in
+    /// blocks of that level. What the debug draw shows as viewer clipboxes.
+    pub fn viewer_mesh_boxes(&self) -> Vec<(u8, Box3i)> {
+        let mut boxes = Vec::new();
+        for state in self.state.viewers.values() {
+            for (lod, mesh_box) in state.clipboxes.mesh_load.iter().enumerate() {
+                if !mesh_box.is_empty() {
+                    boxes.push((lod as u8, *mesh_box));
+                }
+            }
+        }
+        boxes
+    }
+
     pub fn data_demand(&self, location: MeshBlockLocation) -> DemandCounts {
         self.demand(ResidentBlockKind::Data, location)
     }
