@@ -92,10 +92,18 @@ pub(crate) fn lod_distance_to_voxels(distance: f32) -> i32 {
     distance.floor() as i32
 }
 
+/// The volume a LOD terrain streams within until `voxel_bounds` narrows it:
+/// as wide as the voxel range allows, the "infinite by default" of upstream.
 fn default_variable_lod_bounds() -> voxel_core::math::Box3i {
-    voxel_core::math::Box3i::new(
-        voxel_core::math::Vector3i::splat(-512),
-        voxel_core::math::Vector3i::splat(2560),
+    crate::terrain::infinite_bounds()
+}
+
+fn aabb_of_core_box(bounds: voxel_core::math::Box3i) -> Aabb {
+    let min = bounds.position;
+    let size = bounds.size;
+    Aabb::new(
+        Vector3::new(min.x as f32, min.y as f32, min.z as f32),
+        Vector3::new(size.x as f32, size.y as f32, size.z as f32),
     )
 }
 
@@ -239,7 +247,7 @@ impl VoxelGeneratorGD {
 pub struct VoxelStreamGD {
     base: Base<Resource>,
     /// Compression mode used when saving blocks (backing field for the
-    /// canonical `compression_mode` property). 0=None, 1=Lz4Be, 2=Lz4.
+    /// canonical `compression_mode` property). 0=None, 1=LZ4, 2=ZSTD.
     compression_mode_value: i32,
     /// Whether generator output is persisted on save (backing field for the
     /// canonical `save_generator_output` property).
@@ -258,7 +266,7 @@ impl IResource for VoxelStreamGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            compression_mode_value: 2,
+            compression_mode_value: crate::streams::COMPRESSION_MODE_LZ4,
             save_generator_output_value: false,
             compression_mode: PhantomVar::default(),
             save_generator_output: PhantomVar::default(),
@@ -306,11 +314,11 @@ impl VoxelStreamGD {
     }
 
     /// Bitmask of channels the stream persists (bit `i` set ⇒ channel `i`).
-    /// The abstract base reports only the Type channel (bit 0). Matches
+    /// The abstract base reports none, as upstream does. Matches
     /// `VoxelStream::get_used_channels_mask`.
     #[func]
     fn get_used_channels_mask(&self) -> i32 {
-        1
+        0
     }
 
     /// Load a voxel block from the stream. The abstract base cannot load data,
@@ -343,7 +351,7 @@ impl VoxelStreamGD {
 
     // ----- Canonical pinned properties (upstream 5828cbeb: VoxelStream.xml) -----
 
-    /// Compression algorithm used when saving blocks (0=None, 1=Lz4Be, 2=Lz4).
+    /// Compression algorithm used when saving blocks (0=None, 1=LZ4, 2=ZSTD).
     /// Matches `compression_mode`.
     #[func]
     fn get_compression_mode(&self) -> i32 {
@@ -352,10 +360,8 @@ impl VoxelStreamGD {
 
     #[func]
     fn set_compression_mode(&mut self, mode: i32) {
-        if !(0..=2).contains(&mode) {
-            godot_error!(
-                "VoxelStream.set_compression_mode: mode must be one of 0 (None), 1 (Lz4Be), 2 (Lz4)"
-            );
+        if let Err(reason) = crate::streams::compression_from_mode(mode) {
+            godot_error!("VoxelStream.set_compression_mode: {reason}");
             return;
         }
         self.compression_mode_value = mode;
@@ -1340,7 +1346,7 @@ impl INode3D for VoxelLodTerrainGD {
             stream_resource: None,
             modifiers: SharedModifierStack::new(),
             lod_count_value: 4,
-            lod_distance_value: 64.0,
+            lod_distance_value: 48.0,
             material_override: None,
             generate_collision: true,
             mesh_block_size_value: 16,
@@ -1387,7 +1393,7 @@ impl INode3D for VoxelLodTerrainGD {
             render_layers_mask: PhantomVar::default(),
             gi_mode: PhantomVar::default(),
             cast_shadow: PhantomVar::default(),
-            voxel_bounds_value: Aabb::new(Vector3::splat(-512.0), Vector3::splat(2560.0)),
+            voxel_bounds_value: aabb_of_core_box(default_variable_lod_bounds()),
             mesh_block_size: PhantomVar::default(),
             secondary_lod_distance: PhantomVar::default(),
             lod_fade_duration: PhantomVar::default(),
@@ -1495,8 +1501,10 @@ impl INode3D for VoxelLodTerrainGD {
 
         let mut data = voxel_core::storage::VoxelData::new();
         data.set_bounds(bounds);
-        data.set_streaming_enabled(false);
-        data.set_full_load_completed(true);
+        // Full load mode is not ported (see `set_full_load_mode_enabled`), so
+        // the terrain streams, as upstream's does by default: its data keeps
+        // the streaming mode `VoxelData::new()` picks, in which an edit needs
+        // loaded blocks.
         data.set_format(crate::terrain::resolve_core_format(
             self.format_resource.as_ref(),
         ));
@@ -1520,7 +1528,8 @@ impl INode3D for VoxelLodTerrainGD {
             .and_then(crate::streams::resolve_core_stream);
         if stream_was_assigned && explicit_stream.is_none() {
             godot_error!(
-                "VoxelLodTerrain.stream must be VoxelStreamMemory or VoxelStreamRegionFiles"
+                "VoxelLodTerrain.stream must be VoxelStreamMemory, VoxelStreamRegionFiles{}",
+                crate::streams::SUPPORTED_SCRIPT_STREAM
             );
         }
         let selected_stream = explicit_stream.unwrap_or_else(|| {
@@ -3822,8 +3831,8 @@ mod block_serializer_tests {
 #[class(base = RefCounted, tool, rename = VoxelCompressedData)]
 pub struct VoxelCompressedDataGD {
     base: Base<RefCounted>,
-    /// Compression mode: 0=None, 1=Lz4Be, 2=Lz4. Plain field exposed via
-    /// `get/set_compression_mode` #[func]s.
+    /// Compression mode, upstream's `VoxelBlockSerializer.Compression`:
+    /// 0=None, 1=LZ4, 2=ZSTD.
     compression_mode: i32,
 }
 #[godot_api]
@@ -3831,7 +3840,7 @@ impl IRefCounted for VoxelCompressedDataGD {
     fn init(base: Base<RefCounted>) -> Self {
         Self {
             base,
-            compression_mode: 2,
+            compression_mode: crate::streams::COMPRESSION_MODE_LZ4,
         }
     }
 }
@@ -3846,6 +3855,10 @@ impl VoxelCompressedDataGD {
 
     #[func]
     fn set_compression_mode(&mut self, mode: i32) {
+        if let Err(reason) = crate::streams::compression_from_mode(mode) {
+            godot_error!("VoxelCompressedData.set_compression_mode: {reason}");
+            return;
+        }
         self.compression_mode = mode;
     }
 
@@ -3853,7 +3866,13 @@ impl VoxelCompressedDataGD {
     /// compressed bytes. Returns an empty array on error.
     #[func]
     fn compress_bytes(&self, data: PackedByteArray) -> PackedByteArray {
-        let comp = compression_from_mode(self.compression_mode);
+        let comp = match compression_from_mode(self.compression_mode) {
+            Ok(comp) => comp,
+            Err(reason) => {
+                godot_error!("VoxelCompressedData.compress_bytes: {reason}");
+                return PackedByteArray::new();
+            }
+        };
         let mut out = Vec::new();
         match voxel_core::streams::compressed_data::compress(data.as_slice(), &mut out, comp) {
             Ok(()) => PackedByteArray::from(out.as_slice()),
@@ -3865,7 +3884,14 @@ impl VoxelCompressedDataGD {
     /// return the original bytes. Returns an empty array on error.
     #[func]
     fn decompress_bytes(&self, data: PackedByteArray) -> PackedByteArray {
-        let comp = compression_from_mode(self.compression_mode);
+        // The bytes carry the compression they were written with, so a mode of
+        // this enum decompresses them whichever it is.
+        if compression_from_mode(self.compression_mode).is_err() {
+            godot_error!(
+                "VoxelCompressedData.decompress_bytes: compression_mode must be one of 0 (None), 1 (LZ4), 2 (ZSTD)"
+            );
+            return PackedByteArray::new();
+        }
         let mut out = Vec::new();
         let limits = voxel_core::streams::decode_limits::DecodeLimits::default();
         match voxel_core::streams::compressed_data::decompress_with_limits(
@@ -3873,9 +3899,6 @@ impl VoxelCompressedDataGD {
             &mut out,
             limits,
         ) {
-            Ok(()) if comp != compression_from_mode(self.compression_mode) => {
-                PackedByteArray::new()
-            }
             Ok(()) => PackedByteArray::from(out.as_slice()),
             Err(_) => PackedByteArray::new(),
         }
@@ -3883,13 +3906,10 @@ impl VoxelCompressedDataGD {
 }
 
 /// Map an integer mode to a `Compression` variant.
-fn compression_from_mode(mode: i32) -> voxel_core::streams::compressed_data::Compression {
-    use voxel_core::streams::compressed_data::Compression;
-    match mode {
-        0 => Compression::None,
-        1 => Compression::Lz4Be,
-        _ => Compression::Lz4,
-    }
+fn compression_from_mode(
+    mode: i32,
+) -> Result<voxel_core::streams::compressed_data::Compression, &'static str> {
+    crate::streams::compression_from_mode(mode)
 }
 
 #[cfg(test)]

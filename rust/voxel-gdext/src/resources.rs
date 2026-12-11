@@ -2618,14 +2618,18 @@ impl VoxelInstanceLibraryGD {
         self.items.remove(&id);
     }
 
+    /// The items as upstream saves them: a version number, then the id and
+    /// the item of each, from the lowest id. A scene upstream saved loads with
+    /// its items.
     #[func]
     fn _get_data(&self) -> Array<Variant> {
         let mut data = Array::new();
-        for (id, item) in &self.items {
-            let mut pair = Array::<Variant>::new();
-            pair.push(&id.to_variant());
-            pair.push(&item.to_variant());
-            data.push(&pair.to_variant());
+        data.push(&0.to_variant());
+        for id in self.sorted_item_ids() {
+            if let Some(item) = self.items.get(&id) {
+                data.push(&id.to_variant());
+                data.push(&item.to_variant());
+            }
         }
         data
     }
@@ -2633,7 +2637,24 @@ impl VoxelInstanceLibraryGD {
     #[func]
     fn _set_data(&mut self, data: Array<Variant>) {
         self.items.clear();
-        for entry in data.iter_shared() {
+        let mut entries = data.iter_shared();
+        let Some(first) = entries.next() else {
+            return;
+        };
+        if first.try_to::<i32>().is_ok() {
+            // Upstream's layout: the version, then an id and an item by turns.
+            while let (Some(id), Some(item)) = (entries.next(), entries.next()) {
+                let (Ok(id), Ok(item)) = (id.try_to::<i32>(), item.try_to::<Gd<Resource>>()) else {
+                    continue;
+                };
+                if is_instance_item(&item) {
+                    self.items.insert(id, item);
+                }
+            }
+            return;
+        }
+        // Earlier builds of this port saved pairs of an id and an item.
+        for entry in std::iter::once(first).chain(entries) {
             let Ok(pair) = entry.try_to::<Array<Variant>>() else {
                 continue;
             };
@@ -2712,7 +2733,7 @@ pub(crate) struct InstanceItemCommon {
 impl Default for InstanceItemCommon {
     fn default() -> Self {
         Self {
-            name: "Item".to_godot(),
+            name: GString::new(),
             density: 0.1,
             min_scale: 0.8,
             max_scale: 1.2,

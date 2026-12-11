@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use godot::classes::ProjectSettings;
 use godot::prelude::*;
-/// `VoxelStream.compression_mode` values.
-const COMPRESSION_MODE_NONE: i32 = 0;
-const COMPRESSION_MODE_LZ4BE: i32 = 1;
-const COMPRESSION_MODE_LZ4: i32 = 2;
+/// `VoxelStream.compression_mode` values: upstream's `VoxelBlockSerializer.Compression`.
+pub(crate) const COMPRESSION_MODE_NONE: i32 = 0;
+pub(crate) const COMPRESSION_MODE_LZ4: i32 = 1;
+pub(crate) const COMPRESSION_MODE_ZSTD: i32 = 2;
 
 use voxel_core::streams::compressed_data::Compression;
 use voxel_core::streams::{
@@ -14,18 +14,26 @@ use voxel_core::streams::{
     VoxelStream,
 };
 
-fn compression_from_mode(mode: i32) -> Compression {
+/// The compression a `compression_mode` has blocks written with. Zstandard is
+/// not built into voxel-core, so that mode is refused rather than written as
+/// LZ4 under another name.
+pub(crate) fn compression_from_mode(mode: i32) -> Result<Compression, &'static str> {
     match mode {
-        COMPRESSION_MODE_NONE => Compression::None,
-        COMPRESSION_MODE_LZ4BE => Compression::Lz4Be,
-        _ => Compression::Lz4,
+        COMPRESSION_MODE_NONE => Ok(Compression::None),
+        COMPRESSION_MODE_LZ4 => Ok(Compression::Lz4),
+        COMPRESSION_MODE_ZSTD => {
+            Err("ZSTD (2) is not available in this build, which has no zstd; use LZ4 (1)")
+        }
+        _ => Err("mode must be one of 0 (None), 1 (LZ4), 2 (ZSTD)"),
     }
 }
 
 /// `VoxelStream` result codes.
-const RESULT_ERROR: i32 = 0;
-const RESULT_BLOCK_FOUND: i32 = 2;
-const RESULT_BLOCK_NOT_FOUND: i32 = 1;
+/// Every channel of a buffer, as upstream `VoxelBuffer::ALL_CHANNELS_MASK`.
+pub(crate) const ALL_CHANNELS_MASK: i32 = 255;
+pub(crate) const RESULT_ERROR: i32 = 0;
+pub(crate) const RESULT_BLOCK_FOUND: i32 = 2;
+pub(crate) const RESULT_BLOCK_NOT_FOUND: i32 = 1;
 
 /// Load one block through `stream` into `out_buffer`, which must already have
 /// the terrain's format. See `VoxelStream.load_voxel_block`.
@@ -185,7 +193,7 @@ pub struct VoxelStreamMemory {
     #[export]
     #[var(get = get_save_generator_output, set = set_save_generator_output)]
     save_generator_output: PhantomVar<bool>,
-    /// Inherited `compression_mode` (backing field): 0 None, 1 Lz4Be, 2 Lz4.
+    /// Inherited `compression_mode` (backing field): 0 None, 1 LZ4, 2 ZSTD.
     compression_mode_value: i32,
     /// Inherited `save_generator_output` (backing field).
     save_generator_output_value: bool,
@@ -217,8 +225,8 @@ impl IResource for VoxelStreamMemory {
 
 #[godot_api]
 impl VoxelStreamMemory {
-    /// Compression algorithm used when saving blocks (0=None, 1=Lz4Be,
-    /// 2=Lz4). Inherited from `VoxelStream`.
+    /// Compression algorithm used when saving blocks (0=None, 1=LZ4,
+    /// 2=ZSTD). Inherited from `VoxelStream`.
     #[func]
     fn get_compression_mode(&self) -> i32 {
         self.compression_mode_value
@@ -226,10 +234,8 @@ impl VoxelStreamMemory {
 
     #[func]
     fn set_compression_mode(&mut self, mode: i32) {
-        if !(0..=2).contains(&mode) {
-            godot_error!(
-                "VoxelStreamMemory.set_compression_mode: mode must be one of 0 (None), 1 (Lz4Be), 2 (Lz4)"
-            );
+        if let Err(reason) = compression_from_mode(mode) {
+            godot_error!("VoxelStreamMemory.set_compression_mode: {reason}");
             return;
         }
         self.compression_mode_value = mode;
@@ -306,6 +312,32 @@ impl VoxelStreamMemory {
         flush_stream(stream.as_ref(), "VoxelStreamMemory.flush");
     }
 
+    /// Size of a stream block in voxels. Inherited from `VoxelStream`.
+    #[func]
+    fn get_block_size(&self) -> Vector3 {
+        let edge = (1u32 << self.handle.core_stream().get_block_size_po2()) as f32;
+        Vector3::new(edge, edge, edge)
+    }
+
+    /// Bitmask of the channels the stream stores: all of them. Inherited from
+    /// `VoxelStream`.
+    #[func]
+    fn get_used_channels_mask(&self) -> i32 {
+        i32::from(self.handle.core_stream().get_used_channels_mask())
+    }
+
+    /// An error occurred when loading the block; the request will be aborted.
+    #[constant]
+    const RESULT_ERROR: i64 = RESULT_ERROR as i64;
+
+    /// The block was not found; the requester may fall back on a generator.
+    #[constant]
+    const RESULT_BLOCK_NOT_FOUND: i64 = RESULT_BLOCK_NOT_FOUND as i64;
+
+    /// The block was found.
+    #[constant]
+    const RESULT_BLOCK_FOUND: i64 = RESULT_BLOCK_FOUND as i64;
+
     // -----------------------------------------------------------------
     // Pinned VoxelStreamMemory properties
     // (upstream 5828cbeb: VoxelStreamMemory.xml).
@@ -334,6 +366,28 @@ pub(crate) fn is_supported_stream(resource: &Gd<Resource>) -> bool {
             .clone()
             .try_cast::<VoxelStreamRegionFiles>()
             .is_ok()
+        || is_script_stream(resource)
+}
+
+/// How an error names the script stream, when the build has it.
+pub(crate) const SUPPORTED_SCRIPT_STREAM: &str = if cfg!(feature = "script-callbacks") {
+    " or VoxelStreamScript"
+} else {
+    ""
+};
+
+#[cfg(feature = "script-callbacks")]
+fn is_script_stream(resource: &Gd<Resource>) -> bool {
+    resource
+        .clone()
+        .try_cast::<crate::script_callbacks::VoxelStreamScript>()
+        .is_ok()
+}
+
+/// A build without the feature has no script stream to page through.
+#[cfg(not(feature = "script-callbacks"))]
+fn is_script_stream(_resource: &Gd<Resource>) -> bool {
+    false
 }
 
 /// The core stream behind `resource`, shared with its direct block loads and
@@ -353,6 +407,13 @@ pub(crate) fn resolve_core_stream(resource: Gd<Resource>) -> Option<Arc<dyn Voxe
             report_invalid_settings("VoxelStreamRegionFiles", &settings);
         }
         return stream.map(|stream| stream as Arc<dyn VoxelStream>);
+    }
+    #[cfg(feature = "script-callbacks")]
+    if let Ok(script) = resource
+        .clone()
+        .try_cast::<crate::script_callbacks::VoxelStreamScript>()
+    {
+        return Some(script.bind().core_stream(&script));
     }
     None
 }
@@ -460,7 +521,11 @@ impl RegionFilesHandle {
                         settings.sector_size.max(1) as u32,
                         settings.block_size_po2 as u8,
                     )
-                    .with_compression(compression_from_mode(settings.compression_mode)),
+                    // The setter lets no other mode through.
+                    .with_compression(
+                        compression_from_mode(settings.compression_mode)
+                            .unwrap_or(Compression::Lz4),
+                    ),
                 );
                 stream.set_save_generator_output(settings.save_generator_output);
                 stream
@@ -548,7 +613,7 @@ pub struct VoxelStreamRegionFiles {
     #[export]
     #[var(get = get_region_size_po2, set = set_region_size_po2)]
     region_size_po2: PhantomVar<i32>,
-    /// Inherited `compression_mode` (backing field): 0 None, 1 Lz4Be, 2 Lz4.
+    /// Inherited `compression_mode` (backing field): 0 None, 1 LZ4, 2 ZSTD.
     compression_mode_value: i32,
     /// Inherited `save_generator_output` (backing field).
     save_generator_output_value: bool,
@@ -567,7 +632,7 @@ impl IResource for VoxelStreamRegionFiles {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            directory: "user://voxel_data".to_godot(),
+            directory: GString::new(),
             handle: RegionFilesHandle::default(),
             block_size_po2_value: 4,
             region_size_po2_value: 5,
@@ -585,8 +650,8 @@ impl IResource for VoxelStreamRegionFiles {
 
 #[godot_api]
 impl VoxelStreamRegionFiles {
-    /// Compression algorithm used when saving blocks (0=None, 1=Lz4Be,
-    /// 2=Lz4). Inherited from `VoxelStream`.
+    /// Compression algorithm used when saving blocks (0=None, 1=LZ4,
+    /// 2=ZSTD). Inherited from `VoxelStream`.
     #[func]
     fn get_compression_mode(&self) -> i32 {
         self.compression_mode_value
@@ -594,10 +659,8 @@ impl VoxelStreamRegionFiles {
 
     #[func]
     fn set_compression_mode(&mut self, mode: i32) {
-        if !(0..=2).contains(&mode) {
-            godot_error!(
-                "VoxelStreamRegionFiles.set_compression_mode: mode must be one of 0 (None), 1 (Lz4Be), 2 (Lz4)"
-            );
+        if let Err(reason) = compression_from_mode(mode) {
+            godot_error!("VoxelStreamRegionFiles.set_compression_mode: {reason}");
             return;
         }
         self.compression_mode_value = mode;
@@ -777,6 +840,34 @@ impl VoxelStreamRegionFiles {
             }
         }
     }
+
+    /// Size of a stream block in voxels, from `block_size_po2`. Inherited from
+    /// `VoxelStream`.
+    #[func]
+    fn get_block_size(&self) -> Vector3 {
+        let edge = (1u32 << self.block_size_po2_value.clamp(0, 8)) as f32;
+        Vector3::new(edge, edge, edge)
+    }
+
+    /// Bitmask of the channels the stream stores: all of them, since the
+    /// files can hold any channel. Does not need a valid directory.
+    /// Inherited from `VoxelStream`.
+    #[func]
+    fn get_used_channels_mask(&self) -> i32 {
+        ALL_CHANNELS_MASK
+    }
+
+    /// An error occurred when loading the block; the request will be aborted.
+    #[constant]
+    const RESULT_ERROR: i64 = RESULT_ERROR as i64;
+
+    /// The block was not found; the requester may fall back on a generator.
+    #[constant]
+    const RESULT_BLOCK_NOT_FOUND: i64 = RESULT_BLOCK_NOT_FOUND as i64;
+
+    /// The block was found.
+    #[constant]
+    const RESULT_BLOCK_FOUND: i64 = RESULT_BLOCK_FOUND as i64;
 
     /// Edge of a region in blocks, as a `Vector3` (canonical `get_region_size`).
     #[func]

@@ -10,10 +10,13 @@ first with the extension built::
 
 Names of methods, parameters, properties, signals and constants are compared,
 plus argument, return and property types, and the setter and getter names each
-upstream property declares: a script written against upstream calls them. The reference is the
-``doc/classes/*.xml`` of the upstream commit recorded in ``port_status.json``,
-read from the local git object database. With ``--strict`` the exit status is
-non-zero when anything differs, so the report can gate a change.
+upstream property declares: a script written against upstream calls them. The
+reference is the ``doc/classes/*.xml`` of the upstream commit recorded in
+``port_status.json``, read from the local git object database. How the editor
+presents the properties and what a fresh instance answers for each are
+compared with upstream's registration and documentation too. With ``--strict``
+the exit status is non-zero when anything differs, so the report can gate a
+change.
 
 This is a development tool. The committed status record is
 ``port_status.json``; this script only tells which pinned names are still
@@ -24,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -344,6 +349,123 @@ def compare_inspector_layout(
     return report
 
 
+# Properties whose default is deliberately not upstream's, with the reason.
+DEFAULT_DEVIATIONS = {
+    ("VoxelFormat", "_data"): (
+        "[1, 1, 0, 1, 1, 0, 0, 0], the channel depths of upstream's code; its docs still say"
+        " [0, 1, 1, 0, 1, 1, 0, 0, 0]"
+    ),
+    ("VoxelLodTerrain", "streaming_system"): (
+        "the clipbox system, the only one ported; upstream defaults to its legacy octree"
+    ),
+    ("VoxelStreamRegionFiles", "region_size_po2"): (
+        "regions of 32 blocks (po2 5), the layout this port has always written; upstream defaults to 16"
+    ),
+}
+
+_NUMBER = re.compile(r"0x[0-9a-fA-F]+|[-+]?(?:\d+\.\d*|\.\d+\d*)(?:[eE][-+]?\d+)?")
+_WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+
+
+def default_tokens(text: str) -> list[tuple[str, float | str]]:
+    """A documented or registered default as the sequence of its parts.
+
+    Numbers come as their value, so `1`, `1.0` and `1.00000` are one; a string
+    literal keeps its quotes; everything else is a word or one character. The
+    `Array` of an empty `Array[]` and the `&` of a StringName literal are not
+    parts of the value.
+    """
+    tokens: list[tuple[str, float | str]] = []
+    text = text.strip()
+    # A typed array comes as `Array[Element](...)`, or in the docs as `(...)`.
+    if typed := re.fullmatch(r"Array\[[^\]]*\]\((.*)\)", text, re.DOTALL):
+        text = typed.group(1)
+    if text == "[]" or text == "Array[]":
+        return []  # the empty array, typed or not
+    pos = 0
+    while pos < len(text):
+        char = text[pos]
+        if char.isspace() or char in ",()[]":
+            pos += 1
+            continue
+        if char == "&":
+            pos += 1
+            continue
+        match = _NUMBER.match(text, pos)
+        if match and (char.isdigit() or char in "+-."):
+            digits = match.group()
+            # A word such as `e38` is not a number; neither is a lone sign.
+            if not digits.startswith("0x") and not any(symbol.isdigit() for symbol in digits):
+                tokens.append(("char", char))
+                pos += 1
+                continue
+            tokens.append(("number", float(int(digits, 16)) if digits.startswith("0x") else float(digits)))
+            pos = match.end()
+            continue
+        if char == '"':
+            end = text.find('"', pos + 1)
+            if end < 0:
+                raise ValueError(f"unterminated string in a default: {text}")
+            tokens.append(("string", text[pos : end + 1]))
+            pos = end + 1
+            continue
+        match = _WORD.match(text, pos)
+        if match:
+            tokens.append(("word", match.group()))
+            pos = match.end()
+            continue
+        tokens.append(("char", char))
+        pos += 1
+    return tokens
+
+
+def defaults_agree(registered: str, upstream: str) -> bool:
+    """Whether a registered default is the value upstream documents."""
+    have, want = default_tokens(registered), default_tokens(upstream)
+    if len(have) != len(want):
+        return False
+    for (kind, value), (want_kind, want_value) in zip(have, want):
+        if kind == "number" and want_kind == "number":
+            if math.isclose(value, want_value, rel_tol=1e-5, abs_tol=1e-6):
+                continue
+            return False
+        if kind != want_kind or value != want_value:
+            return False
+    return True
+
+
+def compare_defaults(
+    classes: dict[str, ET.Element], registered: dict, only: list[str]
+) -> tuple[int, int]:
+    """What a fresh instance answers for each property, against the default
+    upstream documents for it: (properties compared, defaults that differ)."""
+    compared, differing = 0, 0
+    for name in sorted(classes):
+        if (only and name not in only) or name not in registered:
+            continue
+        defaults = registered[name].get("property_defaults")
+        if not defaults:
+            continue  # a dump from before these were recorded
+        # A class re-declaring an inherited member documents its own default.
+        documented: dict[str, str] = {}
+        for ancestor in reversed(upstream_ancestors(name, classes)):
+            for member in classes[ancestor].iter("member"):
+                if "default" in member.attrib:
+                    documented.setdefault(member.attrib["name"], member.attrib["default"])
+        lines: list[str] = []
+        for prop, want in documented.items():
+            if prop not in defaults or (name, prop) in DEFAULT_DEVIATIONS:
+                continue
+            compared += 1
+            if not defaults_agree(defaults[prop], want):
+                lines.append(f"  default  {prop}: upstream {want}, registered {defaults[prop]}")
+        if lines:
+            print(f"{name} (defaults):")
+            print("\n".join(lines))
+            differing += len(lines)
+    return compared, differing
+
+
 def types_match(registered: str, upstream: str) -> bool:
     """Whether a registered type satisfies an upstream declaration."""
     if registered == upstream:
@@ -541,6 +663,15 @@ def main() -> int:
         )
         if layout["usage"] or layout["order"] or layout["groups"] or layout["hints"]:
             differing += 1
+    # What a fresh instance answers for each property: only a dump that recorded it.
+    if any("property_defaults" in value for value in registered.values()):
+        compared, other = compare_defaults(upstream, registered, arguments.only)
+        print()
+        print(
+            f"defaults of {compared} upstream properties present: "
+            f"{other} with another default"
+        )
+        differing += other
     print()
     print(
         f"upstream {commit[:9]}: {len(upstream)} classes, {totals['methods']} methods, "

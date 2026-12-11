@@ -111,7 +111,23 @@ impl<'a> VoxelTerrainToolAccess<'a> {
     /// `prepare_voxel_edit`, which refuses to materialize while streaming is
     /// enabled or a full load is still in progress.
     fn block_is_editable(&self, block_pos: Vector3i, materializable: bool) -> bool {
-        self.view.block_has_voxels(block_pos, EDIT_LOD) || materializable
+        materializable || self.with_resident_block(block_pos, |_| ()).is_some()
+    }
+
+    /// Publishing an edit also downscales each edited block into its parent,
+    /// at every level above, in the same transaction, so that the levels keep
+    /// agreeing. A streaming terrain never makes a block up, so those parents
+    /// have to hold voxels already: a block the levels above have not caught
+    /// up with yet reads fine, answers that it is not editable, and takes no
+    /// edit, rather than an edit being refused after it was written.
+    fn ancestors_hold_voxels(&self, block_pos: Vector3i) -> bool {
+        let mut position = block_pos;
+        (1..self.view.lod_count()).all(|lod_index| {
+            position = position >> 1;
+            self.view
+                .with_resident_voxels(position, lod_index, |_| ())
+                .is_some()
+        })
     }
 
     fn draft_index(&self, block_pos: Vector3i) -> Option<usize> {
@@ -162,12 +178,13 @@ impl<'a> VoxelTerrainToolAccess<'a> {
     /// take an edit, or when its copy could not be allocated (reported
     /// through [`Self::take_edit_error`]).
     fn writable_draft(&mut self, block_pos: Vector3i) -> Option<usize> {
-        if !self.block_is_editable(block_pos, self.materializable()) {
-            return None;
-        }
         if let Some(index) = self.draft_index_hinted(block_pos) {
+            // The block passed the check when its draft was opened.
             self.recent_draft = index;
             return Some(index);
+        }
+        if !self.block_is_editable(block_pos, self.materializable()) {
+            return None;
         }
         let draft = self.load_draft(block_pos)?;
         if self.drafts.try_reserve(1).is_err() {
@@ -478,7 +495,10 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
         let materializable = self.materializable();
         let block_size = i32::try_from(self.view.block_size()).unwrap_or(i32::MAX);
         let block_box = area.downscaled(block_size);
-        block_box.all_cells_match(|block_pos| self.block_is_editable(block_pos, materializable))
+        block_box.all_cells_match(|block_pos| {
+            self.block_is_editable(block_pos, materializable)
+                && (materializable || self.ancestors_hold_voxels(block_pos))
+        })
     }
 
     /// Missing voxels read as far outside, like upstream `VoxelData::get_voxel_f`.
@@ -771,6 +791,14 @@ mod tests {
 
     fn variable_lod_core(lod_count: u8) -> VoxelTerrainCore {
         let (data, generator) = make_data();
+        variable_lod_core_from(data, generator, lod_count)
+    }
+
+    fn variable_lod_core_from(
+        data: VoxelData,
+        generator: Arc<dyn VoxelGenerator>,
+        lod_count: u8,
+    ) -> VoxelTerrainCore {
         let block_size = i32::try_from(data.block_size()).unwrap();
         let meshing = MeshingDependency::new(Arc::new(TransvoxelMesher::new()), Some(generator));
         let settings = LodClipboxSettings {
@@ -1650,6 +1678,102 @@ mod tests {
         assert_eq!(voxels.get_voxel(1, 8, 1, channel), 5);
         assert_eq!(voxels.get_voxel(4, 11, 4, channel), 5);
         assert_eq!(voxels.get_voxel(5, 8, 1, channel), 0);
+    }
+
+    /// A terrain of two levels holding one level-0 block, with its parent
+    /// present or not. No block is paged in: no update runs.
+    fn two_level_core(parent_loaded: bool, streaming: bool) -> VoxelTerrainCore {
+        let (mut data, generator) = make_data();
+        data.set_lod_count(2).expect("two levels");
+        if !streaming {
+            data.set_streaming_enabled(false);
+            data.set_full_load_completed(true);
+        }
+        let block_size = i32::try_from(data.block_size()).unwrap();
+        let format = data.format();
+        let block = |lod: u8| {
+            let mut voxels = VoxelBuffer::with_size(Vector3i::splat(block_size));
+            format.configure_buffer(&mut voxels);
+            generator.generate_block(crate::generators::base::VoxelQueryData {
+                buffer: &mut voxels,
+                origin_in_voxels: Vector3i::zero(),
+                lod: u32::from(lod),
+            });
+            crate::storage::voxel_data_block::VoxelDataBlock::with_voxels(voxels, lod)
+        };
+        assert!(data.try_set_block(Vector3i::zero(), block(0)));
+        if parent_loaded {
+            assert!(data.try_set_block(Vector3i::zero(), block(1)));
+        }
+        variable_lod_core_from(data, generator, 2)
+    }
+
+    #[test]
+    fn streaming_edit_waits_for_the_parent_levels() {
+        let sdf = ChannelId::Sdf.index();
+        // Inside the block: a brush's bounds are padded, so a brush at the
+        // edge would reach other blocks.
+        let area = Box3i::new(Vector3i::splat(5), Vector3i::splat(6));
+        let center = Vector3i::splat(8);
+        let brush = (Vector3f::splat(8.5), 2.0);
+
+        // The block is there, so it reads; the level above is not, so the
+        // publication could not downscale the edit into it.
+        let mut core = two_level_core(false, true);
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut core);
+            assert!(access.get_voxel(center, sdf).is_some());
+            assert!(!access.is_area_editable(&area));
+        }
+        let state = sdf_state(false);
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut core);
+            assert_eq!(
+                VoxelToolOps::new(&state, &mut access).do_sphere(brush.0, brush.1),
+                Err(ToolInputError::AreaNotEditable)
+            );
+        }
+
+        // Parent arrived: the edit goes through, and reaches it.
+        let mut core = two_level_core(true, true);
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut core);
+            assert!(access.is_area_editable(&area));
+            let mut ops = VoxelToolOps::new(&state, &mut access);
+            ops.do_sphere(brush.0, brush.1).unwrap();
+            assert!(ops.get_voxel_f(center) < 0.0);
+        }
+        for lod_index in 0..2 {
+            let block = core
+                .data()
+                .block_snapshot(Vector3i::zero(), lod_index)
+                .expect("the edited block and its parent");
+            assert!(block.is_modified());
+            // Voxel coordinates shrink by two at each level above.
+            let local = center >> u32::try_from(lod_index).unwrap();
+            assert!(
+                block
+                    .into_voxels()
+                    .unwrap()
+                    .get_voxel_f(local.x, local.y, local.z, sdf)
+                    < 0.0,
+                "level {lod_index} holds the edit"
+            );
+        }
+
+        // A terrain that makes blocks up needs no parent to be there.
+        let mut core = two_level_core(false, false);
+        {
+            let mut access = VoxelTerrainToolAccess::new(&mut core);
+            assert!(access.is_area_editable(&area));
+            VoxelToolOps::new(&state, &mut access)
+                .do_sphere(brush.0, brush.1)
+                .unwrap();
+        }
+        assert!(core
+            .data()
+            .block_snapshot(Vector3i::zero(), 1)
+            .is_some_and(|block| block.is_modified()));
     }
 
     #[test]

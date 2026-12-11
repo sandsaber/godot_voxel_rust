@@ -1168,15 +1168,15 @@ impl INode3D for VoxelTerrain {
             format_resource: None,
             stream: Default::default(),
             stream_resource: None,
-            bounds_min: Vector3i::splat(-512),
-            bounds_size: Vector3i::splat(2048),
+            bounds_min: infinite_bounds().position,
+            bounds_size: infinite_bounds().size,
             lod_count: 1,
             material_override_value: None,
             material_override: PhantomVar::default(),
             generate_collisions: PhantomVar::default(),
             generate_collision: true,
             automatic_loading_enabled_value: true,
-            max_view_distance_value: 192,
+            max_view_distance_value: 128,
             collision_layer_value: 1,
             collision_mask_value: 1,
             collision_margin_value: 0.04,
@@ -1227,8 +1227,10 @@ impl INode3D for VoxelTerrain {
             self.bounds_min,
             self.bounds_size,
         ));
-        data.set_streaming_enabled(false);
-        data.set_full_load_completed(true);
+        // This terrain pages around its viewers and has no full load mode, so
+        // its data keeps the streaming mode `VoxelData::new()` picks, which is
+        // upstream's default as well: an edit needs loaded blocks, and none is
+        // made up for it.
         data.set_format(resolve_core_format(self.format_resource.as_ref()));
 
         let generator = self.resolve_generator();
@@ -1248,19 +1250,15 @@ impl INode3D for VoxelTerrain {
             .clone()
             .and_then(crate::streams::resolve_core_stream);
         if unsupported_stream && explicit_stream.is_none() {
-            godot_error!("VoxelTerrain.stream must be VoxelStreamMemory or VoxelStreamRegionFiles");
+            godot_error!(
+                "VoxelTerrain.stream must be VoxelStreamMemory, VoxelStreamRegionFiles{}",
+                crate::streams::SUPPORTED_SCRIPT_STREAM
+            );
         }
-        let has_explicit_stream = explicit_stream.is_some();
         let selected_stream = select_terrain_stream(explicit_stream);
 
         let core = match selected_stream {
-            Some(stream) => {
-                if has_explicit_stream {
-                    data.set_streaming_enabled(true);
-                    data.set_full_load_completed(false);
-                }
-                VoxelTerrainCore::new(data, stream, meshing_dep)
-            }
+            Some(stream) => VoxelTerrainCore::new(data, stream, meshing_dep),
             None => VoxelTerrainCore::new_generator_only(data, meshing_dep),
         };
         // Sync inspector-configured pinned properties into the live core so
@@ -3687,6 +3685,15 @@ impl VoxelTerrain {
     }
 }
 
+/// The volume a terrain streams within until its bounds narrow it: as wide as
+/// the voxel range allows, the "infinite by default" of upstream.
+pub(crate) fn infinite_bounds() -> Box3i {
+    Box3i::from_center_extents(
+        Vector3i::zero(),
+        Vector3i::splat(voxel_core::constants::voxel_constants::MAX_VOLUME_EXTENT),
+    )
+}
+
 /// Resolve a Godot generator resource into a voxel-core generator shared
 /// handle. Shared between `VoxelTerrain` and `VoxelLodTerrain`. If no resource
 /// is set, defaults to Waves(60, 128). An assigned but unrecognised type logs
@@ -3726,9 +3733,21 @@ pub(crate) fn resolve_core_generator(
         {
             return noise_2d.bind().create_core_generator();
         }
+        #[cfg(feature = "script-callbacks")]
+        if let Ok(script) = res
+            .clone()
+            .try_cast::<crate::script_callbacks::VoxelGeneratorScript>()
+        {
+            return script.bind().create_core_generator(&script);
+        }
         godot_error!(
-            "generator must be VoxelGeneratorWaves, Flat, Noise, Noise2D, Heightmap, Image or Graph; \
-             falling back to Waves"
+            "generator must be VoxelGeneratorWaves, Flat, Noise, Noise2D, Heightmap, Image, Graph{}; \
+             falling back to Waves",
+            if cfg!(feature = "script-callbacks") {
+                " or VoxelGeneratorScript"
+            } else {
+                ""
+            }
         );
     }
     // Default: Waves with sensible parameters — only when nothing was assigned

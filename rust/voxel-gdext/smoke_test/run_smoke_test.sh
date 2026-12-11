@@ -135,76 +135,86 @@ echo ">> copied $SRC -> $DST ($(wc -c < "$DST") bytes)"
 ls -l "$DST" "$SCRIPT_DIR/voxel_gdext.gdextension"
 
 echo
-echo ">> [1/15] API test (class registration, func surface, property usage, hints)..."
+echo ">> [1/16] API test (class registration, func surface, property usage, hints)..."
 run_godot_check "API" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" --verbose api_test.tscn
 
 echo
-echo ">> [2/15] runtime paging test (terrain + generator + viewer, real frames)..."
+echo ">> [2/16] runtime paging test (terrain + generator + viewer, real frames)..."
 run_godot_check "runtime paging" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_scene.tscn
 
 echo
-echo ">> [3/15] smoke scene (VoxelTerrain node in a scene)..."
+echo ">> [3/16] smoke scene (VoxelTerrain node in a scene)..."
 run_godot_check "smoke scene" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" smoke_test.tscn
 
 echo
-echo ">> [4/15] runtime correctness (remesh + unload + safety + persistence)..."
+echo ">> [4/16] runtime correctness (remesh + unload + safety + persistence)..."
 run_godot_check "runtime correctness" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_correctness.tscn
 
 echo
-echo ">> [5/15] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
+echo ">> [5/16] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
 run_godot_check "variable lod 3" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" variable_lod_3.tscn
 
 echo
-echo ">> [6/15] blocky library on terrain (type channel + baked cube)..."
+echo ">> [6/16] blocky library on terrain (type channel + baked cube)..."
 run_godot_check "blocky terrain" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" blocky_terrain.tscn
 
 echo
-echo ">> [7/15] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
+echo ">> [7/16] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
 run_godot_check "voxel tools" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" voxel_tool.tscn
 
 echo
-echo ">> [8/15] instancer streaming on terrain (per-block spawn + unload)..."
+echo ">> [8/16] instancer streaming on terrain (per-block spawn + unload)..."
 run_godot_check "instancer streaming" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_streaming.tscn
 
 echo
-echo ">> [9/15] instancer library (items, mesh levels, removals, edits)..."
+echo ">> [9/16] instancer library (items, mesh levels, removals, edits)..."
 run_godot_check "instancer library" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_library.tscn
 
 echo
-echo ">> [10/15] mesher API (base paddings, transvoxel, cubes, blocky, palette)..."
+echo ">> [10/16] mesher API (base paddings, transvoxel, cubes, blocky, palette)..."
 run_godot_check "mesher api" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" mesher_api.tscn
 
 echo
-echo ">> [11/15] modifiers (sphere and mesh shapes changing a LOD terrain)..."
+echo ">> [11/16] modifiers (sphere and mesh shapes changing a LOD terrain)..."
 run_godot_check "modifiers" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" modifiers.tscn
 
-echo ">> [12/15] LOD terrain API (region extent, look, collision by level, debug draw, scene dump)..."
+echo ">> [12/16] LOD terrain API (region extent, look, collision by level, debug draw, scene dump)..."
 run_godot_check "lod terrain api" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" lod_terrain_api.tscn
 
 echo
-echo ">> [13/15] blocky parity (cube tiles, library, model round trip, raycasts, materials, box mover)..."
+echo ">> [13/16] blocky parity (cube tiles, library, model round trip, raycasts, materials, box mover)..."
 run_godot_check "blocky parity" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" blocky_parity.tscn
 
 echo
-echo ">> [14/15] type library (attributes, ids, lookups, rotations, save and load, terrain)..."
+echo ">> [14/16] type library (attributes, ids, lookups, rotations, save and load, terrain)..."
 run_godot_check "type library" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" type_library.tscn
 
 echo
-echo ">> [15/15] persistence (every stored property of every class survives a save and a load)..."
+# A build without the feature `script-callbacks` has no script classes, and
+# that check cannot even parse: the driver skips it there.
+if "$GODOT" --headless --path "$SCRIPT_DIR" --script has_script_classes.gd 2>/dev/null | grep -q "script-classes: present"; then
+	echo ">> [15/16] script classes (a generator and a stream written in GDScript, called on the paging threads)..."
+	run_godot_check "script classes" \
+		"$GODOT" --headless --path "$SCRIPT_DIR" script_classes.tscn
+else
+	echo ">> [15/16] script classes: skipped, this library was built without them (--no-default-features)"
+fi
+
+echo ">> [16/16] persistence (every stored property of every class survives a save and a load)..."
 run_godot_check "persistence" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" persistence.tscn
 

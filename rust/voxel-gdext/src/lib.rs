@@ -17,6 +17,8 @@ mod generators;
 mod resources;
 mod resources2;
 mod resources3;
+#[cfg(feature = "script-callbacks")]
+mod script_callbacks;
 mod streams;
 mod terrain;
 mod voxel_buffer;
@@ -37,6 +39,20 @@ unsafe impl ExtensionLibrary for VoxelGdExt {
                 "voxel-gdext: Scene stage initialized (voxel-core v{})",
                 voxel_core::VERSION
             );
+        }
+    }
+
+    /// Script generators and streams outlive, on the main thread, the engine
+    /// objects that call them from the paging threads (see `script_callbacks`).
+    #[cfg(feature = "script-callbacks")]
+    fn on_main_loop_frame() {
+        script_callbacks::release_kept();
+    }
+
+    #[cfg(feature = "script-callbacks")]
+    fn on_stage_deinit(stage: InitStage) {
+        if stage == InitStage::Scene {
+            script_callbacks::release_kept();
         }
     }
 }

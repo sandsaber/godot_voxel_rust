@@ -486,6 +486,44 @@ impl VoxelBuffer {
         self
     }
 
+    /// Take the channel depths, the allocator and the memory pool of `other`.
+    /// Matches C++ `copy_format`, which a new buffer goes through before it is
+    /// [`create`](Self::create)d at the format of a buffer it stands in for.
+    /// The size does not change. A channel that holds voxels is reset to its
+    /// default when its depth changes, since its bytes would not fit the new
+    /// one, or when the heap it was allocated on changes.
+    pub fn copy_format(&mut self, other: &Self) {
+        let same_pool = match (&self.pool, &other.pool) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let other_heap = self.allocator != other.allocator || !same_pool;
+        for (index, (channel, other_channel)) in self
+            .channels
+            .iter_mut()
+            .zip(other.channels.iter())
+            .enumerate()
+        {
+            let depth_changes = channel.depth != other_channel.depth;
+            // A channel that holds no data can stay as it is on another heap.
+            let heap_changes = other_heap && channel.compression != Compression::Uniform;
+            if !depth_changes && !heap_changes {
+                continue;
+            }
+            // Freed on the heap it was allocated on.
+            free_channel_data(self.allocator, self.pool.as_ref(), channel);
+            channel.compression = Compression::Uniform;
+            if depth_changes {
+                channel.depth = other_channel.depth;
+            }
+            channel.defval =
+                get_default_raw_value(channel_id_from_index(index).unwrap(), channel.depth);
+        }
+        self.allocator = other.allocator;
+        self.pool = other.pool.clone();
+    }
+
     /// (Re)allocate to `size` voxels. Every channel is reset to uniform at the
     /// default value for its current depth. Matches the C++ behavior when
     /// `new_format` is null: channel depths are preserved unless a caller
@@ -2192,6 +2230,55 @@ mod tests {
             0x000f,
             "C++ mixel4 default weights encode full weight in slot 0"
         );
+    }
+
+    #[test]
+    fn copy_format_gives_a_new_buffer_the_depths_and_heap_of_its_model() {
+        let mut model = VoxelBuffer::with_size(Vector3i::splat(2));
+        model.set_channel_depth(ChannelId::Sdf.index(), ChannelDepth::Bit32);
+        model.set_channel_depth(ChannelId::Color.index(), ChannelDepth::Bit16);
+        let mut buffer = VoxelBuffer::new(Allocator::Default);
+
+        buffer.copy_format(&model);
+
+        assert_eq!(buffer.size(), Vector3i::zero());
+        for ci in 0..MAX_CHANNELS {
+            assert_eq!(buffer.channel_depth(ci), model.channel_depth(ci));
+        }
+        assert_eq!(buffer.allocator(), model.allocator());
+
+        buffer.create(Vector3i::splat(3));
+        assert_eq!(buffer.size(), Vector3i::splat(3));
+        for ci in 0..MAX_CHANNELS {
+            assert_eq!(buffer.channel_default(ci), model.channel_default(ci));
+        }
+    }
+
+    #[test]
+    fn copy_format_resets_voxels_that_could_not_fit_the_copied_format() {
+        let mut model = VoxelBuffer::with_size(Vector3i::splat(2));
+        model.set_channel_depth(ChannelId::Sdf.index(), ChannelDepth::Bit32);
+        let mut buffer = VoxelBuffer::with_size(Vector3i::splat(2));
+        buffer.set_voxel(7, 0, 0, 0, ChannelId::Type.index());
+        buffer.set_voxel_f(-0.25, 1, 1, 1, ChannelId::Sdf.index());
+
+        buffer.copy_format(&model);
+
+        // The SDF depth changed: that channel starts over at the default of
+        // its new depth. The type channel kept its depth, and its voxels.
+        assert_eq!(
+            buffer.channel_depth(ChannelId::Sdf.index()),
+            ChannelDepth::Bit32
+        );
+        assert_eq!(
+            buffer.channel_compression(ChannelId::Sdf.index()),
+            Compression::Uniform
+        );
+        assert_eq!(
+            buffer.get_voxel(1, 1, 1, ChannelId::Sdf.index()),
+            buffer.channel_default(ChannelId::Sdf.index())
+        );
+        assert_eq!(buffer.get_voxel(0, 0, 0, ChannelId::Type.index()), 7);
     }
 
     #[test]

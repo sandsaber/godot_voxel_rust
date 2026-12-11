@@ -2865,7 +2865,7 @@ impl IResource for VoxelStreamSQLiteGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            database_path: "res://data/voxels.db".to_godot(),
+            database_path: GString::new(),
         }
     }
 }

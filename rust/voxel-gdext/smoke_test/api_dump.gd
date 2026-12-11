@@ -180,11 +180,23 @@ func _init() -> void:
 		var constants: Dictionary = {}
 		for constant in ClassDB.class_get_integer_constant_list(cls, true):
 			constants[constant] = ClassDB.class_get_integer_constant(cls, constant)
+		# What a fresh instance answers for each property: upstream documents a
+		# default for each of them.
+		var defaults: Dictionary = {}
+		if ClassDB.can_instantiate(cls):
+			var object: Object = ClassDB.instantiate(cls)
+			if object != null:
+				for prop in ClassDB.class_get_property_list(cls, true):
+					if int(prop["usage"]) & (PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_EDITOR) != 0:
+						defaults[prop["name"]] = var_to_str(object.get(prop["name"]))
+				if not object is RefCounted:
+					object.free()
 		report[cls] = {
 			"methods": methods,
 			"properties": properties,
 			"property_info": property_info,
 			"property_order": property_order,
+			"property_defaults": defaults,
 			"signals": signals,
 			"constants": constants,
 		}

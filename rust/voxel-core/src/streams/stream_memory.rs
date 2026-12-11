@@ -17,12 +17,14 @@
 //! The C++ storage is `FixedArray<Lod, MAX_LOD>` with one
 //! `StdUnorderedMap<Vector3i, VoxelChunk>` per LoD, each `VoxelChunk` wrapping
 //! a `VoxelBuffer`. We collapse that to a flat
-//! [`HashMap`]`<(Vector3i, u8), VoxelBuffer>` keyed on `(position, lod)`, which
+//! [`HashMap`]`<(Vector3i, u8), Stored>` keyed on `(position, lod)`, which
 //! is the same shape the sibling [`BlockCache`](crate::streams::BlockCache)
 //! uses; the per-LoD split only existed to shard the `Mutex`.
 
+use super::compressed_data::Compression;
 use super::voxel_stream::{
     LoadResult, SaveMode, StreamResult, VoxelLoadQuery, VoxelSaveQuery, VoxelStream,
+    VoxelStreamError,
 };
 use crate::constants::voxel_constants::MAX_LOD;
 use crate::math::Vector3i;
@@ -43,10 +45,21 @@ use std::sync::{
 /// [`MemoryStream::load_block`] hands back a fresh copy on a hit — the C++
 /// memory stream likewise retains ownership and the caller's buffer is
 /// populated by copy.
+/// What the stream keeps for one block.
+#[derive(Debug)]
+enum Stored {
+    /// The voxels themselves.
+    Voxels(Box<VoxelBuffer>),
+    /// Serialized and compressed voxels, as a file stream keeps them.
+    Compressed(Vec<u8>),
+}
+
 #[derive(Debug, Default)]
 pub struct MemoryStream {
-    blocks: StdRwLock<HashMap<(Vector3i, u8), VoxelBuffer>>,
+    blocks: StdRwLock<HashMap<(Vector3i, u8), Stored>>,
     save_generator_output: AtomicBool,
+    /// How the blocks saved from now on are kept: `None`, as voxels.
+    compression: StdRwLock<Option<Compression>>,
 }
 
 impl MemoryStream {
@@ -79,21 +92,57 @@ impl MemoryStream {
         SaveMode::Memory
     }
 
-    /// Store a copy of `voxels` at `(position, lod)`, overwriting any prior
-    /// block at that key. Ported from `save_voxel_blocks` (single-block path).
+    /// Keep the blocks saved from now on compressed with `compression`.
+    /// Blocks saved before keep what they have. Matches the inherited
+    /// `compression_mode` of `VoxelStreamMemory`: compressing costs time here,
+    /// and saves memory, which suits the tests and small worlds of this stream.
+    pub fn set_compression(&self, compression: Option<Compression>) {
+        *self.write_compression() = compression;
+    }
+
+    /// How many stored blocks are kept compressed.
+    pub fn compressed_block_count(&self) -> usize {
+        self.read_blocks()
+            .values()
+            .filter(|stored| matches!(stored, Stored::Compressed(_)))
+            .count()
+    }
+
+    /// Store `voxels` at `(position, lod)`, overwriting any prior block at
+    /// that key. Ported from `save_voxel_blocks` (single-block path).
     ///
-    /// The C++ path copies via `voxel_buffer.copy_to(dst.voxels, true)`; we do
-    /// the same, cloning the source buffer into the map so the caller keeps
-    /// its own copy. Saving a block whose size is empty is silently ignored,
+    /// Without a compression, the block is copied in, as the C++ does through
+    /// `voxel_buffer.copy_to(dst.voxels, true)`, so the caller keeps its own
+    /// copy. With one, it is serialized and compressed, the way a file stream
+    /// would keep it; a block that cannot be is kept as voxels, so it stays
+    /// readable. Saving a block whose size is empty is silently ignored,
     /// matching the "you can't have meaningfully saved nothing" invariant the
     /// cache enforces too.
     pub fn save_block(&self, position: Vector3i, lod: u8, voxels: &VoxelBuffer) {
         if voxels.size().is_empty_size() {
             return;
         }
-        let mut entry = VoxelBuffer::new(voxels.allocator());
-        voxels.copy_to(&mut entry);
-        self.write_blocks().insert((position, lod), entry);
+        let as_voxels = || {
+            let mut entry = VoxelBuffer::new(voxels.allocator());
+            voxels.copy_to(&mut entry);
+            Stored::Voxels(Box::new(entry))
+        };
+        let compression = *self.read_compression();
+        let stored = match compression {
+            Some(compression @ (Compression::Lz4 | Compression::Lz4Be | Compression::Zstd)) => {
+                let mut bytes = Vec::new();
+                match super::block_serializer::serialize_and_compress(
+                    voxels,
+                    &mut bytes,
+                    compression,
+                ) {
+                    Ok(_) => Stored::Compressed(bytes),
+                    Err(_) => as_voxels(),
+                }
+            }
+            _ => as_voxels(),
+        };
+        self.write_blocks().insert((position, lod), stored);
     }
 
     /// Load the block at `(position, lod)` into `out_voxels`. Ported from
@@ -109,12 +158,30 @@ impl MemoryStream {
         lod: u8,
         out_voxels: &mut VoxelBuffer,
     ) -> LoadResult {
+        self.try_load_block(position, lod, out_voxels)
+            .unwrap_or(LoadResult::NotFound)
+    }
+
+    /// [`Self::load_block`], reporting a stored block that cannot be decoded.
+    pub fn try_load_block(
+        &self,
+        position: Vector3i,
+        lod: u8,
+        out_voxels: &mut VoxelBuffer,
+    ) -> StreamResult<LoadResult> {
         let blocks = self.read_blocks();
-        let Some(stored) = blocks.get(&(position, lod)) else {
-            return LoadResult::NotFound;
-        };
-        stored.copy_to(out_voxels);
-        LoadResult::Found
+        match blocks.get(&(position, lod)) {
+            Some(Stored::Voxels(stored)) => stored.copy_to(out_voxels),
+            Some(Stored::Compressed(bytes)) => {
+                if let Err(error) =
+                    super::block_serializer::decompress_and_deserialize(bytes, out_voxels)
+                {
+                    return Err(VoxelStreamError::CorruptData(error.to_string()));
+                }
+            }
+            None => return Ok(LoadResult::NotFound),
+        }
+        Ok(LoadResult::Found)
     }
 
     /// Remove a stored block. Useful when a test wants to model a block being
@@ -130,22 +197,34 @@ impl MemoryStream {
         self.write_blocks().clear();
     }
 
-    fn read_blocks(&self) -> StdRwLockReadGuard<'_, HashMap<(Vector3i, u8), VoxelBuffer>> {
+    fn read_blocks(&self) -> StdRwLockReadGuard<'_, HashMap<(Vector3i, u8), Stored>> {
         self.blocks.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write_blocks(&self) -> StdRwLockWriteGuard<'_, HashMap<(Vector3i, u8), VoxelBuffer>> {
+    fn write_blocks(&self) -> StdRwLockWriteGuard<'_, HashMap<(Vector3i, u8), Stored>> {
         self.blocks.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read_compression(&self) -> StdRwLockReadGuard<'_, Option<Compression>> {
+        self.compression
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_compression(&self) -> StdRwLockWriteGuard<'_, Option<Compression>> {
+        self.compression
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl VoxelStream for MemoryStream {
     fn load_voxel_block(&self, query: VoxelLoadQuery<'_>) -> StreamResult<LoadResult> {
-        Ok(self.load_block(
+        self.try_load_block(
             query.position_in_blocks,
             query.lod_index,
             query.voxel_buffer,
-        ))
+        )
     }
 
     fn save_voxel_block(&self, query: VoxelSaveQuery<'_>) -> StreamResult<()> {
@@ -241,6 +320,60 @@ mod tests {
         assert_eq!(
             loaded.voxel_metadata(Vector3i::new(1, 0, 1)),
             Some(&crate::storage::MetadataValue::Int(4))
+        );
+    }
+
+    #[test]
+    fn compressed_blocks_round_trip_and_count_as_compressed() {
+        let stream = MemoryStream::new();
+        let pos = Vector3i::new(5, -3, 1);
+        let stored = sample_block(77);
+        stream.save_block(pos, 0, &stored);
+        assert_eq!(stream.compressed_block_count(), 0);
+
+        stream.set_compression(Some(Compression::Lz4));
+        let mut stored = sample_block(123);
+        stored.set_block_metadata(crate::storage::MetadataValue::Text("meta".into()));
+        stream.save_block(pos, 0, &stored);
+        assert_eq!(stream.len(), 1);
+        assert_eq!(stream.compressed_block_count(), 1);
+
+        let mut loaded = VoxelBuffer::new(Allocator::Default);
+        assert_eq!(stream.load_block(pos, 0, &mut loaded), LoadResult::Found);
+        assert_eq!(loaded.size(), Vector3i::new(2, 2, 2));
+        assert_eq!(type_voxel(&loaded, 1, 0, 1), 123);
+        assert_eq!(
+            *loaded.block_metadata(),
+            crate::storage::MetadataValue::Text("meta".into())
+        );
+
+        // Back to voxels for the blocks saved from now on.
+        stream.set_compression(None);
+        stream.save_block(pos, 1, &sample_block(5));
+        assert_eq!(stream.len(), 2);
+        assert_eq!(stream.compressed_block_count(), 1);
+    }
+
+    #[test]
+    fn try_load_block_answers_through_the_stream_result() {
+        let stream = MemoryStream::new();
+        stream.set_compression(Some(Compression::Lz4));
+        stream.save_block(Vector3i::zero(), 0, &sample_block(3));
+        assert!(matches!(
+            stream.try_load_block(
+                Vector3i::zero(),
+                0,
+                &mut VoxelBuffer::new(Allocator::Default)
+            ),
+            Ok(LoadResult::Found)
+        ));
+        assert_eq!(
+            stream.try_load_block(
+                Vector3i::zero(),
+                1,
+                &mut VoxelBuffer::new(Allocator::Default)
+            ),
+            Ok(LoadResult::NotFound)
         );
     }
 

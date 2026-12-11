@@ -1237,6 +1237,9 @@ fn try_clone_stream_error(
         VoxelStreamError::CorruptData(message) => {
             Ok(VoxelStreamError::CorruptData(try_clone_message(message)?))
         }
+        VoxelStreamError::Callback(message) => {
+            Ok(VoxelStreamError::Callback(try_clone_message(message)?))
+        }
     }
 }
 

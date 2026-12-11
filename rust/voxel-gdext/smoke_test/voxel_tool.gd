@@ -964,6 +964,40 @@ func _exercise_terrain_tool(lod: bool) -> void:
 		"edits outside the loaded area are refused and reported as not editable"
 	)
 
+	# An edit outlives the blocks it was made in. The terrain has no stream:
+	# what changed in a block goes with it out of memory, and back in.
+	var kept := Vector3i(12, 1, 12)
+	tool.mode = tool.MODE_SET
+	tool.set_voxel_f(kept, -7.0)
+	var terrain_viewer: Node3D = null
+	for child in terrain.get_children():
+		if child.get_class() == "VoxelViewer":
+			terrain_viewer = child
+	var viewer_home := terrain_viewer.position
+	terrain_viewer.position = viewer_home + Vector3(0.0, 4096.0, 0.0)
+	var gone := false
+	var unload_deadline := Time.get_ticks_msec() + WAIT_TIMEOUT_MSEC
+	while Time.get_ticks_msec() < unload_deadline:
+		await get_tree().process_frame
+		if int(terrain.get_mesh_block_count()) == 0:
+			gone = true
+			break
+	_ok(gone, "%s unloads its meshes when the viewer leaves" % label)
+	terrain_viewer.position = viewer_home
+	var back := false
+	var reload_deadline := Time.get_ticks_msec() + WAIT_TIMEOUT_MSEC
+	while Time.get_ticks_msec() < reload_deadline:
+		await get_tree().process_frame
+		if bool(tool.is_area_editable(AABB(Vector3(kept), Vector3.ONE))):
+			back = true
+			break
+	_ok(back, "%s loads the edited block again when the viewer returns" % label)
+	var kept_value := float(tool.get_voxel_f(kept))
+	_ok(
+		absf(kept_value + 7.0) < 0.01,
+		"%s keeps an edit made without a stream across unloading (%f)" % [label, kept_value]
+	)
+
 	var invalid: RefCounted = tool.raycast(Vector3(NAN, 0.0, 0.0), Vector3.DOWN, 10.0, 0)
 	tool.set_channel(-1)
 	_ok(

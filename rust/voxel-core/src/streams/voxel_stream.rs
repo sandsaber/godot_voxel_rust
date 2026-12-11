@@ -38,12 +38,21 @@ pub enum SaveMode {
 /// [`LoadResult::NotFound`] for that case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoxelStreamError {
-    InvalidLod { lod: u8, max_lod: u8 },
-    InvalidBlockPosition { position: Vector3i },
+    InvalidLod {
+        lod: u8,
+        max_lod: u8,
+    },
+    InvalidBlockPosition {
+        position: Vector3i,
+    },
     BlockFormatMismatch(String),
-    UnsupportedOperation { operation: &'static str },
+    UnsupportedOperation {
+        operation: &'static str,
+    },
     Io(String),
     CorruptData(String),
+    /// A stream implemented outside the engine refused or failed an operation.
+    Callback(String),
 }
 
 impl std::fmt::Display for VoxelStreamError {
@@ -61,6 +70,7 @@ impl std::fmt::Display for VoxelStreamError {
             }
             Self::Io(message) => write!(f, "stream I/O error: {message}"),
             Self::CorruptData(message) => write!(f, "corrupt stream data: {message}"),
+            Self::Callback(message) => write!(f, "{message}"),
         }
     }
 }

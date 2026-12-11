@@ -228,11 +228,14 @@ func _check_removals() -> void:
 	stump_template.free()
 	mesh_item.removal_scene = stump
 	await settle(20)
-	viewer.position = Vector3(4096.0, 0.0, 4096.0)
+	# The world has no bounds, so the viewer leaves by rising far above the
+	# ground: nothing is in view there, while off to the side other ground is.
+	viewer.position = Vector3(8.0, 4096.0, 8.0)
 	await settle(60)
 	_ok(
 		spawned("stump") == 0 and instancer.get_streamed_block_count() == 0,
-		"when the viewer leaves, no removal scene takes the place of the instances")
+		"when the viewer leaves, no removal scene takes the place of the instances (%d stumps, %d blocks)" % [
+			spawned("stump"), int(instancer.get_streamed_block_count())])
 	viewer.position = Vector3(8.0, 34.0, 8.0)
 	await settle(60)
 

@@ -19,4 +19,9 @@ godot = { version = "0.5", features = ["api-4-7"] }
 serde_json = "1"
 
 [features]
-default = []
+default = ["script-callbacks"]
+# VoxelGeneratorScript and VoxelStreamScript call their GDScript callbacks on the
+# paging threads, which needs gdext's thread-safe bindings. Those cost about
+# 120 ns on every call from Godot, so a build that has no use for the two classes
+# can leave them out with `--no-default-features`.
+script-callbacks = ["godot/experimental-threads"]
