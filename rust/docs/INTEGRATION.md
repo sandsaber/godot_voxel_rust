@@ -203,15 +203,16 @@ The repo includes a runnable Godot project that verifies the binding:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 10 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 11 checks
 ```
 
 It builds the library, copies it next to the `.gdextension`, and runs the
-ten checks: `api_test.gd` (class registration + `#[func]` surface),
+eleven checks: `api_test.gd` (class registration + `#[func]` surface),
 `runtime_scene.tscn` (paging, generation and editing), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
 persistence), 3-LOD variable LOD, blocky terrain, the voxel tools (with the
-baked mesh SDF), instancer streaming, the mesher API (canonical mesher
+baked mesh SDF), instancer streaming, the instancer library (items, mesh
+levels of detail, removals, edits), the mesher API (canonical mesher
 surface: paddings, build paths, palette modes, generate_mesh_from_image,
 raycast-result members), and the modifier nodes. Requires `godot` (4.7+) on
 `PATH`.

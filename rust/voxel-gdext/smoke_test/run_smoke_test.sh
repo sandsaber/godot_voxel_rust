@@ -135,52 +135,57 @@ echo ">> copied $SRC -> $DST ($(wc -c < "$DST") bytes)"
 ls -l "$DST" "$SCRIPT_DIR/voxel_gdext.gdextension"
 
 echo
-echo ">> [1/10] API test (class registration + func surface)..."
+echo ">> [1/11] API test (class registration + func surface)..."
 run_godot_check "API" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" --verbose api_test.tscn
 
 echo
-echo ">> [2/10] runtime paging test (terrain + generator + viewer, real frames)..."
+echo ">> [2/11] runtime paging test (terrain + generator + viewer, real frames)..."
 run_godot_check "runtime paging" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_scene.tscn
 
 echo
-echo ">> [3/10] smoke scene (VoxelTerrain node in a scene)..."
+echo ">> [3/11] smoke scene (VoxelTerrain node in a scene)..."
 run_godot_check "smoke scene" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" smoke_test.tscn
 
 echo
-echo ">> [4/10] runtime correctness (remesh + unload + safety + persistence)..."
+echo ">> [4/11] runtime correctness (remesh + unload + safety + persistence)..."
 run_godot_check "runtime correctness" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_correctness.tscn
 
 echo
-echo ">> [5/10] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
+echo ">> [5/11] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
 run_godot_check "variable lod 3" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" variable_lod_3.tscn
 
 echo
-echo ">> [6/10] blocky library on terrain (type channel + baked cube)..."
+echo ">> [6/11] blocky library on terrain (type channel + baked cube)..."
 run_godot_check "blocky terrain" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" blocky_terrain.tscn
 
 echo
-echo ">> [7/10] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
+echo ">> [7/11] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
 run_godot_check "voxel tools" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" voxel_tool.tscn
 
 echo
-echo ">> [8/10] instancer streaming on terrain (per-block spawn + unload)..."
+echo ">> [8/11] instancer streaming on terrain (per-block spawn + unload)..."
 run_godot_check "instancer streaming" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_streaming.tscn
 
 echo
-echo ">> [9/10] mesher API (base paddings, transvoxel, cubes, blocky, palette)..."
+echo ">> [9/11] instancer library (items, mesh levels, removals, edits)..."
+run_godot_check "instancer library" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_library.tscn
+
+echo
+echo ">> [10/11] mesher API (base paddings, transvoxel, cubes, blocky, palette)..."
 run_godot_check "mesher api" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" mesher_api.tscn
 
 echo
-echo ">> [10/10] modifiers (sphere and mesh shapes changing a LOD terrain)..."
+echo ">> [11/11] modifiers (sphere and mesh shapes changing a LOD terrain)..."
 run_godot_check "modifiers" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" modifiers.tscn
 

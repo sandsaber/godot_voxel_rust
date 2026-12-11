@@ -3,6 +3,7 @@
 //! Presence in this module does not imply canonical upstream API completeness;
 //! see `../api/port_status.json` for the audited compatibility status.
 
+use godot::classes::{Material, Mesh, MeshInstance3D};
 use godot::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -3552,85 +3553,580 @@ impl VoxelVoxLoaderGD {
     }
 }
 
-// === Instance subtypes (3) ===
+// === Instance library items with a look of their own ===
 
+/// Levels of detail the meshes of an item can have.
+pub(crate) const MAX_MESH_LODS: usize = 4;
+
+/// An item shown with a `MultiMesh`: one mesh drawn once per instance, with
+/// coarser meshes for distant ones. Upstream derives it from
+/// `VoxelInstanceLibraryItem`, a sibling class here, so it holds the same
+/// surface.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelInstanceLibraryMultiMeshItem)]
 pub struct VoxelInstanceLibraryMultiMeshItemGD {
     base: Base<Resource>,
-    #[var]
-    mesh_instance_count: i32,
+    pub(crate) common: crate::resources::InstanceItemCommon,
+    /// The meshes of the levels of detail, the finest first.
+    pub(crate) meshes: [Option<Gd<Mesh>>; MAX_MESH_LODS],
+    /// How far from the viewer each mesh takes over, as a share of the view
+    /// distance.
+    pub(crate) distance_ratios: [f32; MAX_MESH_LODS],
+    pub(crate) material_override_value: Option<Gd<Material>>,
+    pub(crate) render_layer_value: i64,
+    pub(crate) cast_shadow_value: i64,
+    pub(crate) gi_mode_value: i64,
+    pub(crate) hide_beyond_max_lod_value: bool,
+    pub(crate) removal_behavior_value: i64,
+    pub(crate) removal_scene_value: Option<Gd<PackedScene>>,
+    /// The scene the item was set up from, when it was.
+    pub(crate) scene_value: Option<Gd<PackedScene>>,
+    /// Placement density.
+    #[var(get = get_density, set = set_density)]
+    density: PhantomVar<f32>,
+    /// Minimum random scale.
+    #[var(get = get_min_scale, set = set_min_scale)]
+    min_scale: PhantomVar<f32>,
+    /// Maximum random scale.
+    #[var(get = get_max_scale, set = set_max_scale)]
+    max_scale: PhantomVar<f32>,
+    /// Whether instances follow the slope they stand on.
+    #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
+    snap_to_normal: PhantomVar<bool>,
+    /// Offset along the instance's upward axis for the floating check.
+    #[var(
+        get = get_floating_sdf_offset_along_normal,
+        set = set_floating_sdf_offset_along_normal
+    )]
+    floating_sdf_offset_along_normal: PhantomVar<f32>,
+    /// Threshold above which the SDF counts as air for the floating check.
+    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
+    floating_sdf_threshold: PhantomVar<f32>,
+    /// Generator picking where the item spawns.
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
+    /// LOD index of the terrain blocks the item spawns in.
+    #[var(get = get_lod_index, set = set_lod_index)]
+    lod_index: PhantomVar<i32>,
+    /// Name of the item, by which the library finds it.
+    #[var(get = get_item_name, set = set_item_name)]
+    name: PhantomVar<GString>,
+    /// Whether the item is saved across sessions.
+    #[var(get = is_persistent, set = set_persistent)]
+    persistent: PhantomVar<bool>,
+    /// The mesh of the finest level of detail.
+    #[var(get = get_mesh_lod0, set = set_mesh_lod0)]
+    mesh: PhantomVar<Option<Gd<Mesh>>>,
+    /// The mesh of the second level of detail.
+    #[var(get = get_mesh_lod1, set = set_mesh_lod1)]
+    mesh_lod1: PhantomVar<Option<Gd<Mesh>>>,
+    /// The mesh of the third level of detail.
+    #[var(get = get_mesh_lod2, set = set_mesh_lod2)]
+    mesh_lod2: PhantomVar<Option<Gd<Mesh>>>,
+    /// The mesh of the fourth level of detail.
+    #[var(get = get_mesh_lod3, set = set_mesh_lod3)]
+    mesh_lod3: PhantomVar<Option<Gd<Mesh>>>,
+    /// How far the finest mesh stays, as a share of the view distance.
+    #[var(get = get_mesh_lod0_distance_ratio, set = set_mesh_lod0_distance_ratio)]
+    mesh_lod0_distance_ratio: PhantomVar<f32>,
+    /// How far the second mesh stays, as a share of the view distance.
+    #[var(get = get_mesh_lod1_distance_ratio, set = set_mesh_lod1_distance_ratio)]
+    mesh_lod1_distance_ratio: PhantomVar<f32>,
+    /// How far the third mesh stays, as a share of the view distance.
+    #[var(get = get_mesh_lod2_distance_ratio, set = set_mesh_lod2_distance_ratio)]
+    mesh_lod2_distance_ratio: PhantomVar<f32>,
+    /// How far the fourth mesh stays, as a share of the view distance.
+    #[var(get = get_mesh_lod3_distance_ratio, set = set_mesh_lod3_distance_ratio)]
+    mesh_lod3_distance_ratio: PhantomVar<f32>,
+    /// The four distances at which the meshes take over.
+    #[var(
+        get = get_mesh_lod_distance_ratios,
+        set = set_mesh_lod_distance_ratios
+    )]
+    _mesh_lod_distance_ratios: PhantomVar<PackedFloat32Array>,
+    /// Material drawn instead of the meshes' own.
+    #[var(get = get_material_override, set = set_material_override)]
+    material_override: PhantomVar<Option<Gd<Material>>>,
+    /// Render layer the instances are drawn on, as a bitmask.
+    #[var(get = get_render_layer, set = set_render_layer)]
+    render_layer: PhantomVar<i64>,
+    /// How the instances cast shadows: off, on, double-sided or shadows
+    /// only.
+    #[var(get = get_cast_shadows_setting, set = set_cast_shadows_setting)]
+    cast_shadow: PhantomVar<i64>,
+    /// How the instances take global illumination.
+    #[var(get = get_gi_mode, set = set_gi_mode)]
+    gi_mode: PhantomVar<i64>,
+    /// Whether instances beyond the coarsest mesh are not drawn at all.
+    #[var(get = get_hide_beyond_max_lod, set = set_hide_beyond_max_lod)]
+    hide_beyond_max_lod: PhantomVar<bool>,
+    /// What takes the place of a removed instance: none, a scene, or a call
+    /// of `_on_instance_removed`.
+    #[var(get = get_removal_behavior, set = set_removal_behavior)]
+    removal_behavior: PhantomVar<i64>,
+    /// The scene instantiated in place of a removed instance, for
+    /// `REMOVAL_BEHAVIOR_INSTANTIATE`.
+    #[var(get = get_removal_scene, set = set_removal_scene)]
+    removal_scene: PhantomVar<Option<Gd<PackedScene>>>,
+    /// The scene the item was set up from: its meshes and look are taken
+    /// from it when it is assigned.
+    #[var(get = get_scene, set = set_scene)]
+    scene: PhantomVar<Option<Gd<PackedScene>>>,
 }
+
 #[godot_api]
 impl IResource for VoxelInstanceLibraryMultiMeshItemGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            mesh_instance_count: 100,
-        }
-    }
-}
-
-#[godot_api]
-impl VoxelInstanceLibraryMultiMeshItemGD {
-    /// Whether the multimesh item has any instances configured.
-    #[func]
-    fn has_instances(&self) -> bool {
-        self.mesh_instance_count > 0
-    }
-}
-
-/// A scene-based instance library item (places PackedScenes, not multimesh).
-///
-/// The pinned GDScript-facing `scene` property mirrors upstream
-/// `VoxelInstanceLibrarySceneItem` (5828cbeb).
-#[derive(GodotClass)]
-#[class(base = Resource, tool, rename = VoxelInstanceLibrarySceneItem)]
-pub struct VoxelInstanceLibrarySceneItemGD {
-    base: Base<Resource>,
-    scene_path: GString,
-    /// Pinned `scene` resource (backing field; `None` until assigned).
-    scene_resource: Option<Gd<godot::classes::PackedScene>>,
-    /// The pinned GDScript-facing `scene` property.
-    #[var(get = get_scene, set = set_scene)]
-    scene: PhantomVar<Option<Gd<godot::classes::PackedScene>>>,
-}
-#[godot_api]
-impl IResource for VoxelInstanceLibrarySceneItemGD {
-    fn init(base: Base<Resource>) -> Self {
-        Self {
-            base,
-            scene_path: "".to_godot(),
-            scene_resource: None,
+            common: Default::default(),
+            meshes: [const { None }; MAX_MESH_LODS],
+            distance_ratios: [0.2, 0.35, 0.6, 1.0],
+            material_override_value: None,
+            render_layer_value: 1,
+            cast_shadow_value: 1,
+            gi_mode_value: 1,
+            hide_beyond_max_lod_value: false,
+            removal_behavior_value: 0,
+            removal_scene_value: None,
+            scene_value: None,
+            density: PhantomVar::default(),
+            min_scale: PhantomVar::default(),
+            max_scale: PhantomVar::default(),
+            snap_to_normal: PhantomVar::default(),
+            floating_sdf_offset_along_normal: PhantomVar::default(),
+            floating_sdf_threshold: PhantomVar::default(),
+            generator: PhantomVar::default(),
+            lod_index: PhantomVar::default(),
+            name: PhantomVar::default(),
+            persistent: PhantomVar::default(),
+            mesh: PhantomVar::default(),
+            mesh_lod1: PhantomVar::default(),
+            mesh_lod2: PhantomVar::default(),
+            mesh_lod3: PhantomVar::default(),
+            mesh_lod0_distance_ratio: PhantomVar::default(),
+            mesh_lod1_distance_ratio: PhantomVar::default(),
+            mesh_lod2_distance_ratio: PhantomVar::default(),
+            mesh_lod3_distance_ratio: PhantomVar::default(),
+            _mesh_lod_distance_ratios: PhantomVar::default(),
+            material_override: PhantomVar::default(),
+            render_layer: PhantomVar::default(),
+            cast_shadow: PhantomVar::default(),
+            gi_mode: PhantomVar::default(),
+            hide_beyond_max_lod: PhantomVar::default(),
+            removal_behavior: PhantomVar::default(),
+            removal_scene: PhantomVar::default(),
             scene: PhantomVar::default(),
         }
     }
 }
 
-#[godot_api]
-impl VoxelInstanceLibrarySceneItemGD {
-    /// Whether a scene path has been assigned.
+crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, common, {
+    /// Levels of detail the meshes of an item can have.
+    #[constant]
+    const MAX_MESH_LODS: i64 = 4;
+    /// Removed instances just disappear.
+    #[constant]
+    const REMOVAL_BEHAVIOR_NONE: i64 = 0;
+    /// A scene takes the place of each removed instance.
+    #[constant]
+    const REMOVAL_BEHAVIOR_INSTANTIATE: i64 = 1;
+    /// `_on_instance_removed` is called for each removed instance.
+    #[constant]
+    const REMOVAL_BEHAVIOR_CALLBACK: i64 = 2;
+
+    /// The mesh of a level of detail, the finest first.
     #[func]
-    fn has_scene(&self) -> bool {
-        !self.scene_path.is_empty()
+    fn get_mesh(&self, mesh_lod_index: i64) -> Option<Gd<Mesh>> {
+        usize::try_from(mesh_lod_index)
+            .ok()
+            .and_then(|index| self.meshes.get(index).cloned().flatten())
     }
 
-    // -----------------------------------------------------------------
-    // Pinned VoxelInstanceLibrarySceneItem properties
-    // (upstream 5828cbeb: VoxelInstanceLibrarySceneItem.xml).
-    // -----------------------------------------------------------------
-
-    /// The `PackedScene` spawned for each instance (`None` until assigned).
     #[func]
-    fn get_scene(&self) -> Option<Gd<godot::classes::PackedScene>> {
-        self.scene_resource.clone()
+    fn set_mesh(&mut self, mesh: Option<Gd<Mesh>>, mesh_lod_index: i64) {
+        match usize::try_from(mesh_lod_index) {
+            Ok(index) if index < MAX_MESH_LODS => self.meshes[index] = mesh,
+            _ => godot_error!(
+                "VoxelInstanceLibraryMultiMeshItem.set_mesh: the level of detail must be in 0..{}",
+                MAX_MESH_LODS - 1
+            ),
+        }
     }
 
     #[func]
-    fn set_scene(&mut self, scene: Option<Gd<godot::classes::PackedScene>>) {
-        self.scene_resource = scene;
+    fn get_mesh_lod0(&self) -> Option<Gd<Mesh>> {
+        self.get_mesh(0)
+    }
+
+    #[func]
+    fn set_mesh_lod0(&mut self, mesh: Option<Gd<Mesh>>) {
+        self.set_mesh(mesh, 0);
+    }
+
+    #[func]
+    fn get_mesh_lod1(&self) -> Option<Gd<Mesh>> {
+        self.get_mesh(1)
+    }
+
+    #[func]
+    fn set_mesh_lod1(&mut self, mesh: Option<Gd<Mesh>>) {
+        self.set_mesh(mesh, 1);
+    }
+
+    #[func]
+    fn get_mesh_lod2(&self) -> Option<Gd<Mesh>> {
+        self.get_mesh(2)
+    }
+
+    #[func]
+    fn set_mesh_lod2(&mut self, mesh: Option<Gd<Mesh>>) {
+        self.set_mesh(mesh, 2);
+    }
+
+    #[func]
+    fn get_mesh_lod3(&self) -> Option<Gd<Mesh>> {
+        self.get_mesh(3)
+    }
+
+    #[func]
+    fn set_mesh_lod3(&mut self, mesh: Option<Gd<Mesh>>) {
+        self.set_mesh(mesh, 3);
+    }
+
+    /// How far from the viewer a level of detail stays, as a share of the
+    /// view distance.
+    #[func]
+    fn set_mesh_lod_distance_ratio(&mut self, mesh_lod_index: i64, ratio: f32) {
+        match usize::try_from(mesh_lod_index) {
+            Ok(index) if index < MAX_MESH_LODS && ratio.is_finite() && ratio > 0.0 => {
+                self.distance_ratios[index] = ratio;
+            }
+            _ => godot_error!(
+                "VoxelInstanceLibraryMultiMeshItem.set_mesh_lod_distance_ratio: the level must be in 0..{} and the ratio a positive number",
+                MAX_MESH_LODS - 1
+            ),
+        }
+    }
+
+    #[func]
+    fn get_mesh_lod_distance_ratio(&self, mesh_lod_index: i64) -> f32 {
+        usize::try_from(mesh_lod_index)
+            .ok()
+            .and_then(|index| self.distance_ratios.get(index).copied())
+            .unwrap_or(f32::NAN)
+    }
+
+    #[func]
+    fn get_mesh_lod0_distance_ratio(&self) -> f32 {
+        self.distance_ratios[0]
+    }
+
+    #[func]
+    fn set_mesh_lod0_distance_ratio(&mut self, ratio: f32) {
+        self.set_mesh_lod_distance_ratio(0, ratio);
+    }
+
+    #[func]
+    fn get_mesh_lod1_distance_ratio(&self) -> f32 {
+        self.distance_ratios[1]
+    }
+
+    #[func]
+    fn set_mesh_lod1_distance_ratio(&mut self, ratio: f32) {
+        self.set_mesh_lod_distance_ratio(1, ratio);
+    }
+
+    #[func]
+    fn get_mesh_lod2_distance_ratio(&self) -> f32 {
+        self.distance_ratios[2]
+    }
+
+    #[func]
+    fn set_mesh_lod2_distance_ratio(&mut self, ratio: f32) {
+        self.set_mesh_lod_distance_ratio(2, ratio);
+    }
+
+    #[func]
+    fn get_mesh_lod3_distance_ratio(&self) -> f32 {
+        self.distance_ratios[3]
+    }
+
+    #[func]
+    fn set_mesh_lod3_distance_ratio(&mut self, ratio: f32) {
+        self.set_mesh_lod_distance_ratio(3, ratio);
+    }
+
+    #[func]
+    fn get_mesh_lod_distance_ratios(&self) -> PackedFloat32Array {
+        self.distance_ratios.into()
+    }
+
+    #[func]
+    fn set_mesh_lod_distance_ratios(&mut self, ratios: PackedFloat32Array) {
+        for (index, ratio) in ratios.as_slice().iter().enumerate().take(MAX_MESH_LODS) {
+            self.set_mesh_lod_distance_ratio(index as i64, *ratio);
+        }
+    }
+
+    #[func]
+    fn get_material_override(&self) -> Option<Gd<Material>> {
+        self.material_override_value.clone()
+    }
+
+    #[func]
+    fn set_material_override(&mut self, material: Option<Gd<Material>>) {
+        self.material_override_value = material;
+    }
+
+    #[func]
+    fn get_render_layer(&self) -> i64 {
+        self.render_layer_value
+    }
+
+    #[func]
+    fn set_render_layer(&mut self, render_layer: i64) {
+        self.render_layer_value = render_layer;
+    }
+
+    #[func]
+    fn get_cast_shadows_setting(&self) -> i64 {
+        self.cast_shadow_value
+    }
+
+    #[func]
+    fn set_cast_shadows_setting(&mut self, mode: i64) {
+        if (0..=3).contains(&mode) {
+            self.cast_shadow_value = mode;
+        } else {
+            godot_error!(
+                "VoxelInstanceLibraryMultiMeshItem.set_cast_shadows_setting: the setting must be in 0..=3"
+            );
+        }
+    }
+
+    #[func]
+    fn get_gi_mode(&self) -> i64 {
+        self.gi_mode_value
+    }
+
+    #[func]
+    fn set_gi_mode(&mut self, mode: i64) {
+        if (0..=3).contains(&mode) {
+            self.gi_mode_value = mode;
+        } else {
+            godot_error!(
+                "VoxelInstanceLibraryMultiMeshItem.set_gi_mode: the mode must be in 0..=3"
+            );
+        }
+    }
+
+    #[func]
+    fn get_hide_beyond_max_lod(&self) -> bool {
+        self.hide_beyond_max_lod_value
+    }
+
+    #[func]
+    fn set_hide_beyond_max_lod(&mut self, enabled: bool) {
+        self.hide_beyond_max_lod_value = enabled;
+    }
+
+    #[func]
+    fn get_removal_behavior(&self) -> i64 {
+        self.removal_behavior_value
+    }
+
+    #[func]
+    fn set_removal_behavior(&mut self, behavior: i64) {
+        if (0..=2).contains(&behavior) {
+            self.removal_behavior_value = behavior;
+        } else {
+            godot_error!(
+                "VoxelInstanceLibraryMultiMeshItem.set_removal_behavior: the behavior must be in 0..=2"
+            );
+        }
+    }
+
+    #[func]
+    fn get_removal_scene(&self) -> Option<Gd<PackedScene>> {
+        self.removal_scene_value.clone()
+    }
+
+    #[func]
+    fn set_removal_scene(&mut self, scene: Option<Gd<PackedScene>>) {
+        self.removal_scene_value = scene;
+    }
+
+    #[func]
+    fn get_scene(&self) -> Option<Gd<PackedScene>> {
+        self.scene_value.clone()
+    }
+
+    /// Keep the scene, and take the meshes and the look from it: the item
+    /// then shows what the scene shows.
+    #[func]
+    fn set_scene(&mut self, scene: Option<Gd<PackedScene>>) {
+        self.scene_value = scene.clone();
+        let Some(scene) = scene else {
+            return;
+        };
+        let Some(root) = scene.instantiate() else {
+            godot_error!(
+                "VoxelInstanceLibraryMultiMeshItem: the scene could not be instantiated, so its meshes were not taken"
+            );
+            return;
+        };
+        self.setup_from_template(root.clone());
+        root.free();
+    }
+
+    /// Take the meshes and the look from the children of `node`: every
+    /// `MeshInstance3D` gives a mesh, in the level of detail its name ends
+    /// with (`LOD1`, `LOD2` or `LOD3`, else the finest), and the last one
+    /// gives its material, render layer, shadows and global illumination.
+    #[func]
+    fn setup_from_template(&mut self, node: Gd<Node>) {
+        for child in node.get_children().iter_shared() {
+            let Ok(instance) = child.clone().try_cast::<MeshInstance3D>() else {
+                continue;
+            };
+            let name = instance.get_name().to_string();
+            // The level a name tells is what follows its `LOD`; a name
+            // that tells none is of the finest mesh.
+            let lod = match name.split_once("LOD") {
+                Some((_, digits)) => match digits.parse::<usize>() {
+                    Ok(lod) if lod < MAX_MESH_LODS => Some(lod),
+                    Ok(_) => {
+                        godot_error!(
+                            "VoxelInstanceLibraryMultiMeshItem.setup_from_template: '{name}' names a level past the last one, which is {}",
+                            MAX_MESH_LODS - 1
+                        );
+                        continue;
+                    }
+                    Err(_) => None,
+                },
+                None => None,
+            }
+            .unwrap_or(0);
+            self.meshes[lod] = instance.get_mesh();
+            self.render_layer_value = i64::from(instance.get_layer_mask());
+            self.material_override_value = instance.get_material_override();
+            self.cast_shadow_value = i64::from(instance.get_cast_shadows_setting().ord());
+            self.gi_mode_value = i64::from(instance.get_gi_mode().ord());
+        }
+    }
+});
+
+// A virtual method cannot come out of the macro above: the dispatch it
+// needs is built by the `#[godot_api]` attribute itself, so it has a block
+// of its own.
+#[godot_api(secondary)]
+impl VoxelInstanceLibraryMultiMeshItemGD {
+    /// Called for each removed instance while `removal_behavior` is
+    /// `REMOVAL_BEHAVIOR_CALLBACK`, with the instancer and where the instance
+    /// stood. Override in a script as `_on_instance_removed`; the base
+    /// implementation does nothing.
+    #[func(virtual)]
+    fn on_instance_removed(
+        &mut self,
+        _instancer: Gd<crate::voxel_buffer::VoxelInstancerGD>,
+        _transform: Transform3D,
+    ) {
     }
 }
+
+impl VoxelInstanceLibraryMultiMeshItemGD {
+    /// Tell the item, or the script on it, that an instance of it went.
+    pub(crate) fn announce_removed_instance(
+        &mut self,
+        instancer: Gd<crate::voxel_buffer::VoxelInstancerGD>,
+        transform: Transform3D,
+    ) {
+        self.on_instance_removed(instancer, transform);
+    }
+}
+
+/// An item shown with a scene: one tree of nodes per instance. Upstream
+/// derives it from `VoxelInstanceLibraryItem`, a sibling class here, so it
+/// holds the same surface.
+#[derive(GodotClass)]
+#[class(base = Resource, tool, rename = VoxelInstanceLibrarySceneItem)]
+pub struct VoxelInstanceLibrarySceneItemGD {
+    base: Base<Resource>,
+    pub(crate) common: crate::resources::InstanceItemCommon,
+    pub(crate) scene_value: Option<Gd<PackedScene>>,
+    /// Placement density.
+    #[var(get = get_density, set = set_density)]
+    density: PhantomVar<f32>,
+    /// Minimum random scale.
+    #[var(get = get_min_scale, set = set_min_scale)]
+    min_scale: PhantomVar<f32>,
+    /// Maximum random scale.
+    #[var(get = get_max_scale, set = set_max_scale)]
+    max_scale: PhantomVar<f32>,
+    /// Whether instances follow the slope they stand on.
+    #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
+    snap_to_normal: PhantomVar<bool>,
+    /// Offset along the instance's upward axis for the floating check.
+    #[var(
+        get = get_floating_sdf_offset_along_normal,
+        set = set_floating_sdf_offset_along_normal
+    )]
+    floating_sdf_offset_along_normal: PhantomVar<f32>,
+    /// Threshold above which the SDF counts as air for the floating check.
+    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
+    floating_sdf_threshold: PhantomVar<f32>,
+    /// Generator picking where the item spawns.
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
+    /// LOD index of the terrain blocks the item spawns in.
+    #[var(get = get_lod_index, set = set_lod_index)]
+    lod_index: PhantomVar<i32>,
+    /// Name of the item, by which the library finds it.
+    #[var(get = get_item_name, set = set_item_name)]
+    name: PhantomVar<GString>,
+    /// Whether the item is saved across sessions.
+    #[var(get = is_persistent, set = set_persistent)]
+    persistent: PhantomVar<bool>,
+    /// The scene instantiated once per instance.
+    #[var(get = get_scene, set = set_scene)]
+    scene: PhantomVar<Option<Gd<PackedScene>>>,
+}
+
+#[godot_api]
+impl IResource for VoxelInstanceLibrarySceneItemGD {
+    fn init(base: Base<Resource>) -> Self {
+        Self {
+            base,
+            common: Default::default(),
+            scene_value: None,
+            density: PhantomVar::default(),
+            min_scale: PhantomVar::default(),
+            max_scale: PhantomVar::default(),
+            snap_to_normal: PhantomVar::default(),
+            floating_sdf_offset_along_normal: PhantomVar::default(),
+            floating_sdf_threshold: PhantomVar::default(),
+            generator: PhantomVar::default(),
+            lod_index: PhantomVar::default(),
+            name: PhantomVar::default(),
+            persistent: PhantomVar::default(),
+            scene: PhantomVar::default(),
+        }
+    }
+}
+
+crate::resources::instance_item_impl!(VoxelInstanceLibrarySceneItemGD, common, {
+    /// The scene instantiated once per instance.
+    #[func]
+    fn get_scene(&self) -> Option<Gd<PackedScene>> {
+        self.scene_value.clone()
+    }
+
+    #[func]
+    fn set_scene(&mut self, scene: Option<Gd<PackedScene>>) {
+        self.scene_value = scene;
+    }
+});
 
 /// An instance component attached to a node for scatter rendering. Stores a
 /// single visibility flag (upstream `VoxelInstanceComponent`, which has no

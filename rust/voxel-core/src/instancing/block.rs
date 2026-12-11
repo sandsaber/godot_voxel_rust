@@ -42,6 +42,14 @@ impl InstanceBlock {
     }
 }
 
+/// An instance a block lost, with the block it was in.
+#[derive(Debug, Clone, Copy)]
+pub struct RemovedInstance {
+    pub position_in_blocks: Vector3i,
+    pub lod_index: u8,
+    pub instance: BlockInstanceData,
+}
+
 /// Resident instance blocks, keyed by `(x, y, z, lod)`.
 #[derive(Debug, Clone, Default)]
 pub struct InstanceBlockMap {
@@ -85,23 +93,38 @@ impl InstanceBlockMap {
         self.blocks.contains_key(&block_key(position, lod_index))
     }
 
-    /// Keep only the instances for which `keep` returns true, and return
-    /// the blocks that lost some, in key order. A block that loses all of
-    /// them stays, empty: what was removed must not come back.
+    /// Keep only the instances for which `keep` returns true. Returns the
+    /// blocks that lost some, in key order, and the instances they lost, each
+    /// with the block it was in. A block that loses all of them stays, empty:
+    /// what was removed must not come back.
     pub fn retain_instances(
         &mut self,
         mut keep: impl FnMut(&BlockInstanceData) -> bool,
-    ) -> Vec<(Vector3i, u8)> {
+    ) -> (Vec<(Vector3i, u8)>, Vec<RemovedInstance>) {
         let mut changed = Vec::new();
+        let mut removed = Vec::new();
         for (&(x, y, z, lod), block) in self.blocks.iter_mut() {
+            let position = Vector3i::new(x, y, z);
             let before = block.instances.len();
-            block.instances.retain(|instance| keep(instance));
+            let mut kept = Vec::with_capacity(before);
+            for instance in block.instances.drain(..) {
+                if keep(&instance) {
+                    kept.push(instance);
+                } else {
+                    removed.push(RemovedInstance {
+                        position_in_blocks: position,
+                        lod_index: lod,
+                        instance,
+                    });
+                }
+            }
+            block.instances = kept;
             if block.instances.len() != before {
-                changed.push((Vector3i::new(x, y, z), lod));
+                changed.push((position, lod));
             }
         }
         changed.sort_unstable_by_key(|(pos, lod)| (pos.x, pos.y, pos.z, *lod));
-        changed
+        (changed, removed)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = (Vector3i, u8)> + '_ {
@@ -461,8 +484,17 @@ mod tests {
             vec![instance(0.0, 0), instance(9.0, 1)],
         ));
         // Each block loses the instance of the other item, in key order.
-        let changed = map.retain_instances(|instance| instance.item_index == 0);
+        let (changed, removed) = map.retain_instances(|instance| instance.item_index == 0);
         assert_eq!(changed, vec![(second, 0), (first, 0)]);
+        assert_eq!(removed.len(), 2);
+        assert!(removed.iter().all(|r| r.instance.item_index == 1));
+        // Each one knows the block it was in.
+        let mut lost: Vec<_> = removed
+            .iter()
+            .map(|r| (r.position_in_blocks, r.lod_index, r.instance.position.x))
+            .collect();
+        lost.sort_unstable_by_key(|(position, lod, _)| (position.x, position.y, position.z, *lod));
+        assert_eq!(lost, vec![(second, 0, 9.0), (first, 0, 5.0)]);
         assert_eq!(
             map.get(first, 0).map(|block| block.instances.len()),
             Some(1)
@@ -474,10 +506,12 @@ mod tests {
         // Nothing left to lose: no block changes.
         assert!(map
             .retain_instances(|instance| instance.item_index == 0)
+            .0
             .is_empty());
         // A block that loses all of them stays, empty.
-        let changed = map.retain_instances(|_| false);
+        let (changed, removed) = map.retain_instances(|_| false);
         assert_eq!(changed, vec![(second, 0), (first, 0)]);
+        assert_eq!(removed.len(), 2);
         assert_eq!(map.len(), 2);
         assert!(map.get(second, 0).is_some_and(|block| block.is_empty()));
     }

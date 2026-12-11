@@ -25,7 +25,7 @@ That file is the product queue; this page is the parity matrix.
 | Terrain paging (`VoxelTerrainCore`) | ✅ | Fixed-LOD and Variable-LOD clipbox planner, save-on-unload, viewer pairing, debug snapshot. |
 | Multiplayer replication (R3) | 🟡 | Boundary + interest index + transport-agnostic snapshot protocol: `terrain::replication` (revision-ordered frames of edited LOD0 blocks, per-peer interest, `ReplicationServer`/`Client`) + `VoxelTerrainReplicator` reference bridge. No sockets — game-owned. Edit deltas, rejoin reconciliation and socket/RPC wiring remain open. |
 | Edition (sphere/box/hemisphere/smooth/paste, DDA raycast, random-tick) | ✅ core | Tags-aware random-tick when a baked library is present. `MetadataValue` persists through save/load (narrow R7). |
-| Instancing | ✅ core | Scatter math + MultiMesh + per-mesh-block streaming + scene items (`BlockInstanceData` drives MultiMesh *or* `PackedScene` roots). C++-only extras (per-instance persistence, component bookkeeping, async tasks) remain out. |
+| Instancing | ✅ core | Scatter math + per-mesh-block streaming. What an instance gets is drawn from its point's position, so an edit leaves alone every instance whose point did not move. `BlockInstanceData` drives MultiMesh or `PackedScene` roots. C++-only extras (per-instance persistence, instance generators, component bookkeeping, async tasks) remain out. |
 | Modifiers | ✅ | Sphere and baked-mesh modifiers blend into every block a `VoxelLodTerrain` generates; the loaded blocks they cover are regenerated when they change, at every LOD, a bounded share per frame. Hand edits and stream-held blocks stay. Not applied by the single-LOD `VoxelTerrain`. |
 | Mesh SDF (`VoxelMeshSDF`) | ✅ | A Godot mesh baked into a signed distance field in four modes, with a bounding hierarchy far from the mesh; `VoxelTool.do_mesh` paints it. |
 | GPU compute / detail rendering / shaders | ⬜ | Deferred by design (keeps the core pure-Rust for Android/WASM). |
@@ -43,7 +43,7 @@ That file is the product queue; this page is the parity matrix.
 | Editing terrain | ✅ tool | Live `VoxelToolTerrain` on both nodes: sphere/box/hemisphere/smooth/paste, batched per data block, tags-aware random-tick. Metadata persists through save/load — including C++ Dictionary/Array payloads via the R7 wide codec; Object payloads stay unreadable by design (upstream `allow_objects = false`). |
 | Raycast | ✅ | DDA voxel traversal over the SDF channel. |
 | `VoxelLodTerrain` | ✅ runtime | Production clipbox planner, 3-LOD smoke scene, collision settings, lifecycle signals, wireframe debug-draw. GPU/normalmap inspector fields remain stored stubs. |
-| Instancer rendering | ✅ | Scatter uploads MultiMeshes; as a terrain child it streams one instance block per paged LOD0 mesh block. Scene items (`set_item_scene`) spawn real `Node3D`s per instance, streamed and freed with paging. Streaming extracts from the Type channel only (SDF-only terrain yields zero instances, warned once). |
+| Instancer rendering | 🟡 | `VoxelInstancer` streams the items of a `VoxelInstanceLibrary` (or those of `add_item`) over the LOD0 mesh blocks of a terrain: MultiMesh items with up to four meshes as levels of detail by the distance to the viewer, scene items with a tree of nodes per instance. It stands on smooth and on blocky terrain, follows edits (only the blocks the brush remeshed are scattered again), and announces removed instances by the item's `removal_behavior`. Missing: collisions and bodies, fading, debug drawing, `up_mode`. |
 | Editor plugins | 🟡 | `.vox` parsing real. Voxel Graph bottom panel is a working GraphEdit addon. Instancer plugin is still a stub host. |
 | `VoxelBoxMover` / `VoxelAStarGrid3D` | 🟡 | Registered, but semantics differ from upstream (no physics-aware movement / no pathfinding engine yet). |
 | `VoxelStreamSQLite`, `VoxelVoxLoader` | 🟡 | Placeholders (path/extension validation only). SQLite is deferred by design. |
@@ -109,8 +109,9 @@ explicit port; the pilot branch is retired.
   panicking — unwind across the Godot C ABI is undefined.
 - Fuzz targets exist for `.vox` parsing and block/region payloads, with
   committed seed corpora (`rust/fuzz/seed_corpus/`).
-- Godot smoke tests: a runnable 4.7 project with ten checks — class
+- Godot smoke tests: a runnable 4.7 project with eleven checks — class
   registration, runtime paging, scene loading, runtime correctness
   (remesh/unload/safety/persistence), 3-LOD `VoxelLodTerrain`, blocky
   terrain, voxel tools (buffers, terrain, LOD tools, baked mesh SDF),
-  instancer streaming, the mesher API, and modifiers.
+  instancer streaming, the instancer library, the mesher API, and
+  modifiers.

@@ -940,13 +940,12 @@ mod instancing_parity {
         assert_eq!(result.len(), 0, "density=0 should produce no instances");
     }
 
-    /// Golden test: scatter output count is deterministic for a fixed seed
-    /// and scales linearly with density. With the default `ScatterConfig`
-    /// (seed 0) and 100 surface points, density=1.0 yields exactly 100
-    /// instances and density=0.5 yields exactly 50. Pinned against the
-    /// current xorshift acceptance-sampling implementation.
+    /// Scatter output count is deterministic for a fixed seed, follows the
+    /// density, and does not depend on the order of the points. Each point
+    /// draws from where it is, so a density of 0.5 lets about half of them
+    /// through, give or take what the hash decides.
     #[test]
-    fn scatter_output_count_golden() {
+    fn scatter_output_count_follows_density() {
         let positions: Vec<_> = (0..100)
             .map(|i| Vector3f::new(i as f32 * 2.0, 10.0, 0.0))
             .collect();
@@ -968,7 +967,7 @@ mod instancing_parity {
             result_full.len()
         );
 
-        // density = 0.5 → exactly half accepted (deterministic PRNG).
+        // density = 0.5 → about half accepted (deterministic).
         let gen_half = RandomScatterGenerator {
             density: 0.5,
             min_scale: 0.5,
@@ -976,20 +975,23 @@ mod instancing_parity {
             snap_to_normal: true,
         };
         let result_half = gen_half.generate(&positions, &normals, 0, &config);
-        assert_eq!(
-            result_half.len(),
-            50,
-            "density=0.5 instance count regressed: {}",
+        assert!(
+            (35..=65).contains(&result_half.len()),
+            "density=0.5 should scatter about half of 100 points, got {}",
             result_half.len()
         );
 
-        // The count must be stable across repeated calls (deterministic).
+        // The count must be stable across repeated calls (deterministic), and
+        // the same for the same points in another order.
         let result_half2 = gen_half.generate(&positions, &normals, 0, &config);
         assert_eq!(
             result_half.len(),
             result_half2.len(),
             "scatter count is not deterministic"
         );
+        let reversed: Vec<_> = positions.iter().rev().copied().collect();
+        let result_reversed = gen_half.generate(&reversed, &normals, 0, &config);
+        assert_eq!(result_half.len(), result_reversed.len());
     }
 }
 
@@ -2820,31 +2822,48 @@ mod multi_item_scatter_parity {
         }
     }
 
-    /// The same surface with different item_index values produces the same
-    /// count when density/scale are identical (seed offsets by item_index).
+    /// The same surface gives every item its share: with the same density,
+    /// each item scatters about the same count. What two items scatter only
+    /// half coincides, since each draws from where it stands and from its
+    /// item.
     #[test]
-    fn same_surface_same_count_across_items() {
+    fn same_surface_gives_every_item_its_share() {
         let gen = RandomScatterGenerator {
             density: 0.5,
             min_scale: 1.0,
             max_scale: 1.0,
             snap_to_normal: false,
         };
-        let positions: Vec<_> = (0..50).map(|i| Vector3f::new(i as f32, 0.0, 0.0)).collect();
-        let normals = vec![Vector3f::new(0.0, 1.0, 0.0); 50];
+        let positions: Vec<_> = (0..2000)
+            .map(|i| Vector3f::new((i % 100) as f32, 0.0, (i / 100) as f32))
+            .collect();
+        let normals = vec![Vector3f::new(0.0, 1.0, 0.0); positions.len()];
         let config = ScatterConfig::default();
-        let mut counts = Vec::new();
+        let first = gen.generate(&positions, &normals, 0, &config);
         for item in 0..3u32 {
-            counts.push(gen.generate(&positions, &normals, item, &config).len());
+            let result = gen.generate(&positions, &normals, item, &config);
+            assert!(
+                (900..=1100).contains(&result.len()),
+                "item {item} scattered {} of 2000 points at density 0.5",
+                result.len()
+            );
+            if item != 0 {
+                // Half the points each: a quarter of them in common.
+                let shared = result
+                    .iter()
+                    .filter(|instance| {
+                        first
+                            .iter()
+                            .any(|other| other.position == instance.position)
+                    })
+                    .count();
+                assert!(
+                    shared * 100 >= result.len() * 40 && shared * 100 <= result.len() * 60,
+                    "items {item} and 0 share {shared} of {} points",
+                    result.len()
+                );
+            }
         }
-        // Counts should be close (same density, different seed offset only
-        // shifts acceptance slightly). Each within a small tolerance.
-        let max = *counts.iter().max().unwrap() as i32;
-        let min = *counts.iter().min().unwrap() as i32;
-        assert!(
-            max - min <= 3,
-            "counts vary too much across items: {counts:?}"
-        );
     }
 
     /// Higher density produces >= instances than lower density. Diff test.
@@ -3898,6 +3917,8 @@ mod scatter_transform_verify_parity {
     use voxel_core::instancing::ScatterConfig;
     use voxel_core::math::Vector3f;
 
+    /// Every point gets one instance, standing on it. The result is in the
+    /// order of the draws, not of the points, so it is read back as a set.
     #[test]
     fn scatter_positions_match_inputs() {
         let gen = RandomScatterGenerator {
@@ -3912,10 +3933,20 @@ mod scatter_transform_verify_parity {
         let normals = vec![Vector3f::new(0.0, 1.0, 0.0); 10];
         let result = gen.generate(&positions, &normals, 0, &ScatterConfig::default());
         assert_eq!(result.len(), positions.len());
-        for (inst, pos) in result.iter().zip(positions.iter()) {
-            assert!((inst.position.x - pos.x).abs() < 1e-4, "pos x mismatch");
-            assert!((inst.position.y - pos.y).abs() < 1e-4, "pos y mismatch");
-            assert!((inst.position.z - pos.z).abs() < 1e-4, "pos z mismatch");
+        let xyz = |position: &Vector3f| (position.x, position.y, position.z);
+        let order = |a: &(f32, f32, f32), b: &(f32, f32, f32)| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.total_cmp(&b.1))
+                .then(a.2.total_cmp(&b.2))
+        };
+        let mut scattered: Vec<_> = result.iter().map(|i| xyz(&i.position)).collect();
+        scattered.sort_unstable_by(order);
+        let mut input: Vec<_> = positions.iter().map(xyz).collect();
+        input.sort_unstable_by(order);
+        for ((sx, sy, sz), (px, py, pz)) in scattered.iter().zip(input.iter()) {
+            assert!((sx - px).abs() < 1e-4, "pos x mismatch");
+            assert!((sy - py).abs() < 1e-4, "pos y mismatch");
+            assert!((sz - pz).abs() < 1e-4, "pos z mismatch");
         }
     }
 

@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 22,
-  "partial": 41,
+  "complete": 23,
+  "partial": 40,
   "deferred": 10
  },
  "classes": [
@@ -505,66 +505,83 @@
   },
   {
    "name": "VoxelInstanceLibrary",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelInstanceLibrary",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Registered resource holding items by id, which the instancer takes its items from: `add_item`, `add_named_item`, `remove_item`, `get_item`, `find_item_by_name`, `get_all_item_ids`, `get_item_count`, `is_empty`, `clear` and `_selected_item` all do what upstream says. gdext cannot make one extension class inherit another, so the kinds of item are siblings here: `add_item`, `get_item` and `_selected_item` are typed `Resource` where upstream types `VoxelInstanceLibraryItem`, and `add_item` checks what it is given.",
    "source_paths": [
     "upstream:doc/classes/VoxelInstanceLibrary.xml",
     "rust/voxel-gdext/src/resources.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_library_items",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_template_and_callback"
+   ]
   },
   {
    "name": "VoxelInstanceLibraryItem",
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelInstanceLibraryItem",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Registered with every pinned property and method. How items scatter and how the ground under an instance is judged (`floating_sdf_offset_along_normal`, `floating_sdf_threshold`) is what the instancer does. `generator` and `persistent` are kept but not acted on: this port has no instance generators and does not save instances in the stream, and assigning either prints a warning. gdext cannot make one extension class inherit another, so `generator` is typed `Resource` and the other kinds of item are siblings, not subclasses.",
    "source_paths": [
     "upstream:doc/classes/VoxelInstanceLibraryItem.xml",
     "rust/voxel-gdext/src/resources.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_library_items",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_edits"
+   ]
   },
   {
    "name": "VoxelInstanceLibraryMultiMeshItem",
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelInstanceLibraryMultiMeshItem",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Registered item drawn with `MultiMeshInstance3D` nodes: up to four meshes as levels of detail with their distance ratios and `hide_beyond_max_lod`, the look of the item (`material_override`, `render_layer`, `cast_shadow`, `gi_mode`), a `scene` or `setup_from_template` giving it both, `removal_behavior` with `removal_scene`, and the `_on_instance_removed` callback, which a script overrides. Missing: the collision members (`collision_distance`, `collision_layer`, `collision_mask`, `collision_shapes`, `get_collider_group_names`, `set_collider_group_names`), which need the deferred physics path. `generator` and `persistent` are kept but not acted on.",
    "source_paths": [
     "upstream:doc/classes/VoxelInstanceLibraryMultiMeshItem.xml",
     "rust/voxel-gdext/src/resources3.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_mesh_levels",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_removals",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_template_and_callback"
+   ]
   },
   {
    "name": "VoxelInstanceLibrarySceneItem",
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelInstanceLibrarySceneItem",
-   "evidence": "Registered resource with a real PackedScene slot, paralleling VoxelInstancer.set_item_scene; the resource is not yet attachable to the node's internal library.",
+   "evidence": "Registered item that instantiates its `scene` once per instance, a tree of nodes with a `Node3D` root: the instancer spawns them, counts them, and removes them with their block. Its base properties are those of `VoxelInstanceLibraryItem`, whose `generator` and `persistent` are kept but not acted on; gdext cannot make one extension class inherit another, so this is a sibling of the base class.",
    "source_paths": [
     "upstream:doc/classes/VoxelInstanceLibrarySceneItem.xml",
     "rust/voxel-gdext/src/resources3.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_library_items"
+   ]
   },
   {
    "name": "VoxelInstancer",
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelInstancer",
-   "evidence": "Registered node with items, seeded scatter, MultiMesh upload, per-mesh-block streaming, and scene-item instancing (set_item_scene spawns real Node3D roots per instance). It stands on smooth and on blocky terrain: smooth terrain (every mesher but the blocky one) gives surface points where the signed distance crosses zero along each column, with the slope of the distance for the normal and the last row of the block below for the crossings that fall on block boundaries; blocky terrain gives the tops of its models. `debug_get_block_count`, `debug_get_instance_counts` and `debug_get_block_infos` read what the node holds, transforms included, with or without a renderer. `remove_instances_in_sphere` removes the instances inside, for as long as their blocks stay loaded. Still missing: the `library` resource (items come from `add_item`), `up_mode`, mesh LODs and their budgets, fading and body tracking, which need the deferred GPU and physics paths; removals are not persisted.",
+   "evidence": "Registered node that streams the items of a `VoxelInstanceLibrary` (or those of `add_item`) over the LOD0 mesh blocks of a parent `VoxelTerrain` or `VoxelLodTerrain`: a `VoxelInstanceLibraryMultiMeshItem` draws one `MultiMeshInstance3D` per block with the look of the item, a `VoxelInstanceLibrarySceneItem` one tree of nodes per instance. Mesh levels of detail follow the distance of a block to the nearest viewer, with hysteresis, within `mesh_lod_update_budget_microseconds`. Instances stand on smooth and on blocky terrain: on smooth terrain where the signed distance crosses zero, with the last row of the block below for surfaces on block boundaries; on blocky terrain on the tops of the models. An edit of the terrain scatters again only the blocks the brush remeshed, and leaves every instance whose surface point did not move; one whose point moved stays while the ground is still under it, as its item's `floating_sdf_offset_along_normal` and `floating_sdf_threshold` tell. Removed instances are announced by the item's `removal_behavior`; a removal in a sphere lasts while the block stays loaded. `debug_get_block_count`, `debug_get_instance_counts` and `debug_get_block_infos` read what the node holds, transforms included, with or without a renderer. Still missing: the collision properties and bodies with `collision_update_budget_microseconds`, fading (`fading_enabled`, `fading_duration`), the debug draw methods and flags, `up_mode` and `debug_dump_as_scene`, which need the deferred GPU and physics paths.",
    "source_paths": [
     "upstream:doc/classes/VoxelInstancer.xml",
     "rust/voxel-gdext/src/voxel_buffer.rs",
+    "rust/voxel-core/src/instancing/scatter.rs",
     "rust/voxel-core/src/instancing/block.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/instancer_streaming.gd#_check_smooth_terrain",
-    "rust/voxel-gdext/smoke_test/instancer_streaming.gd#_check_flat_boundary"
+    "rust/voxel-gdext/smoke_test/instancer_streaming.gd#_check_flat_boundary",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_library_items",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_mesh_levels",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_removals",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_edits"
    ]
   },
   {

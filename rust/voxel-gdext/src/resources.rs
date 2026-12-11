@@ -8,7 +8,7 @@ use godot::prelude::*;
 
 use crate::resources2::VoxelBlockyModelGD;
 use crate::resources3::{VoxelBlockyModelCubeGD, VoxelBlockyModelEmptyGD, VoxelBlockyModelMeshGD};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use voxel_core::math::Vector3i;
 
@@ -2298,31 +2298,49 @@ impl VoxelDataBlockEnterInfoGD {
 }
 
 // ---------------------------------------------------------------------------
-// VoxelInstanceLibraryGD — Resource for instance library
+// VoxelInstanceLibrary — the items an instancer shows
 // ---------------------------------------------------------------------------
 
-/// A library of scatter items for instancing. Wraps
-/// [`voxel_core::instancing::InstanceLibrary`] — the functional API maintains
-/// a real item table and reports its count.
+/// Whether `resource` is one of the three kinds of instance library item.
+pub(crate) fn is_instance_item(resource: &Gd<Resource>) -> bool {
+    resource.is_class("VoxelInstanceLibraryItem")
+        || resource.is_class("VoxelInstanceLibraryMultiMeshItem")
+        || resource.is_class("VoxelInstanceLibrarySceneItem")
+}
+
+/// Read the shared part of a library item, whichever kind it is.
+pub(crate) fn with_instance_item<R>(
+    resource: &Gd<Resource>,
+    read: impl FnOnce(&InstanceItemCommon) -> R,
+) -> Option<R> {
+    macro_rules! try_kind {
+        ($ty:ty) => {
+            if let Ok(item) = resource.clone().try_cast::<$ty>() {
+                return Some(read(&item.bind().common));
+            }
+        };
+    }
+    try_kind!(VoxelInstanceLibraryItemGD);
+    try_kind!(crate::resources3::VoxelInstanceLibraryMultiMeshItemGD);
+    try_kind!(crate::resources3::VoxelInstanceLibrarySceneItemGD);
+    None
+}
+
+/// A library of the items an instancer shows. Its items are the three kinds
+/// of `VoxelInstanceLibraryItem`, which are sibling classes here: the library
+/// takes and gives them back as resources.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelInstanceLibrary)]
 pub struct VoxelInstanceLibraryGD {
     base: Base<Resource>,
-    /// Number of items (plain field; exposed via get_item_count #[func]).
-    item_count: i32,
-    /// The real engine-agnostic library.
-    library: voxel_core::instancing::InstanceLibrary,
-    /// Canonical id-indexed item table (canonical pinned API). Maps the
-    /// integer id passed to `add_item` to the Godot resource.
-    items: HashMap<i32, Gd<VoxelInstanceLibraryItemGD>>,
-    /// Canonical `_selected_item` property backing field.
-    selected_item: Option<Gd<VoxelInstanceLibraryItemGD>>,
-    /// The pinned GDScript-facing `_data` property.
+    /// The items by their id, whichever kind they are.
+    items: BTreeMap<i32, Gd<Resource>>,
+    selected_item: Option<Gd<Resource>>,
+    /// The items as `[id, item]` pairs, the way scenes save them.
     #[var(get = _get_data, set = _set_data)]
     _data: PhantomVar<Array<Variant>>,
-    /// The pinned GDScript-facing `_selected_item` property.
     #[var(get = _get_selected_item, set = _set_selected_item)]
-    _selected_item: PhantomVar<Option<Gd<VoxelInstanceLibraryItemGD>>>,
+    _selected_item: PhantomVar<Option<Gd<Resource>>>,
 }
 
 #[godot_api]
@@ -2330,9 +2348,7 @@ impl IResource for VoxelInstanceLibraryGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            item_count: 0,
-            library: voxel_core::instancing::InstanceLibrary::new(),
-            items: HashMap::new(),
+            items: BTreeMap::new(),
             selected_item: None,
             _data: PhantomVar::default(),
             _selected_item: PhantomVar::default(),
@@ -2342,9 +2358,11 @@ impl IResource for VoxelInstanceLibraryGD {
 
 #[godot_api]
 impl VoxelInstanceLibraryGD {
-    /// Adds a scatter item by name + density + scale range to the underlying
-    /// core library and returns its index. (Functional helper retained from
-    /// the pre-canonical binding; the canonical pinned API is `add_item`.)
+    #[constant]
+    const MAX_ID: i64 = 65535;
+
+    /// Add an item with nothing but where and how its instances go, under the
+    /// lowest free id. Returns the id, or -1 when the library is full.
     #[func]
     fn add_named_item(
         &mut self,
@@ -2354,123 +2372,99 @@ impl VoxelInstanceLibraryGD {
         max_scale: f32,
         snap_to_normal: bool,
     ) -> i32 {
-        let item = voxel_core::instancing::InstanceLibraryItem {
-            name: name.to_string(),
+        let Some(id) = self.lowest_free_id() else {
+            godot_error!("VoxelInstanceLibrary: every id is taken");
+            return -1;
+        };
+        let mut item = VoxelInstanceLibraryItemGD::new_gd();
+        item.bind_mut().common = InstanceItemCommon {
+            name,
             density,
             min_scale,
             max_scale,
             snap_to_normal,
             ..Default::default()
         };
-        let idx = self.library.add_item(item);
-        self.item_count = self.library.len() as i32;
-        idx as i32
+        self.items.insert(id, item.upcast());
+        id
     }
 
-    /// Number of registered items (functional delegate on the core library).
     #[func]
     fn get_item_count(&self) -> i32 {
-        self.item_count
+        i32::try_from(self.items.len()).unwrap_or(i32::MAX)
     }
 
-    /// Whether the library has no items (functional delegate).
     #[func]
     fn is_empty(&self) -> bool {
-        self.library.is_empty()
+        self.items.is_empty()
     }
 
-    // -----------------------------------------------------------------
-    // Canonical pinned VoxelInstanceLibrary API (upstream 5828cbeb).
-    // The id-indexed table is the canonical store; the functional core
-    // library is retained for the existing `add_named_item`/`get_item_count`
-    // helpers.
-    // -----------------------------------------------------------------
-
-    /// Adds an item to the library at the given id (canonical `add_item`).
-    /// The id must be within `0..=MAX_ID`.
+    /// Put `item` under `id`. Only the three kinds of instance library item
+    /// are taken.
     #[func]
-    fn add_item(&mut self, id: i32, item: Gd<VoxelInstanceLibraryItemGD>) {
-        if !(0..=Self::MAX_ID).contains(&id) {
+    fn add_item(&mut self, id: i32, item: Gd<Resource>) {
+        if !(0..=Self::MAX_ID as i32).contains(&id) {
             godot_error!(
                 "VoxelInstanceLibrary.add_item: id {id} out of range 0..={}",
                 Self::MAX_ID
             );
             return;
         }
+        if !is_instance_item(&item) {
+            godot_error!(
+                "VoxelInstanceLibrary.add_item: the item must be a VoxelInstanceLibraryItem, a VoxelInstanceLibraryMultiMeshItem or a VoxelInstanceLibrarySceneItem"
+            );
+            return;
+        }
         self.items.insert(id, item);
-        self.item_count = i32::try_from(self.items.len()).unwrap_or(i32::MAX);
     }
 
-    /// Removes all items from the library (canonical `clear`).
     #[func]
     fn clear(&mut self) {
         self.items.clear();
-        self.item_count = 0;
     }
 
-    /// Finds the id of the first item whose name matches, or -1 if not found
-    /// (canonical `find_item_by_name`).
+    /// The id of the first item named `name`, in id order, or -1.
     #[func]
     fn find_item_by_name(&self, name: GString) -> i32 {
         let target = name.to_string();
-        let mut ids: Vec<i32> = self.items.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            if let Some(item) = self.items.get(&id) {
-                let bind = item.bind();
-                if bind.name_value.to_string() == target {
-                    return id;
-                }
-            }
-        }
-        -1
+        self.items
+            .iter()
+            .find(|(_, item)| {
+                with_instance_item(item, |common| common.name.to_string() == target) == Some(true)
+            })
+            .map(|(id, _)| *id)
+            .unwrap_or(-1)
     }
 
-    /// Returns the ids of all items in the library (canonical
-    /// `get_all_item_ids`).
+    /// Every id, from the lowest.
     #[func]
     fn get_all_item_ids(&self) -> PackedInt32Array {
-        let mut ids: Vec<i32> = self.items.keys().copied().collect();
-        ids.sort_unstable();
-        PackedInt32Array::from(ids.as_slice())
+        self.items.keys().copied().collect()
     }
 
-    /// Gets the item registered at the given id, or null (canonical
-    /// `get_item`).
     #[func]
-    fn get_item(&self, id: i32) -> Option<Gd<VoxelInstanceLibraryItemGD>> {
+    fn get_item(&self, id: i32) -> Option<Gd<Resource>> {
         self.items.get(&id).cloned()
     }
 
-    /// Removes the item at the given id (canonical `remove_item`).
     #[func]
     fn remove_item(&mut self, id: i32) {
-        if self.items.remove(&id).is_some() {
-            self.item_count = i32::try_from(self.items.len()).unwrap_or(i32::MAX);
-        }
+        self.items.remove(&id);
     }
 
-    /// Getter for the canonical `_data` property. Returns the serialised item
-    /// table as an array of variants.
     #[func]
     fn _get_data(&self) -> Array<Variant> {
-        let mut arr = Array::new();
-        let mut ids: Vec<i32> = self.items.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            // Each entry is `[id, item]` so GDScript can rebuild the table.
-            let mut entry = Array::<Variant>::new();
-            entry.push(&id.to_variant());
-            if let Some(item) = self.items.get(&id) {
-                entry.push(&item.to_variant());
-            }
-            arr.push(&entry.to_variant());
+        let mut data = Array::new();
+        for (id, item) in &self.items {
+            let mut pair = Array::<Variant>::new();
+            pair.push(&id.to_variant());
+            pair.push(&item.to_variant());
+            data.push(&pair.to_variant());
         }
-        arr
+        data
     }
 
-    /// Setter for the canonical `_data` property. Replaces the item table from
-    /// a serialised array.
     #[func]
     fn _set_data(&mut self, data: Array<Variant>) {
         self.items.clear();
@@ -2478,98 +2472,281 @@ impl VoxelInstanceLibraryGD {
             let Ok(pair) = entry.try_to::<Array<Variant>>() else {
                 continue;
             };
-            let mut iter = pair.iter_shared();
-            let Some(id_v) = iter.next() else {
+            let mut pair = pair.iter_shared();
+            let (Some(id), Some(item)) = (pair.next(), pair.next()) else {
                 continue;
             };
-            let Some(item_v) = iter.next() else {
+            let (Ok(id), Ok(item)) = (id.try_to::<i32>(), item.try_to::<Gd<Resource>>()) else {
                 continue;
             };
-            let Ok(id) = id_v.try_to::<i32>() else {
-                continue;
-            };
-            if let Ok(item) = item_v.try_to::<Gd<VoxelInstanceLibraryItemGD>>() {
-                if (0..=Self::MAX_ID).contains(&id) {
-                    self.items.insert(id, item);
-                }
+            if is_instance_item(&item) {
+                self.items.insert(id, item);
             }
         }
-        self.item_count = i32::try_from(self.items.len()).unwrap_or(i32::MAX);
     }
 
-    /// Getter for the canonical `_selected_item` property.
     #[func]
-    fn _get_selected_item(&self) -> Option<Gd<VoxelInstanceLibraryItemGD>> {
+    fn _get_selected_item(&self) -> Option<Gd<Resource>> {
         self.selected_item.clone()
     }
 
-    /// Setter for the canonical `_selected_item` property.
     #[func]
-    fn _set_selected_item(&mut self, item: Option<Gd<VoxelInstanceLibraryItemGD>>) {
+    fn _set_selected_item(&mut self, item: Option<Gd<Resource>>) {
         self.selected_item = item;
     }
+}
 
-    #[constant]
-    const MAX_ID: i32 = 65535;
+impl VoxelInstanceLibraryGD {
+    /// Every id, from the lowest.
+    pub(crate) fn sorted_item_ids(&self) -> Vec<i32> {
+        self.items.keys().copied().collect()
+    }
+
+    /// The item with `id`, as a resource.
+    pub(crate) fn item_resource(&self, id: i32) -> Option<Gd<Resource>> {
+        self.items.get(&id).cloned()
+    }
+
+    /// The lowest id no item has, or `None` when they all have one.
+    fn lowest_free_id(&self) -> Option<i32> {
+        (0..=Self::MAX_ID as i32).find(|id| !self.items.contains_key(id))
+    }
 }
 
 // ---------------------------------------------------------------------------
-// VoxelInstanceLibraryItemGD — Resource for one scatter item
+// Instance library items
 // ---------------------------------------------------------------------------
+/// What the three kinds of library item hold in common. gdext 0.5 cannot make
+/// one custom class inherit another, so `VoxelInstanceLibraryItem`,
+/// `VoxelInstanceLibraryMultiMeshItem` and `VoxelInstanceLibrarySceneItem`
+/// are sibling classes: each keeps one of these and shows the same surface.
+#[derive(Debug, Clone)]
+pub(crate) struct InstanceItemCommon {
+    pub name: GString,
+    /// Probability that a surface point gets an instance, in `0..=1`.
+    pub density: f32,
+    pub min_scale: f32,
+    pub max_scale: f32,
+    /// Whether instances lean to follow the slope they stand on.
+    pub snap_to_normal: bool,
+    /// Offset along the instance's upward axis used when testing for floating
+    /// state (upstream default -0.1). Stored, for the floating check.
+    pub floating_sdf_offset_along_normal: f32,
+    /// Threshold above which the SDF is treated as air, marking the instance
+    /// floating (upstream default 0.0). Stored, for the floating check.
+    pub floating_sdf_threshold: f32,
+    /// Generator used to pick where the item spawns (`None` until assigned).
+    pub generator: Option<Gd<Resource>>,
+    /// LOD index of the terrain blocks the item spawns in (upstream default
+    /// 0). The instancer only spawns in the finest blocks.
+    pub lod_index: i32,
+    /// Whether the item is saved across sessions (upstream default false).
+    pub persistent: bool,
+}
 
-/// One entry in a [`VoxelInstanceLibraryGD`]. Defines what to scatter and how.
-/// The functional API produces a real
-/// [`voxel_core::instancing::InstanceLibraryItem`] via `to_core_item`.
-///
-/// The pinned GDScript-facing properties (`floating_sdf_offset_along_normal`,
-/// `floating_sdf_threshold`, `generator`, `lod_index`, `name`, `persistent`)
-/// mirror upstream `VoxelInstanceLibraryItem` (5828cbeb). They are stored
-/// faithfully so GDScript reads round-trip.
+impl Default for InstanceItemCommon {
+    fn default() -> Self {
+        Self {
+            name: "Item".to_godot(),
+            density: 0.1,
+            min_scale: 0.8,
+            max_scale: 1.2,
+            snap_to_normal: true,
+            floating_sdf_offset_along_normal: -0.1,
+            floating_sdf_threshold: 0.0,
+            generator: None,
+            lod_index: 0,
+            persistent: false,
+        }
+    }
+}
+
+/// The `VoxelInstanceLibraryItem` surface, as one `#[godot_api]` block over a
+/// field named `$common`, with the class' own `#[func]`s after it. gdext 0.5
+/// cannot make one custom class inherit another, so every kind of item
+/// includes the surface.
+macro_rules! instance_item_impl {
+    ($ty:ty, $common:ident, {$($extra:tt)*}) => {
+        #[godot_api]
+        impl $ty {
+            /// Name of the item, by which the library finds it.
+            #[func]
+            fn get_item_name(&self) -> GString {
+                self.$common.name.clone()
+            }
+
+            #[func]
+            fn set_item_name(&mut self, name: GString) {
+                self.$common.name = name;
+            }
+
+            #[func]
+            fn get_density(&self) -> f32 {
+                self.$common.density
+            }
+
+            #[func]
+            fn set_density(&mut self, density: f32) {
+                self.$common.density = density;
+            }
+
+            #[func]
+            fn get_min_scale(&self) -> f32 {
+                self.$common.min_scale
+            }
+
+            #[func]
+            fn set_min_scale(&mut self, scale: f32) {
+                self.$common.min_scale = scale;
+            }
+
+            #[func]
+            fn get_max_scale(&self) -> f32 {
+                self.$common.max_scale
+            }
+
+            #[func]
+            fn set_max_scale(&mut self, scale: f32) {
+                self.$common.max_scale = scale;
+            }
+
+            /// Effective scale range midpoint.
+            #[func]
+            fn get_average_scale(&self) -> f32 {
+                (self.$common.min_scale + self.$common.max_scale) * 0.5
+            }
+
+            /// Scale range span (`max_scale - min_scale`).
+            #[func]
+            fn get_scale_range(&self) -> f32 {
+                self.$common.max_scale - self.$common.min_scale
+            }
+
+            #[func]
+            fn get_snap_to_normal(&self) -> bool {
+                self.$common.snap_to_normal
+            }
+
+            #[func]
+            fn set_snap_to_normal(&mut self, enabled: bool) {
+                self.$common.snap_to_normal = enabled;
+            }
+
+            /// Whether no instance would be produced.
+            #[func]
+            fn is_disabled(&self) -> bool {
+                self.$common.density <= 0.0
+            }
+
+            #[func]
+            fn get_floating_sdf_offset_along_normal(&self) -> f32 {
+                self.$common.floating_sdf_offset_along_normal
+            }
+
+            #[func]
+            fn set_floating_sdf_offset_along_normal(&mut self, offset: f32) {
+                self.$common.floating_sdf_offset_along_normal = offset;
+            }
+
+            #[func]
+            fn get_floating_sdf_threshold(&self) -> f32 {
+                self.$common.floating_sdf_threshold
+            }
+
+            #[func]
+            fn set_floating_sdf_threshold(&mut self, threshold: f32) {
+                self.$common.floating_sdf_threshold = threshold;
+            }
+
+            #[func]
+            fn get_generator(&self) -> Option<Gd<Resource>> {
+                self.$common.generator.clone()
+            }
+
+            #[func]
+            fn set_generator(&mut self, generator: Option<Gd<Resource>>) {
+                if generator.is_some() {
+                    godot_warn!(
+                        "VoxelInstanceLibraryItem.set_generator: this port has no instance generators yet, so the item goes on scattering at random"
+                    );
+                }
+                self.$common.generator = generator;
+            }
+
+            #[func]
+            fn get_lod_index(&self) -> i32 {
+                self.$common.lod_index
+            }
+
+            #[func]
+            fn set_lod_index(&mut self, index: i32) {
+                self.$common.lod_index = index;
+            }
+
+            #[func]
+            fn is_persistent(&self) -> bool {
+                self.$common.persistent
+            }
+
+            #[func]
+            fn set_persistent(&mut self, persistent: bool) {
+                if persistent {
+                    godot_warn!(
+                        "VoxelInstanceLibraryItem.set_persistent: this port does not save instances in the stream yet"
+                    );
+                }
+                self.$common.persistent = persistent;
+            }
+
+            $($extra)*
+        }
+    };
+}
+
+pub(crate) use instance_item_impl;
+
+// ---------------------------------------------------------------------------
+// VoxelInstanceLibraryItemGD — one scatter item, without a look of its own
+// ---------------------------------------------------------------------------
+/// A scatter item of an instance library: where and how its instances go.
+/// Upstream's base class of the items with a mesh or a scene, which are
+/// sibling classes here.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelInstanceLibraryItem)]
 pub struct VoxelInstanceLibraryItemGD {
     base: Base<Resource>,
-    // Backing field of the canonical `name` property; not registered on its
-    // own so GDScript sees only the upstream name.
-    name_value: GString,
-    #[var]
-    density: f32,
-    #[var]
-    min_scale: f32,
-    #[var]
-    max_scale: f32,
-    #[var]
-    snap_to_normal: bool,
-    /// Pinned `floating_sdf_offset_along_normal` (backing field). Upstream
-    /// default -0.1.
-    floating_sdf_offset_along_normal_value: f32,
-    /// Pinned `floating_sdf_threshold` (backing field). Upstream default 0.0.
-    floating_sdf_threshold_value: f32,
-    /// Pinned `generator` resource (backing field; `None` until assigned). The
-    /// upstream type `VoxelInstanceGenerator` is not yet bound, so a generic
-    /// resource slot is used.
-    generator_resource: Option<Gd<Resource>>,
-    /// Pinned `lod_index` (backing field). Upstream default 0.
-    lod_index_value: i32,
-    /// Pinned `persistent` (backing field). Upstream default false.
-    persistent_value: bool,
-    /// The pinned GDScript-facing `floating_sdf_offset_along_normal` property.
-    #[var(get = get_floating_sdf_offset_along_normal, set = set_floating_sdf_offset_along_normal)]
+    common: InstanceItemCommon,
+    /// Placement density.
+    #[var(get = get_density, set = set_density)]
+    density: PhantomVar<f32>,
+    /// Minimum random scale.
+    #[var(get = get_min_scale, set = set_min_scale)]
+    min_scale: PhantomVar<f32>,
+    /// Maximum random scale.
+    #[var(get = get_max_scale, set = set_max_scale)]
+    max_scale: PhantomVar<f32>,
+    /// Whether instances follow the slope they stand on.
+    #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
+    snap_to_normal: PhantomVar<bool>,
+    /// Offset along the instance's upward axis for the floating check.
+    #[var(
+        get = get_floating_sdf_offset_along_normal,
+        set = set_floating_sdf_offset_along_normal
+    )]
     floating_sdf_offset_along_normal: PhantomVar<f32>,
-    /// The pinned GDScript-facing `floating_sdf_threshold` property.
+    /// Threshold above which the SDF counts as air for the floating check.
     #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
     floating_sdf_threshold: PhantomVar<f32>,
-    /// The pinned GDScript-facing `generator` property.
+    /// Generator picking where the item spawns.
     #[var(get = get_generator, set = set_generator)]
     generator: PhantomVar<Option<Gd<Resource>>>,
-    /// The pinned GDScript-facing `lod_index` property.
+    /// LOD index of the terrain blocks the item spawns in.
     #[var(get = get_lod_index, set = set_lod_index)]
     lod_index: PhantomVar<i32>,
-    /// The pinned GDScript-facing `name` property (uses the canonical
-    /// `set_item_name`/`get_item_name` accessors).
+    /// Name of the item, by which the library finds it.
     #[var(get = get_item_name, set = set_item_name)]
     name: PhantomVar<GString>,
-    /// The pinned GDScript-facing `persistent` property.
+    /// Whether the item is saved across sessions.
     #[var(get = is_persistent, set = set_persistent)]
     persistent: PhantomVar<bool>,
 }
@@ -2579,16 +2756,11 @@ impl IResource for VoxelInstanceLibraryItemGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            name_value: "Item".to_godot(),
-            density: 0.1,
-            min_scale: 0.8,
-            max_scale: 1.2,
-            snap_to_normal: true,
-            floating_sdf_offset_along_normal_value: -0.1,
-            floating_sdf_threshold_value: 0.0,
-            generator_resource: None,
-            lod_index_value: 0,
-            persistent_value: false,
+            common: InstanceItemCommon::default(),
+            density: PhantomVar::default(),
+            min_scale: PhantomVar::default(),
+            max_scale: PhantomVar::default(),
+            snap_to_normal: PhantomVar::default(),
             floating_sdf_offset_along_normal: PhantomVar::default(),
             floating_sdf_threshold: PhantomVar::default(),
             generator: PhantomVar::default(),
@@ -2599,102 +2771,7 @@ impl IResource for VoxelInstanceLibraryItemGD {
     }
 }
 
-#[godot_api]
-impl VoxelInstanceLibraryItemGD {
-    /// Item name. Custom accessor names avoid shadowing Resource methods while
-    /// preserving the canonical `name` property in GDScript.
-    #[func]
-    fn get_item_name(&self) -> GString {
-        self.name_value.clone()
-    }
-
-    #[func]
-    fn set_item_name(&mut self, name: GString) {
-        self.name_value = name;
-    }
-
-    /// Effective scale range midpoint (functional delegate).
-    #[func]
-    fn get_average_scale(&self) -> f32 {
-        (self.min_scale + self.max_scale) * 0.5
-    }
-
-    /// Scale range span (max - min).
-    #[func]
-    fn get_scale_range(&self) -> f32 {
-        self.max_scale - self.min_scale
-    }
-
-    /// Whether density is zero (no instances would be produced).
-    #[func]
-    fn is_disabled(&self) -> bool {
-        self.density <= 0.0
-    }
-
-    // -----------------------------------------------------------------
-    // Pinned VoxelInstanceLibraryItem properties
-    // (upstream 5828cbeb: VoxelInstanceLibraryItem.xml).
-    // -----------------------------------------------------------------
-
-    /// Offset along the instance's upward axis used when testing for floating
-    /// state (upstream default -0.1).
-    #[func]
-    fn get_floating_sdf_offset_along_normal(&self) -> f32 {
-        self.floating_sdf_offset_along_normal_value
-    }
-
-    #[func]
-    fn set_floating_sdf_offset_along_normal(&mut self, offset: f32) {
-        self.floating_sdf_offset_along_normal_value = offset;
-    }
-
-    /// Threshold above which the SDF is treated as air, marking the instance
-    /// floating (upstream default 0.0).
-    #[func]
-    fn get_floating_sdf_threshold(&self) -> f32 {
-        self.floating_sdf_threshold_value
-    }
-
-    #[func]
-    fn set_floating_sdf_threshold(&mut self, threshold: f32) {
-        self.floating_sdf_threshold_value = threshold;
-    }
-
-    /// Generator used to pick points where the item spawns (`None` until
-    /// assigned).
-    #[func]
-    fn get_generator(&self) -> Option<Gd<Resource>> {
-        self.generator_resource.clone()
-    }
-
-    #[func]
-    fn set_generator(&mut self, generator: Option<Gd<Resource>>) {
-        self.generator_resource = generator;
-    }
-
-    /// LOD index of terrain chunks where this item will spawn (upstream
-    /// default 0).
-    #[func]
-    fn get_lod_index(&self) -> i32 {
-        self.lod_index_value
-    }
-
-    #[func]
-    fn set_lod_index(&mut self, index: i32) {
-        self.lod_index_value = index;
-    }
-
-    /// Whether the item is saved across sessions (upstream default false).
-    #[func]
-    fn is_persistent(&self) -> bool {
-        self.persistent_value
-    }
-
-    #[func]
-    fn set_persistent(&mut self, persistent: bool) {
-        self.persistent_value = persistent;
-    }
-}
+instance_item_impl!(VoxelInstanceLibraryItemGD, common, {});
 
 #[cfg(test)]
 mod tests {

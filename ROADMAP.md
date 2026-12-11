@@ -102,9 +102,16 @@ Persistence of that metadata is R7, not a hole in the tool.
       to scene mode; every scattered instance then spawns a real `Node3D`
       (the scene root at the instance transform), streamed per LOD0 mesh
       block and freed on block exit — alongside the MultiMesh path, not
-      replacing it. Leftover (deferred with the C++ richness gap):
-      per-instance persistence, `VoxelInstanceComponent` bookkeeping,
-      mesh-LOD tiers, async generation tasks.
+      replacing it.
+- [x] `VoxelInstanceLibrary` wired into the node (`library` property):
+      `VoxelInstanceLibraryMultiMeshItem` with up to four meshes as levels
+      of detail, the look of the item, `removal_behavior` and the
+      `_on_instance_removed` callback; `VoxelInstanceLibrarySceneItem` with
+      its scene. A stateless scatter and a per-block remesh check keep an
+      edit from moving the instances it does not touch. Leftover (deferred
+      with the C++ richness gap): collisions and bodies, fading, debug
+      drawing, per-instance persistence, instance generators,
+      `VoxelInstanceComponent` bookkeeping, async generation tasks.
 
 ## R6 — Graph editor parity ✅
 
@@ -206,8 +213,9 @@ the plan):
 - [ ] **Stage 5 — Blocky library surface**: models, attributes, types,
       the library classes
 - [ ] **Stage 6 — Tools**: remaining `VoxelTool*` variants
-- [ ] **Stage 7 — Instancing**: `VoxelInstancer`, instance-library items,
-      `VoxelMeshSDF`
+- [x] **Stage 7 — Instancing**: `VoxelInstancer`, instance-library items,
+      `VoxelMeshSDF` (collisions, fading and debug drawing of the instancer
+      stay deferred with the physics and GPU paths)
 - [ ] **Stage 8 — Aux**: `VoxelBoxMover`, `VoxelAStarGrid3D`,
       `VoxelVoxLoader`, `VoxelSaveCompletionTracker`, plugin hosts
 

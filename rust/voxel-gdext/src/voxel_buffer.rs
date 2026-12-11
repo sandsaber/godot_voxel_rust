@@ -6,9 +6,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::resources3::MAX_MESH_LODS;
 use godot::classes::image::Format as ImageFormat;
 use godot::classes::multi_mesh::TransformFormat;
-use godot::classes::{BoxMesh, Image, MultiMesh, MultiMeshInstance3D, Node3D, PackedScene};
+use godot::classes::{
+    BoxMesh, Image, Material, Mesh, MultiMesh, MultiMeshInstance3D, Node3D, PackedScene,
+};
 use godot::prelude::*;
 use voxel_core::edition::voxel_tool::SdfRayHit;
 use voxel_core::instancing::scatter::{InstanceGenerator, RandomScatterGenerator};
@@ -1451,7 +1454,6 @@ impl VoxelBufferGD {
 mod validation_tests {
     use super::*;
     use std::f32::consts::FRAC_1_SQRT_2;
-    use voxel_core::instancing::InstanceLibraryItem;
     use voxel_core::storage::voxel_buffer::{MAX_CHANNELS, MAX_SIZE};
 
     #[test]
@@ -1517,19 +1519,6 @@ mod validation_tests {
     }
 
     #[test]
-    fn item_is_scene_routes_only_scene_typed_items() {
-        let mut library = InstanceLibrary::new();
-        library.add_item(InstanceLibraryItem::default());
-        library.add_item(InstanceLibraryItem {
-            mesh_type: InstanceMeshType::Scene,
-            ..Default::default()
-        });
-        assert!(!item_is_scene(&library, 0));
-        assert!(item_is_scene(&library, 1));
-        assert!(!item_is_scene(&library, 2), "out of range is never a scene");
-    }
-
-    #[test]
     fn bucket_instances_by_item_splits_and_drops_out_of_range() {
         let make = |item_index: u32| BlockInstanceData {
             position: Vector3f::new(item_index as f32, 0.0, 0.0),
@@ -1545,25 +1534,281 @@ mod validation_tests {
 }
 
 // ---------------------------------------------------------------------------
-// VoxelInstancerGD — Node3D for scatter-based instance placement
+// VoxelInstancer — scatters the items of a library over a terrain
 // ---------------------------------------------------------------------------
 
-/// A Godot `Node3D` that scatters instances (trees, rocks, grass) on
-/// a parent [`VoxelTerrain`](crate::terrain::VoxelTerrain) using
+/// How an item shows its instances with a MultiMesh, read from a
+/// `VoxelInstanceLibraryMultiMeshItem`.
+struct MultiMeshLook {
+    /// The mesh of each level of detail, from the finest one that has a
+    /// mesh. An item without any shows a box.
+    meshes: Vec<Option<Gd<Mesh>>>,
+    /// How far from the viewer each mesh stays, as a share of the distance
+    /// the terrain keeps its finest blocks to.
+    ratios: [f32; MAX_MESH_LODS],
+    material_override: Option<Gd<Material>>,
+    render_layer: u32,
+    cast_shadow: i64,
+    gi_mode: i64,
+    /// Whether instances beyond the coarsest mesh are not drawn at all.
+    hide_beyond_max_lod: bool,
+    /// What takes the place of a removed instance: nothing, a scene, or a
+    /// call of `_on_instance_removed` on the item.
+    removal_behavior: i64,
+    removal_scene: Option<Gd<PackedScene>>,
+    /// The item resource, which a removal callback is called on.
+    resource: Option<Gd<Resource>>,
+}
+
+impl MultiMeshLook {
+    /// A box for every instance, and nothing else.
+    fn placeholder() -> Self {
+        Self {
+            meshes: vec![None],
+            ratios: [0.2, 0.35, 0.6, 1.0],
+            material_override: None,
+            render_layer: 1,
+            cast_shadow: 1,
+            gi_mode: 1,
+            hide_beyond_max_lod: false,
+            removal_behavior: 0,
+            removal_scene: None,
+            resource: None,
+        }
+    }
+
+    /// The levels a block can be at: one per mesh, and one more when
+    /// instances beyond the coarsest are hidden.
+    fn level_count(&self) -> usize {
+        self.meshes.len() + usize::from(self.hide_beyond_max_lod)
+    }
+
+    fn identity(&self) -> MultiMeshIdentity {
+        MultiMeshIdentity {
+            meshes: self
+                .meshes
+                .iter()
+                .map(|mesh| mesh.as_ref().map(Gd::instance_id))
+                .collect(),
+            ratios: self.ratios.map(f32::to_bits),
+            material_override: self.material_override.as_ref().map(Gd::instance_id),
+            render_layer: self.render_layer,
+            cast_shadow: self.cast_shadow,
+            gi_mode: self.gi_mode,
+            hide_beyond_max_lod: self.hide_beyond_max_lod,
+            removal_behavior: self.removal_behavior,
+            removal_scene: self.removal_scene.as_ref().map(Gd::instance_id),
+            resource: self.resource.as_ref().map(Gd::instance_id),
+        }
+    }
+}
+
+/// What tells two MultiMesh looks apart: the instancer takes the library
+/// again when it changes.
+#[derive(Debug, PartialEq)]
+struct MultiMeshIdentity {
+    meshes: Vec<Option<InstanceId>>,
+    ratios: [u32; MAX_MESH_LODS],
+    material_override: Option<InstanceId>,
+    render_layer: u32,
+    cast_shadow: i64,
+    gi_mode: i64,
+    hide_beyond_max_lod: bool,
+    removal_behavior: i64,
+    removal_scene: Option<InstanceId>,
+    resource: Option<InstanceId>,
+}
+
+/// A block of the node, in units of its blocks: `(x, y, z, lod)`.
+type BlockKey = (i32, i32, i32, u8);
+/// What tells an instance of a block apart from the same one after a new
+/// scatter: its item and where it stands.
+type InstanceKey = (u32, [u32; 3]);
+
+/// What is shown for the instances of an item.
+enum ItemLook {
+    MultiMesh(MultiMeshLook),
+    /// The scene instantiated once per instance. Without one, nothing is.
+    Scene(Option<Gd<PackedScene>>),
+}
+
+impl ItemLook {
+    fn identity(&self) -> ItemIdentityLook {
+        match self {
+            Self::MultiMesh(look) => ItemIdentityLook::MultiMesh(look.identity()),
+            Self::Scene(None) => ItemIdentityLook::Nothing,
+            Self::Scene(Some(scene)) => ItemIdentityLook::Scene(scene.instance_id()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ItemIdentityLook {
+    MultiMesh(MultiMeshIdentity),
+    Scene(InstanceId),
+    Nothing,
+}
+
+/// What tells the items of a library apart from what the instancer took last.
+#[derive(Debug, PartialEq)]
+struct LibraryIdentity(Vec<ItemIdentity>);
+
+#[derive(Debug, PartialEq)]
+struct ItemIdentity {
+    id: i32,
+    density: u32,
+    min_scale: u32,
+    max_scale: u32,
+    snap_to_normal: bool,
+    lod_index: i32,
+    look: ItemIdentityLook,
+    ground: (u32, u32),
+}
+
+/// What tells whether an instance still has ground under it once the terrain
+/// moved: how far along the instance's up axis the distance is read, and how
+/// far from the surface counts as air.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GroundCheck {
+    offset: f32,
+    threshold: f32,
+}
+
+impl Default for GroundCheck {
+    fn default() -> Self {
+        Self {
+            offset: -0.1,
+            threshold: 0.0,
+        }
+    }
+}
+
+/// What is shown for `resource`, an item of an instance library.
+fn read_look(resource: &Gd<Resource>) -> ItemLook {
+    if let Ok(item) = resource
+        .clone()
+        .try_cast::<crate::resources3::VoxelInstanceLibraryMultiMeshItemGD>()
+    {
+        let bound = item.bind();
+        let meshes: Vec<Option<Gd<Mesh>>> = bound
+            .meshes
+            .iter()
+            .cloned()
+            .take_while(|mesh| mesh.is_some())
+            .collect();
+        return ItemLook::MultiMesh(MultiMeshLook {
+            meshes: if meshes.is_empty() {
+                vec![None]
+            } else {
+                meshes
+            },
+            ratios: bound.distance_ratios,
+            material_override: bound.material_override_value.clone(),
+            render_layer: u32::try_from(bound.render_layer_value).unwrap_or(1),
+            cast_shadow: bound.cast_shadow_value,
+            gi_mode: bound.gi_mode_value,
+            hide_beyond_max_lod: bound.hide_beyond_max_lod_value,
+            removal_behavior: bound.removal_behavior_value,
+            removal_scene: bound.removal_scene_value.clone(),
+            resource: Some(resource.clone()),
+        });
+    }
+    if let Ok(item) = resource
+        .clone()
+        .try_cast::<crate::resources3::VoxelInstanceLibrarySceneItemGD>()
+    {
+        return ItemLook::Scene(item.bind().scene_value.clone());
+    }
+    ItemLook::MultiMesh(MultiMeshLook {
+        resource: Some(resource.clone()),
+        ..MultiMeshLook::placeholder()
+    })
+}
+
+/// The items of `library`, from the lowest id: how they scatter and what they
+/// show. Items of another kind are skipped.
+fn read_library(
+    library: &Gd<crate::resources::VoxelInstanceLibraryGD>,
+) -> (
+    LibraryIdentity,
+    Vec<voxel_core::instancing::InstanceLibraryItem>,
+    Vec<ItemLook>,
+    Vec<GroundCheck>,
+) {
+    let bound = library.bind();
+    let mut identities = Vec::new();
+    let mut items = Vec::new();
+    let mut looks = Vec::new();
+    let mut grounds = Vec::new();
+    for id in bound.sorted_item_ids() {
+        let Some(resource) = bound.item_resource(id) else {
+            continue;
+        };
+        let Some(common) = crate::resources::with_instance_item(&resource, Clone::clone) else {
+            continue;
+        };
+        let look = read_look(&resource);
+        let scene = matches!(look, ItemLook::Scene(_));
+        // The instancer spawns in the finest blocks only: an item of other
+        // levels gets none.
+        identities.push(ItemIdentity {
+            id,
+            density: (common.density * f32::from(common.lod_index == 0)).to_bits(),
+            min_scale: common.min_scale.to_bits(),
+            max_scale: common.max_scale.to_bits(),
+            snap_to_normal: common.snap_to_normal,
+            lod_index: common.lod_index,
+            look: look.identity(),
+            ground: (
+                common.floating_sdf_offset_along_normal.to_bits(),
+                common.floating_sdf_threshold.to_bits(),
+            ),
+        });
+        grounds.push(GroundCheck {
+            offset: common.floating_sdf_offset_along_normal,
+            threshold: common.floating_sdf_threshold,
+        });
+        items.push(voxel_core::instancing::InstanceLibraryItem {
+            name: common.name.to_string(),
+            mesh_type: if scene {
+                InstanceMeshType::Scene
+            } else {
+                InstanceMeshType::MultiMesh
+            },
+            density: common.density * f32::from(common.lod_index == 0),
+            min_scale: common.min_scale,
+            max_scale: common.max_scale,
+            snap_to_normal: common.snap_to_normal,
+            ..Default::default()
+        });
+        looks.push(look);
+    }
+    (LibraryIdentity(identities), items, looks, grounds)
+}
+
+/// A Godot `Node3D` that scatters the items of a `VoxelInstanceLibrary`
+/// over a parent [`VoxelTerrain`](crate::terrain::VoxelTerrain) or
+/// [`VoxelLodTerrain`](crate::resources2::VoxelLodTerrainGD), using
 /// [`voxel_core::instancing`].
 #[derive(GodotClass)]
 #[class(base = Node3D, tool, rename = VoxelInstancer)]
 pub struct VoxelInstancerGD {
     base: Base<Node3D>,
-    /// Instance library (items to scatter).
-    library: InstanceLibrary,
+    /// The items the node scatters with, by index. They come from
+    /// `library` when the node has one, else from `add_item`.
+    items: InstanceLibrary,
+    /// The library resource the items come from, when the node has one.
+    library_resource: Option<Gd<crate::resources::VoxelInstanceLibraryGD>>,
+    /// The items as last read from the library.
+    library_identity: Option<LibraryIdentity>,
+    /// The id of each item: its index, unless it comes from a library.
+    item_ids: Vec<i32>,
+    /// What is shown for each item.
+    item_looks: Vec<ItemLook>,
+    /// How the ground under an instance of each item is judged.
+    item_ground: Vec<GroundCheck>,
     /// Scatter config.
     config: ScatterConfig,
-    /// Optional per-item mesh used when uploading MultiMeshes.
-    item_meshes: Vec<Option<Gd<godot::classes::Mesh>>>,
-    /// Optional per-item scene; items with one are scene-typed and spawn
-    /// real `Node3D`s instead of a MultiMesh (R5 scene instancing).
-    item_scenes: Vec<Option<Gd<PackedScene>>>,
     /// Live MultiMeshInstance3D children created by the last one-shot scatter.
     uploaded_instances: Vec<Gd<MultiMeshInstance3D>>,
     /// Live scene-instance `Node3D` children created by the last one-shot
@@ -1573,24 +1818,53 @@ pub struct VoxelInstancerGD {
     instance_blocks: voxel_core::instancing::InstanceBlockMap,
     /// Nodes keyed by streamed block `(x, y, z, lod)`.
     streamed_nodes: HashMap<(i32, i32, i32, u8), Vec<StreamedInstanceNode>>,
+    /// How far the last update of the mesh levels went over the sorted block
+    /// keys: the next one resumes there.
+    lod_update_cursor: usize,
     /// Density multiplier.
     #[var]
     density_multiplier: f32,
+    /// How long one update of the mesh levels may take, in microseconds.
+    mesh_lod_update_budget: i64,
+    /// The pinned `mesh_lod_update_budget_microseconds` property.
+    #[var(
+        get = get_mesh_lod_update_budget_microseconds,
+        set = set_mesh_lod_update_budget_microseconds
+    )]
+    mesh_lod_update_budget_microseconds: PhantomVar<i64>,
+    /// The library the items come from.
+    #[var(get = get_library, set = set_library)]
+    library: PhantomVar<Option<Gd<crate::resources::VoxelInstanceLibraryGD>>>,
     /// Whether the no-surface-points warning has fired (one-shot).
     warned_no_surface: bool,
-    /// Last parent `mesh_revision` seen. When it advances, terrain edits
-    /// remeshed existing blocks (same keys), so every instance block is
-    /// dropped and rescattered — otherwise instances would float over dug
-    /// ground or stay buried under raised terrain.
+    /// The parent's mesh counter as last seen. When it advances, the resident
+    /// blocks the terrain meshed anew are scattered again: otherwise
+    /// instances would float over dug ground or stay buried under raised
+    /// terrain.
     mesh_revision_seen: i64,
+    /// The revision each resident block's mesh was at when it was scattered.
+    /// A different one now means the terrain meshed it since.
+    block_mesh_revisions: HashMap<(i32, i32, i32, u8), u64>,
+    /// The wanted blocks at the last update, and the parent's mesh counter
+    /// they were taken at. They are taken again only when it advances.
+    wanted_blocks: HashSet<(i32, i32, i32, u8)>,
+    wanted_revision: i64,
+    /// Instances removed on purpose, by block. Scattering the block again
+    /// does not bring them back; they are forgotten when it unloads.
+    removed_instances: HashMap<BlockKey, HashSet<InstanceKey>>,
+    /// The seed and the density multiplier every scatter was made with. A
+    /// change of either starts over.
+    scatter_settings_seen: (u32, u32),
 }
 
 /// A node spawned for one streamed instance block: one `MultiMeshInstance3D`
-/// per MultiMesh-typed item, or one `Node3D` per instance for scene-typed
-/// items. The item is the one the instancer scatters with, by index.
+/// per MultiMesh item, or one `Node3D` per instance for scene items. The
+/// item is the one the instancer scatters with, by index.
 enum StreamedInstanceNode {
     MultiMesh {
         item_index: usize,
+        /// The level of detail the mesh is at.
+        level: usize,
         instance: Gd<MultiMeshInstance3D>,
     },
     Scene {
@@ -1620,17 +1894,29 @@ impl INode3D for VoxelInstancerGD {
     fn init(base: Base<Node3D>) -> Self {
         Self {
             base,
-            library: InstanceLibrary::new(),
+            items: InstanceLibrary::new(),
+            library_resource: None,
+            library_identity: None,
+            item_ids: Vec::new(),
+            item_looks: Vec::new(),
+            item_ground: Vec::new(),
             config: ScatterConfig::default(),
-            item_meshes: Vec::new(),
-            item_scenes: Vec::new(),
             uploaded_instances: Vec::new(),
             uploaded_scene_nodes: Vec::new(),
             instance_blocks: voxel_core::instancing::InstanceBlockMap::new(),
             streamed_nodes: HashMap::new(),
+            lod_update_cursor: 0,
             density_multiplier: 1.0,
+            mesh_lod_update_budget: 500,
+            mesh_lod_update_budget_microseconds: PhantomVar::default(),
+            library: PhantomVar::default(),
             warned_no_surface: false,
             mesh_revision_seen: -1,
+            block_mesh_revisions: HashMap::new(),
+            wanted_blocks: HashSet::new(),
+            wanted_revision: -1,
+            removed_instances: HashMap::new(),
+            scatter_settings_seen: (0, 1.0f32.to_bits()),
         }
     }
 
@@ -1673,9 +1959,50 @@ impl VoxelInstancerGD {
     #[constant]
     const DEBUG_DRAW_FLAGS_COUNT: i64 = 2;
 
-    /// Add a scatter item (returns item index).
+    /// The library the items come from.
+    #[func]
+    fn get_library(&self) -> Option<Gd<crate::resources::VoxelInstanceLibraryGD>> {
+        self.library_resource.clone()
+    }
+
+    /// Take the items from `library`. Its items are scattered from then on,
+    /// each with what it shows: the meshes of a `VoxelInstanceLibraryMultiMeshItem`,
+    /// the scene of a `VoxelInstanceLibrarySceneItem`. A change in the
+    /// library or in one of its items is picked up by the next update. With
+    /// no library, the items are the ones `add_item` made.
+    #[func]
+    fn set_library(&mut self, library: Option<Gd<crate::resources::VoxelInstanceLibraryGD>>) {
+        self.library_resource = library.clone();
+        // Without a library there are no items until `add_item` makes some.
+        if library.is_none() {
+            self.library_identity = None;
+            self.items = InstanceLibrary::new();
+            self.item_ids.clear();
+            self.item_looks.clear();
+            self.item_ground.clear();
+        }
+        self.drop_everything();
+    }
+
+    /// How long one update of the mesh levels may take, in microseconds.
+    #[func]
+    fn get_mesh_lod_update_budget_microseconds(&self) -> i64 {
+        self.mesh_lod_update_budget
+    }
+
+    #[func]
+    fn set_mesh_lod_update_budget_microseconds(&mut self, micros: i64) {
+        self.mesh_lod_update_budget = micros.max(0);
+    }
+
+    /// Add a scatter item (returns its index). Not while the node has a
+    /// library: its items are the library's.
     #[func]
     fn add_item(&mut self, name: GString, density: f64, min_scale: f64, max_scale: f64) -> i32 {
+        if self.library_resource.is_some() {
+            godot_error!("VoxelInstancer.add_item: the items come from the library of the node");
+            return -1;
+        }
         let Ok(density) = validate_finite_f64(density) else {
             godot_error!("VoxelInstancer.add_item: density must be finite and f32-representable");
             return -1;
@@ -1704,84 +2031,73 @@ impl VoxelInstancerGD {
             max_scale,
             ..Default::default()
         };
-        let Ok(index) = i32::try_from(self.library.len()) else {
+        let Ok(index) = i32::try_from(self.items.len()) else {
             godot_error!("VoxelInstancer.add_item: too many scatter items");
             return -1;
         };
-        self.library.add_item(item);
-        self.item_meshes.push(None);
-        self.item_scenes.push(None);
+        self.items.add_item(item);
+        self.item_ids.push(index);
+        self.item_looks
+            .push(ItemLook::MultiMesh(MultiMeshLook::placeholder()));
+        self.item_ground.push(GroundCheck::default());
+        self.drop_everything();
         index
     }
 
-    /// Assign the mesh used when this item is uploaded as a MultiMesh.
-    /// Assigning a mesh switches the item back to the MultiMesh type and
-    /// clears any previously assigned scene.
+    /// Assign the mesh this item shows. Assigning a mesh switches the item
+    /// back to MultiMesh and clears its scene.
     #[func]
-    fn set_item_mesh(&mut self, index: i32, mesh: Gd<godot::classes::Mesh>) {
-        let Ok(index) = usize::try_from(index) else {
-            godot_error!("VoxelInstancer.set_item_mesh: index must be non-negative");
+    fn set_item_mesh(&mut self, index: i32, mesh: Gd<Mesh>) {
+        let Some(index) = self.own_item(index, "set_item_mesh") else {
             return;
         };
-        if index >= self.item_meshes.len() {
-            godot_error!("VoxelInstancer.set_item_mesh: index is out of range");
-            return;
+        if matches!(self.item_looks[index], ItemLook::Scene(_)) {
+            self.item_looks[index] = ItemLook::MultiMesh(MultiMeshLook::placeholder());
         }
-        self.item_meshes[index] = Some(mesh);
-        self.item_scenes[index] = None;
-        if let Some(item) = self.library.items.get_mut(index) {
-            item.mesh_type = InstanceMeshType::MultiMesh;
+        if let ItemLook::MultiMesh(look) = &mut self.item_looks[index] {
+            look.meshes = vec![Some(mesh)];
         }
+        self.items.items[index].mesh_type = InstanceMeshType::MultiMesh;
+        self.drop_everything();
     }
 
-    /// Assign the scene instantiated per instance of this item. Items with a
-    /// scene are scene-typed: every scattered instance spawns a real `Node3D`
-    /// (the scene's root, placed at the instance transform) instead of being
-    /// packed into a MultiMesh. Assigning a scene clears any previously
-    /// assigned mesh. Rejected (with one error) when the scene cannot be
-    /// instantiated or its root is not a `Node3D`.
+    /// Assign the scene instantiated per instance of this item: every
+    /// scattered instance then spawns a real `Node3D` (the scene's root,
+    /// placed at the instance) instead of joining a MultiMesh. Assigning a
+    /// scene clears the item's mesh. Rejected, with one error, when the scene
+    /// cannot be instantiated or its root is not a `Node3D`.
     #[func]
     fn set_item_scene(&mut self, index: i32, scene: Gd<PackedScene>) {
-        let Ok(index) = usize::try_from(index) else {
-            godot_error!("VoxelInstancer.set_item_scene: index must be non-negative");
+        let Some(index) = self.own_item(index, "set_item_scene") else {
             return;
         };
-        if index >= self.item_scenes.len() {
-            godot_error!("VoxelInstancer.set_item_scene: index is out of range");
-            return;
-        }
         if !scene_root_is_node3d(&scene) {
             godot_error!(
                 "VoxelInstancer.set_item_scene: scene root must be a Node3D; assignment rejected"
             );
             return;
         }
-        self.item_scenes[index] = Some(scene);
-        self.item_meshes[index] = None;
-        if let Some(item) = self.library.items.get_mut(index) {
-            item.mesh_type = InstanceMeshType::Scene;
-        }
+        self.item_looks[index] = ItemLook::Scene(Some(scene));
+        self.items.items[index].mesh_type = InstanceMeshType::Scene;
+        self.drop_everything();
     }
 
-    /// The scene assigned to an item, or `null` when the item has no scene
-    /// (MultiMesh-typed items never have one — assigning a mesh clears it).
+    /// The scene assigned to an item, or `null` when it has none.
     #[func]
     fn get_item_scene(&self, index: i32) -> Option<Gd<PackedScene>> {
-        let Ok(index) = usize::try_from(index) else {
-            godot_error!("VoxelInstancer.get_item_scene: index must be non-negative");
-            return None;
-        };
-        let scene = self.item_scenes.get(index).cloned().flatten();
-        if scene.is_none() && index >= self.item_scenes.len() {
-            godot_error!("VoxelInstancer.get_item_scene: index is out of range");
+        match self
+            .item_looks
+            .get(usize::try_from(index).unwrap_or(usize::MAX))
+        {
+            Some(ItemLook::Scene(scene)) => scene.clone(),
+            _ => None,
         }
-        scene
     }
 
-    /// Get the number of items in the library.
+    /// Get the number of items.
     #[func]
     fn get_item_count(&self) -> i32 {
-        i32::try_from(self.library.len()).unwrap_or(i32::MAX)
+        i32::try_from(self.items.len()).unwrap_or(i32::MAX)
     }
 
     /// Set the random seed for scatter.
@@ -1794,15 +2110,15 @@ impl VoxelInstancerGD {
         self.config.seed = seed;
     }
 
-    /// Generate instances from a VoxelBufferGD's surface.
-    /// Extracts surface points where solid meets air, runs the scatter
-    /// generator for each library item, returns total instance count.
-    /// The result replaces this node's children: MultiMesh items upload one
+    /// Generate instances from a VoxelBufferGD's surface: where the signed
+    /// distances cross zero when the buffer holds any, else where air rests
+    /// on block models. Returns the total instance count. The result replaces
+    /// this node's children: MultiMesh items upload one
     /// `MultiMeshInstance3D` each, scene items spawn one `Node3D` per
     /// instance.
     #[func]
     fn scatter_from_buffer(&mut self, buffer: Gd<VoxelBufferGD>) -> i32 {
-        if self.library.is_empty() {
+        if self.items.is_empty() {
             return 0;
         }
         if !self.density_multiplier.is_finite() {
@@ -1832,7 +2148,7 @@ impl VoxelInstancerGD {
             let mut total = 0i64;
             let mut by_item: Vec<Vec<voxel_core::instancing::scatter::BlockInstanceData>> =
                 Vec::new();
-            for (idx, item) in self.library.items.iter().enumerate() {
+            for (idx, item) in self.items.items.iter().enumerate() {
                 let Ok(seed_offset) = u32::try_from(idx) else {
                     godot_error!("VoxelInstancer.scatter_from_buffer: too many scatter items");
                     return 0;
@@ -1872,7 +2188,7 @@ impl VoxelInstancerGD {
             godot_error!("VoxelInstancer.scatter_test: count must fit the script allocation limit");
             return 0;
         };
-        if self.library.is_empty() {
+        if self.items.is_empty() {
             return 0;
         }
         if !self.density_multiplier.is_finite() {
@@ -1884,9 +2200,9 @@ impl VoxelInstancerGD {
             .collect();
         let normals = vec![Vector3f::new(0.0, 1.0, 0.0); count];
         let gen = RandomScatterGenerator {
-            density: self.library.items[0].density * self.density_multiplier,
-            min_scale: self.library.items[0].min_scale,
-            max_scale: self.library.items[0].max_scale,
+            density: self.items.items[0].density * self.density_multiplier,
+            min_scale: self.items.items[0].min_scale,
+            max_scale: self.items.items[0].max_scale,
             snap_to_normal: true,
         };
         let result = gen.generate(&positions, &normals, 0, &self.config);
@@ -1899,50 +2215,56 @@ impl VoxelInstancerGD {
     /// available as a one-shot from GDScript.
     #[func]
     fn sync_stream(&mut self) -> i32 {
-        if self.library.is_empty() || !self.density_multiplier.is_finite() {
-            return i32::try_from(self.instance_blocks.instance_count()).unwrap_or(i32::MAX);
+        self.take_library_if_changed();
+        if self.items.is_empty() || !self.density_multiplier.is_finite() {
+            return self.resident_count();
+        }
+        // The seed and the density multiplier decide every scatter: a change
+        // of either starts over, rather than waiting for blocks to reload.
+        let settings = (self.config.seed, self.density_multiplier.to_bits());
+        if settings != self.scatter_settings_seen {
+            self.scatter_settings_seen = settings;
+            if !self.instance_blocks.is_empty() {
+                self.drop_everything();
+            }
         }
         let Some(locations) = self.parent_mesh_locations() else {
-            return i32::try_from(self.instance_blocks.instance_count()).unwrap_or(i32::MAX);
+            return self.resident_count();
         };
-        // Rescatter on terrain edits: remeshes keep the same mesh-block
-        // keys, so the wanted-set diff below alone would never notice.
         let revision = self.parent_mesh_revision();
-        if revision != self.mesh_revision_seen {
-            if self.mesh_revision_seen >= 0 && !self.instance_blocks.is_empty() {
-                let stale: Vec<(Vector3i, u8)> = self.instance_blocks.keys().collect();
-                for (pos, lod) in stale {
-                    self.unload_instance_block(pos, lod);
-                }
+        self.scatter_edited_blocks(revision);
+        // The wanted set is only taken again when a mesh block came, changed
+        // or left: an idle frame costs one comparison.
+        if revision != self.wanted_revision {
+            self.wanted_revision = revision;
+            self.wanted_blocks = locations.iter().copied().collect();
+            let block_size = self.parent_block_size();
+            // Deterministic order for both lists: HashMap iteration would
+            // leak random ordering into the scene-tree child order.
+            let mut stale: Vec<(Vector3i, u8)> = self
+                .instance_blocks
+                .keys()
+                .filter(|(pos, lod)| !self.wanted_blocks.contains(&(pos.x, pos.y, pos.z, *lod)))
+                .collect();
+            stale.sort_unstable_by_key(|(pos, lod)| (pos.x, pos.y, pos.z, *lod));
+            for (pos, lod) in stale {
+                self.unload_instance_block(pos, lod);
             }
-            self.mesh_revision_seen = revision;
-        }
-        let block_size = self.parent_block_size();
-        let wanted: HashSet<(i32, i32, i32, u8)> = locations.iter().copied().collect();
-        // Deterministic order for both lists: HashMap iteration would leak
-        // random ordering into the scene-tree child order.
-        let mut stale: Vec<(Vector3i, u8)> = self
-            .instance_blocks
-            .keys()
-            .filter(|(pos, lod)| !wanted.contains(&(pos.x, pos.y, pos.z, *lod)))
-            .collect();
-        stale.sort_unstable_by_key(|(pos, lod)| (pos.x, pos.y, pos.z, *lod));
-        for (pos, lod) in stale {
-            self.unload_instance_block(pos, lod);
-        }
-        let mut ordered: Vec<(i32, i32, i32, u8)> = wanted.into_iter().collect();
-        ordered.sort_unstable();
-        for (x, y, z, lod) in ordered {
-            if lod != 0 {
-                continue;
+            // The instancer spawns in the finest blocks only.
+            let mut missing: Vec<(Vector3i, u8)> = self
+                .wanted_blocks
+                .iter()
+                .filter(|(.., lod)| *lod == 0)
+                .map(|(x, y, z, lod)| (Vector3i::new(*x, *y, *z), *lod))
+                .filter(|(pos, lod)| !self.instance_blocks.contains(*pos, *lod))
+                .collect();
+            missing.sort_unstable_by_key(|(pos, lod)| (pos.x, pos.y, pos.z, *lod));
+            for (pos, lod) in missing {
+                self.load_instance_block(pos, lod, block_size);
             }
-            let pos = Vector3i::new(x, y, z);
-            if self.instance_blocks.contains(pos, lod) {
-                continue;
-            }
-            self.load_instance_block(pos, lod, block_size);
         }
-        i32::try_from(self.instance_blocks.instance_count()).unwrap_or(i32::MAX)
+        self.update_mesh_lods();
+        self.resident_count()
     }
 
     /// Number of resident streamed instance blocks.
@@ -1964,21 +2286,23 @@ impl VoxelInstancerGD {
     }
 
     /// How many instances each item has over the blocks the instancer holds:
-    /// `{item index: count}`.
+    /// `{item id: count}`.
     #[func]
     fn debug_get_instance_counts(&self) -> VarDictionary {
-        let mut counts: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut counts: BTreeMap<i32, i64> = BTreeMap::new();
         for (position, lod) in self.instance_blocks.keys() {
             let Some(block) = self.instance_blocks.get(position, lod) else {
                 continue;
             };
             for instance in &block.instances {
-                *counts.entry(instance.item_index).or_insert(0) += 1;
+                if let Some(id) = self.item_ids.get(instance.item_index as usize) {
+                    *counts.entry(*id).or_insert(0) += 1;
+                }
             }
         }
         let mut dict = VarDictionary::new();
-        for (item, count) in counts {
-            dict.set(&item.to_variant(), &count.to_variant());
+        for (id, count) in counts {
+            dict.set(&id.to_variant(), &count.to_variant());
         }
         dict
     }
@@ -1992,14 +2316,10 @@ impl VoxelInstancerGD {
     #[func]
     fn debug_get_block_infos(&self, world_position: Vector3, item_id: i64) -> VarDictionary {
         let mut dict = VarDictionary::new();
-        let Ok(item_index) = usize::try_from(item_id) else {
+        let Some(item_index) = self.item_index_of(item_id) else {
             godot_error!("VoxelInstancer.debug_get_block_infos: invalid item id {item_id}");
             return dict;
         };
-        if item_index >= self.library.len() {
-            godot_error!("VoxelInstancer.debug_get_block_infos: invalid item id {item_id}");
-            return dict;
-        }
         let Ok(block_size) = u32::try_from(self.parent_block_size().max(1)) else {
             return dict;
         };
@@ -2025,12 +2345,27 @@ impl VoxelInstancerGD {
             &godot::builtin::Vector3i::new(block_position.x, block_position.y, block_position.z)
                 .to_variant(),
         );
+        let key = (block_position.x, block_position.y, block_position.z, 0);
         let allocated = self.instance_blocks.contains(block_position, 0);
         dict.set("allocated", &allocated.to_variant());
         if !allocated {
             return dict;
         }
-        dict.set("mesh_lod", &0_i64.to_variant());
+        let mesh_lod = self
+            .streamed_nodes
+            .get(&key)
+            .and_then(|nodes| {
+                nodes.iter().find_map(|node| match node {
+                    StreamedInstanceNode::MultiMesh {
+                        item_index: index,
+                        level,
+                        ..
+                    } if *index == item_index => Some(*level as i64),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0);
+        dict.set("mesh_lod", &mesh_lod.to_variant());
         let mut instances = VarArray::new();
         if let Some(block) = self.instance_blocks.get(block_position, 0) {
             for instance in block
@@ -2044,7 +2379,7 @@ impl VoxelInstancerGD {
         dict.set("instances", &instances);
         let scenes: VarArray = self
             .streamed_nodes
-            .get(&(block_position.x, block_position.y, block_position.z, 0))
+            .get(&key)
             .map(|nodes| {
                 nodes
                     .iter()
@@ -2064,9 +2399,11 @@ impl VoxelInstancerGD {
         dict
     }
 
-    /// Remove every instance whose origin is inside the sphere, and show the
-    /// blocks they were in without them. `center` is in the instancer's own
-    /// coordinates. The removal lasts while the blocks stay loaded.
+    /// Remove every instance whose origin is inside the sphere. `center` is
+    /// in the node's own coordinates. What the item of each removed instance
+    /// asks for happens to it. The removal lasts while the blocks stay
+    /// loaded, edits of the terrain included; they unload when the viewer
+    /// moves away.
     #[func]
     fn remove_instances_in_sphere(&mut self, center: Vector3, radius: f64) {
         if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
@@ -2077,9 +2414,23 @@ impl VoxelInstancerGD {
         }
         let center = Vector3f::new(center.x, center.y, center.z);
         let radius_squared = (radius * radius) as f32;
-        let changed = self.instance_blocks.retain_instances(|instance| {
+        let (changed, removed) = self.instance_blocks.retain_instances(|instance| {
             v3::length_squared(instance.position - center) >= radius_squared
         });
+        // What was removed on purpose must not come back when its block is
+        // scattered again, as after an edit of the terrain next to it.
+        for removed in &removed {
+            let key = (
+                removed.position_in_blocks.x,
+                removed.position_in_blocks.y,
+                removed.position_in_blocks.z,
+                removed.lod_index,
+            );
+            self.removed_instances
+                .entry(key)
+                .or_default()
+                .insert(instance_key(&removed.instance));
+        }
         for (position, lod) in changed {
             let key = (position.x, position.y, position.z, lod);
             if let Some(nodes) = self.streamed_nodes.remove(&key) {
@@ -2088,9 +2439,17 @@ impl VoxelInstancerGD {
             let Some(block) = self.instance_blocks.get(position, lod) else {
                 continue;
             };
-            let by_item = bucket_instances_by_item(&block.instances, self.library.len());
+            let by_item = bucket_instances_by_item(&block.instances, self.items.len());
             let nodes = self.upload_block_instances(position, lod, &by_item);
             self.streamed_nodes.insert(key, nodes);
+        }
+        for item_index in 0..self.items.len() {
+            let of_item: Vec<BlockInstanceData> = removed
+                .iter()
+                .filter(|removed| removed.instance.item_index as usize == item_index)
+                .map(|removed| removed.instance)
+                .collect();
+            self.announce_removals(item_index, &of_item);
         }
     }
 }
@@ -2115,46 +2474,28 @@ impl VoxelInstancerGD {
 
     fn upload_scatter_instances(&mut self, by_item: &[Vec<BlockInstanceData>]) {
         self.clear_uploads();
-        let default_mesh = BoxMesh::new_gd().upcast::<godot::classes::Mesh>();
         for (item_index, instances) in by_item.iter().enumerate() {
             if instances.is_empty() {
                 continue;
             }
-            if self.item_is_scene(item_index) {
-                let Some(scene) = self.item_scenes.get(item_index).and_then(|s| s.clone()) else {
+            if let Some(ItemLook::Scene(scene)) = self.item_looks.get(item_index) {
+                let Some(scene) = scene.clone() else {
                     continue;
                 };
-                for node in instantiate_scene_nodes(
+                for root in instantiate_scene_nodes(
                     &scene,
                     &format!("scatter_scene_{item_index}"),
                     instances,
                 ) {
-                    self.base_mut().add_child(&node);
-                    self.uploaded_scene_nodes.push(node);
+                    self.base_mut().add_child(&root);
+                    self.uploaded_scene_nodes.push(root);
                 }
                 continue;
             }
-            let mesh = self
-                .item_meshes
-                .get(item_index)
-                .and_then(|mesh| mesh.clone())
-                .unwrap_or_else(|| default_mesh.clone());
-            let mut multimesh = MultiMesh::new_gd();
-            multimesh.set_transform_format(TransformFormat::TRANSFORM_3D);
-            let Ok(count) = i32::try_from(instances.len()) else {
-                continue;
-            };
-            multimesh.set_mesh(&mesh);
-            multimesh.set_instance_count(count);
-            for (i, instance) in instances.iter().enumerate() {
-                let Ok(index) = i32::try_from(i) else {
-                    break;
-                };
-                multimesh.set_instance_transform(index, instance_transform(instance));
-            }
-            let mut node = MultiMeshInstance3D::new_alloc();
-            node.set_multimesh(&multimesh);
-            node.set_name(&format!("scatter_item_{item_index}"));
+            let mesh = self.mesh_at(item_index, 0);
+            let mut node =
+                self.multimesh_node(mesh, instances, &format!("scatter_item_{item_index}"));
+            self.apply_look(item_index, &mut node);
             self.base_mut().add_child(&node);
             self.uploaded_instances.push(node);
         }
@@ -2217,6 +2558,48 @@ impl VoxelInstancerGD {
         0
     }
 
+    /// The revision the parent terrain's mesh block was last meshed at.
+    fn parent_mesh_block_revision(&self, position: Vector3i, lod: u8) -> Option<u64> {
+        let parent = self.base().get_parent()?;
+        if let Ok(terrain) = parent.clone().try_cast::<crate::terrain::VoxelTerrain>() {
+            return terrain.bind().mesh_block_revision(position, lod);
+        }
+        if let Ok(terrain) = parent.try_cast::<crate::resources2::VoxelLodTerrainGD>() {
+            return terrain.bind().mesh_block_revision(position, lod);
+        }
+        None
+    }
+
+    /// Whether the ground an instance stands on is still there, for an item
+    /// of a terrain of distances: the distance is read a little along the
+    /// instance's up axis, as its item says, and counts as air beyond what
+    /// the item accepts. `None` when the terrain holds no distances to tell.
+    fn still_grounded(&self, instance: &BlockInstanceData) -> Option<bool> {
+        let ground = self.item_ground.get(instance.item_index as usize)?;
+        let [x, y, z, w] = instance.rotation;
+        // Where the instance's up axis points.
+        let up = Vector3f::new(
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        );
+        let position = Vector3f::new(
+            instance.position.x + up.x * ground.offset,
+            instance.position.y + up.y * ground.offset,
+            instance.position.z + up.z * ground.offset,
+        );
+        let parent = self.base().get_parent()?;
+        let distance =
+            if let Ok(terrain) = parent.clone().try_cast::<crate::terrain::VoxelTerrain>() {
+                terrain.bind().interpolated_sdf(position)
+            } else if let Ok(terrain) = parent.try_cast::<crate::resources2::VoxelLodTerrainGD>() {
+                terrain.bind().interpolated_sdf(position)
+            } else {
+                None
+            };
+        distance.map(|sdf| sdf <= ground.threshold)
+    }
+
     fn parent_block_size(&self) -> i32 {
         let Some(parent) = self.base().get_parent() else {
             return 16;
@@ -2251,7 +2634,218 @@ impl VoxelInstancerGD {
         (Vec::new(), Vec::new())
     }
 
+    /// The viewers of the parent terrain, where they stand in its voxels,
+    /// and how far the terrain loads its finest blocks around them.
+    fn parent_viewers(&self) -> (Vec<Vector3f>, f32) {
+        let Some(parent) = self.base().get_parent() else {
+            return (Vec::new(), 0.0);
+        };
+        let mut viewers = Vec::new();
+        let mut distance = 0.0f32;
+        let Ok(space) = parent.clone().try_cast::<Node3D>() else {
+            return (viewers, distance);
+        };
+        let to_terrain = space.get_global_transform().affine_inverse();
+        for child in parent.get_children().iter_shared() {
+            let Ok(viewer) = child.clone().try_cast::<crate::terrain::VoxelViewer>() else {
+                continue;
+            };
+            let bound = viewer.bind();
+            let position = to_terrain * bound.get_world_position();
+            let viewer_distance = bound.view_distance_voxels();
+            drop(bound);
+            viewers.push(Vector3f::new(position.x, position.y, position.z));
+            // How far the terrain loads its finest blocks around a viewer.
+            // The terrain never loads further than its own maximum, and a
+            // terrain of several levels has the distance of its finest one.
+            if let Ok(terrain) = parent.clone().try_cast::<crate::terrain::VoxelTerrain>() {
+                distance = distance.max(
+                    viewer_distance
+                        .min(terrain.bind().max_view_distance_voxels())
+                        .max(0) as f32,
+                );
+            } else if let Ok(terrain) = parent
+                .clone()
+                .try_cast::<crate::resources2::VoxelLodTerrainGD>()
+            {
+                distance = distance.max(terrain.bind().finest_lod_distance_voxels().max(0) as f32);
+            }
+        }
+        (viewers, distance)
+    }
+
+    /// How many instances the blocks of the node hold.
+    fn resident_count(&self) -> i32 {
+        i32::try_from(self.instance_blocks.instance_count()).unwrap_or(i32::MAX)
+    }
+
+    /// The index of the item whose id is `item_id`, or `None` with an error.
+    fn item_index_of(&self, item_id: i64) -> Option<usize> {
+        let id = i32::try_from(item_id).ok()?;
+        let index = self.item_ids.iter().position(|item| *item == id)?;
+        Some(index)
+    }
+
+    /// The index of the item `index` made by `add_item`, when the node has
+    /// no library and `index` is one of its items.
+    fn own_item(&self, index: i32, caller: &str) -> Option<usize> {
+        if self.library_resource.is_some() {
+            godot_error!("VoxelInstancer.{caller}: the items come from the library of the node");
+            return None;
+        }
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|index| *index < self.items.len());
+        if index.is_none() {
+            godot_error!("VoxelInstancer.{caller}: index is out of range");
+        }
+        index
+    }
+
+    /// Take the items of the library again when it or one of them changed.
+    fn take_library_if_changed(&mut self) {
+        let Some(library) = self.library_resource.clone() else {
+            return;
+        };
+        let (identity, items, looks, grounds) = read_library(&library);
+        if self.library_identity.as_ref() == Some(&identity) {
+            return;
+        }
+        let ids: Vec<i32> = identity.0.iter().map(|item| item.id).collect();
+        self.library_identity = Some(identity);
+        let mut taken = InstanceLibrary::new();
+        for item in items {
+            taken.add_item(item);
+        }
+        self.items = taken;
+        self.item_ids = ids;
+        self.item_looks = looks;
+        self.item_ground = grounds;
+        self.drop_everything();
+    }
+
+    /// Forget every streamed instance and node, then show the blocks again
+    /// from scratch on the next update. Blocks emptied by a removal in a
+    /// sphere are forgotten too: new items scatter anew.
+    fn drop_everything(&mut self) {
+        self.lod_update_cursor = 0;
+        let resident: Vec<(Vector3i, u8)> = self.instance_blocks.keys().collect();
+        for (position, lod) in resident {
+            self.unload_instance_block(position, lod);
+        }
+        let leftover: Vec<StreamedInstanceNode> = self
+            .streamed_nodes
+            .drain()
+            .flat_map(|(_, nodes)| nodes)
+            .collect();
+        self.free_streamed_nodes(leftover);
+        // A fresh start: the next update takes the wanted blocks and loads
+        // everything as if new.
+        self.wanted_revision = -1;
+    }
+
+    /// Scatter again the resident blocks the terrain meshed since the last
+    /// update. An edit remeshes them under the same keys, which the wanted
+    /// set cannot tell; the revision of their mesh can.
+    fn scatter_edited_blocks(&mut self, revision: i64) {
+        if revision == self.mesh_revision_seen {
+            return;
+        }
+        self.mesh_revision_seen = revision;
+        let mut edited: Vec<(Vector3i, u8, u64)> = self
+            .block_mesh_revisions
+            .iter()
+            .filter_map(|(key, seen)| {
+                let position = Vector3i::new(key.0, key.1, key.2);
+                let current = self.parent_mesh_block_revision(position, key.3)?;
+                (current != *seen).then_some((position, key.3, current))
+            })
+            .collect();
+        edited.sort_unstable_by_key(|(pos, lod, _)| (pos.x, pos.y, pos.z, *lod));
+        let block_size = self.parent_block_size();
+        for (position, lod, current) in edited {
+            self.scatter_block_again(position, lod, block_size);
+            self.block_mesh_revisions
+                .insert((position.x, position.y, position.z, lod), current);
+        }
+    }
+
+    /// The mesh an item shows at a level of detail: its own, or a box when
+    /// it has none there.
+    fn mesh_at(&self, item_index: usize, level: usize) -> Gd<Mesh> {
+        let mesh = match self.item_looks.get(item_index) {
+            Some(ItemLook::MultiMesh(look)) => look.meshes.get(level).cloned().flatten(),
+            _ => None,
+        };
+        mesh.unwrap_or_else(|| BoxMesh::new_gd().upcast::<Mesh>())
+    }
+
+    /// A `MultiMeshInstance3D` drawing `instances` with `mesh`, looking as
+    /// the item says.
+    fn multimesh_node(
+        &self,
+        mesh: Gd<Mesh>,
+        instances: &[BlockInstanceData],
+        name: &str,
+    ) -> Gd<MultiMeshInstance3D> {
+        let mut multimesh = MultiMesh::new_gd();
+        multimesh.set_transform_format(TransformFormat::TRANSFORM_3D);
+        let Ok(count) = i32::try_from(instances.len()) else {
+            return MultiMeshInstance3D::new_alloc();
+        };
+        multimesh.set_mesh(&mesh);
+        multimesh.set_instance_count(count);
+        for (i, instance) in instances.iter().enumerate() {
+            let Ok(index) = i32::try_from(i) else {
+                break;
+            };
+            multimesh.set_instance_transform(index, instance_transform(instance));
+        }
+        let mut node = MultiMeshInstance3D::new_alloc();
+        node.set_multimesh(&multimesh);
+        node.set_name(name);
+        node
+    }
+
+    /// Give a MultiMesh node the look of its item: material, render layer,
+    /// shadows and global illumination.
+    fn apply_look(&self, item_index: usize, node: &mut Gd<MultiMeshInstance3D>) {
+        use godot::classes::geometry_instance_3d::{GiMode, ShadowCastingSetting};
+        let Some(ItemLook::MultiMesh(look)) = self.item_looks.get(item_index) else {
+            return;
+        };
+        if let Some(material) = &look.material_override {
+            node.set_material_override(material);
+        }
+        node.set_layer_mask(look.render_layer);
+        let ord = |value: i64| i32::try_from(value).unwrap_or(-1);
+        if let Some(mode) = ShadowCastingSetting::try_from_ord(ord(look.cast_shadow)) {
+            node.set_cast_shadows_setting(mode);
+        }
+        if let Some(mode) = GiMode::try_from_ord(ord(look.gi_mode)) {
+            node.set_gi_mode(mode);
+        }
+    }
+
     fn load_instance_block(&mut self, position: Vector3i, lod_index: u8, block_size: i32) {
+        let instances = self.scatter_block(position, block_size);
+        let by_item = bucket_instances_by_item(&instances, self.items.len());
+        let nodes = self.upload_block_instances(position, lod_index, &by_item);
+        self.streamed_nodes
+            .insert((position.x, position.y, position.z, lod_index), nodes);
+        self.block_mesh_revisions.insert(
+            (position.x, position.y, position.z, lod_index),
+            self.parent_mesh_block_revision(position, lod_index)
+                .unwrap_or(0),
+        );
+        self.instance_blocks
+            .upsert(voxel_core::instancing::InstanceBlock::new(
+                position, lod_index, instances,
+            ));
+    }
+
+    /// The instances the items scatter over the surface of a block.
+    fn scatter_block(&mut self, position: Vector3i, block_size: i32) -> Vec<BlockInstanceData> {
         let (positions, normals) = self.parent_surface_points(position, block_size);
         // A block of air has no points on any terrain. Only block models can
         // be missed as a whole, when the terrain is not what the extractor
@@ -2265,29 +2859,211 @@ impl VoxelInstancerGD {
                  ground; smooth terrain along its signed distances."
             );
         }
-        let instances = voxel_core::instancing::scatter_block_instances(
-            &self.library,
+        voxel_core::instancing::scatter_block_instances(
+            &self.items,
             &self.config,
             self.density_multiplier,
             &positions,
             &normals,
-        );
-        let by_item = bucket_instances_by_item(&instances, self.library.len());
+        )
+    }
+
+    /// Scatter a block again after the terrain meshed it anew. The instances
+    /// that come back are the same ones; the others are removed, and their
+    /// item is told so. Instances removed on purpose stay removed.
+    fn scatter_block_again(&mut self, position: Vector3i, lod_index: u8, block_size: i32) {
+        let Some(old) = self.instance_blocks.remove(position, lod_index) else {
+            return;
+        };
+        let key = (position.x, position.y, position.z, lod_index);
+        let mut instances = self.scatter_block(position, block_size);
+        let removed_here = self.removed_instances.get(&key);
+        if removed_here.is_some_and(|keys| !keys.is_empty()) {
+            instances.retain(|instance| {
+                !removed_here.is_some_and(|keys| keys.contains(&instance_key(instance)))
+            });
+        }
+        let still_there: HashSet<(u32, [u32; 3])> = instances.iter().map(instance_key).collect();
+        let mut removed: Vec<Vec<BlockInstanceData>> = vec![Vec::new(); self.items.len()];
+        let mut grounded: Vec<BlockInstanceData> = Vec::new();
+        for instance in &old.instances {
+            if still_there.contains(&instance_key(instance)) {
+                continue;
+            }
+            // Its point moved or went. It stands on as it was while the
+            // ground under it is still there, as its item sees it.
+            if self.still_grounded(instance) == Some(true) {
+                grounded.push(*instance);
+            } else if let Some(slot) = removed.get_mut(instance.item_index as usize) {
+                slot.push(*instance);
+            }
+        }
+        if !grounded.is_empty() {
+            // What was scattered within a voxel of them gives way to them.
+            instances.retain(|instance| {
+                !grounded.iter().any(|kept| {
+                    kept.item_index == instance.item_index
+                        && v3::length_squared(kept.position - instance.position) < 1.0
+                })
+            });
+            instances.extend(grounded);
+        }
+        if instances == old.instances {
+            // Nothing moved: the nodes of the block stay as they are.
+            self.instance_blocks.upsert(old);
+            return;
+        }
+        if let Some(nodes) = self.streamed_nodes.remove(&key) {
+            self.free_streamed_nodes(nodes);
+        }
+        for (item_index, removed) in removed.iter().enumerate() {
+            self.announce_removals(item_index, removed);
+        }
+        let by_item = bucket_instances_by_item(&instances, self.items.len());
         let nodes = self.upload_block_instances(position, lod_index, &by_item);
-        self.streamed_nodes
-            .insert((position.x, position.y, position.z, lod_index), nodes);
+        self.streamed_nodes.insert(key, nodes);
         self.instance_blocks
             .upsert(voxel_core::instancing::InstanceBlock::new(
                 position, lod_index, instances,
             ));
     }
 
+    /// Forget a block, its nodes and what was removed from it on purpose. Gone
+    /// for good or for a fresh start, its next load scatters it as if new.
     fn unload_instance_block(&mut self, position: Vector3i, lod_index: u8) {
         self.instance_blocks.remove(position, lod_index);
         let key = (position.x, position.y, position.z, lod_index);
         if let Some(nodes) = self.streamed_nodes.remove(&key) {
             self.free_streamed_nodes(nodes);
         }
+        self.removed_instances.remove(&key);
+        self.block_mesh_revisions.remove(&key);
+    }
+
+    /// Do what the item asks for its removed instances: put a scene in their
+    /// place, under the node, or call `_on_instance_removed` on the item.
+    fn announce_removals(&mut self, item_index: usize, removed: &[BlockInstanceData]) {
+        let Some(ItemLook::MultiMesh(look)) = self.item_looks.get(item_index) else {
+            return;
+        };
+        if removed.is_empty() || look.removal_behavior == 0 {
+            return;
+        }
+        let scene = look.removal_scene.clone();
+        let item = look.resource.clone();
+        if look.removal_behavior == 1 {
+            let Some(scene) = scene else {
+                godot_error!(
+                    "VoxelInstancer: an item removes instances with a scene, and has none"
+                );
+                return;
+            };
+            let mut roots = Vec::new();
+            for instance in removed {
+                let Some(node) = scene.instantiate() else {
+                    godot_error!("VoxelInstancer: a removal scene failed to instantiate");
+                    break;
+                };
+                if let Ok(mut root) = node.clone().try_cast::<Node3D>() {
+                    root.set_transform(instance_transform(instance));
+                } else {
+                    godot_error!("VoxelInstancer: the root of a removal scene is not a Node3D");
+                }
+                roots.push(node);
+            }
+            for root in roots {
+                self.base_mut().add_child(&root);
+            }
+            return;
+        }
+        let Some(item) = item else {
+            return;
+        };
+        let Ok(mut item) =
+            item.try_cast::<crate::resources3::VoxelInstanceLibraryMultiMeshItemGD>()
+        else {
+            return;
+        };
+        let instancer = self.to_gd();
+        for instance in removed {
+            item.bind_mut()
+                .announce_removed_instance(instancer.clone(), instance_transform(instance));
+        }
+    }
+
+    /// Whether an item has more than one level of detail to show.
+    fn has_leveled_items(&self) -> bool {
+        self.item_looks
+            .iter()
+            .any(|look| matches!(look, ItemLook::MultiMesh(look) if look.level_count() > 1))
+    }
+
+    /// The center of a block, counted in voxels like the viewers.
+    fn block_center(&self, key: (i32, i32, i32, u8)) -> Vector3f {
+        let block_size = self.parent_block_size().max(1) as f32;
+        let half = block_size * 0.5;
+        Vector3f::new(
+            key.0 as f32 * block_size + half,
+            key.1 as f32 * block_size + half,
+            key.2 as f32 * block_size + half,
+        )
+    }
+
+    /// Pick the mesh of each block by its distance to the nearest viewer, a
+    /// few blocks at a time so one update stays within the budget.
+    fn update_mesh_lods(&mut self) {
+        let (viewers, max_distance) = self.parent_viewers();
+        // Nothing to pick without a viewer or an item with levels of detail.
+        if viewers.is_empty()
+            || !max_distance.is_finite()
+            || max_distance <= 0.0
+            || !self.has_leveled_items()
+        {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let budget = self.mesh_lod_update_budget.max(0);
+        let mut keys: Vec<(i32, i32, i32, u8)> = self.streamed_nodes.keys().copied().collect();
+        keys.sort_unstable();
+        if keys.is_empty() {
+            return;
+        }
+        let start = self.lod_update_cursor.min(keys.len() - 1);
+        let mut index = start;
+        loop {
+            let key = keys[index];
+            let center = self.block_center(key);
+            let Some(nodes) = self.streamed_nodes.get_mut(&key) else {
+                break;
+            };
+            for node in nodes.iter_mut() {
+                let StreamedInstanceNode::MultiMesh {
+                    item_index,
+                    level,
+                    instance,
+                } = node
+                else {
+                    continue;
+                };
+                let ItemLook::MultiMesh(look) = &self.item_looks[*item_index] else {
+                    continue;
+                };
+                if look.level_count() <= 1 {
+                    continue;
+                }
+                let wanted = level_towards(center, look, &viewers, max_distance, *level);
+                if wanted == *level {
+                    continue;
+                }
+                *level = wanted;
+                show_level(look, wanted, instance);
+            }
+            index = (index + 1) % keys.len();
+            if index == start || started.elapsed().as_micros() > budget as u128 {
+                break;
+            }
+        }
+        self.lod_update_cursor = index;
     }
 
     /// Take `nodes` out of the tree and free them. Removing them first keeps
@@ -2300,25 +3076,23 @@ impl VoxelInstancerGD {
         }
     }
 
-    fn item_is_scene(&self, item_index: usize) -> bool {
-        item_is_scene(&self.library, item_index)
-    }
-
     fn upload_block_instances(
         &mut self,
         position: Vector3i,
         lod_index: u8,
         by_item: &[Vec<BlockInstanceData>],
     ) -> Vec<StreamedInstanceNode> {
-        let default_mesh = BoxMesh::new_gd().upcast::<godot::classes::Mesh>();
         let mut nodes = Vec::new();
+        // Where the viewers stand, for the items with levels of detail. Read
+        // once, and only when there are any.
+        let mut viewers: Option<(Vec<Vector3f>, f32)> = None;
         for (item_index, instances) in by_item.iter().enumerate() {
             if instances.is_empty() {
                 continue;
             }
-            if self.item_is_scene(item_index) {
-                let Some(scene) = self.item_scenes.get(item_index).and_then(|s| s.clone()) else {
-                    // A scene-typed item without a scene has nothing to
+            if let Some(ItemLook::Scene(scene)) = self.item_looks.get(item_index) {
+                let Some(scene) = scene.clone() else {
+                    // A scene item without a scene has nothing to
                     // instantiate; skip it like upstream skips empty items.
                     continue;
                 };
@@ -2332,33 +3106,41 @@ impl VoxelInstancerGD {
                 }
                 continue;
             }
-            let mesh = self
-                .item_meshes
-                .get(item_index)
-                .and_then(|mesh| mesh.clone())
-                .unwrap_or_else(|| default_mesh.clone());
-            let mut multimesh = MultiMesh::new_gd();
-            multimesh.set_transform_format(TransformFormat::TRANSFORM_3D);
-            let Ok(count) = i32::try_from(instances.len()) else {
-                continue;
+            // A block far from the viewer starts at the mesh it should show,
+            // not at the finest one for the frames an update may take.
+            let level = match self.item_looks.get(item_index) {
+                Some(ItemLook::MultiMesh(look)) if look.level_count() > 1 => {
+                    if viewers.is_none() {
+                        viewers = Some(self.parent_viewers());
+                    }
+                    if let Some((viewers, max_distance)) = &viewers {
+                        level_towards(
+                            self.block_center((position.x, position.y, position.z, lod_index)),
+                            look,
+                            viewers,
+                            *max_distance,
+                            0,
+                        )
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
             };
-            multimesh.set_mesh(&mesh);
-            multimesh.set_instance_count(count);
-            for (i, instance) in instances.iter().enumerate() {
-                let Ok(index) = i32::try_from(i) else {
-                    break;
-                };
-                multimesh.set_instance_transform(index, instance_transform(instance));
-            }
-            let mut node = MultiMeshInstance3D::new_alloc();
-            node.set_multimesh(&multimesh);
-            node.set_name(&format!(
+            let mesh = self.mesh_at(item_index, level);
+            let name = format!(
                 "inst_lod{lod_index}_{}_{}_{}_{item_index}",
                 position.x, position.y, position.z
-            ));
+            );
+            let mut node = self.multimesh_node(mesh, instances, &name);
+            self.apply_look(item_index, &mut node);
+            if let Some(ItemLook::MultiMesh(look)) = self.item_looks.get(item_index) {
+                show_level(look, level, &mut node);
+            }
             self.base_mut().add_child(&node);
             nodes.push(StreamedInstanceNode::MultiMesh {
                 item_index,
+                level,
                 instance: node,
             });
         }
@@ -2366,17 +3148,126 @@ impl VoxelInstancerGD {
     }
 }
 
-/// Whether the library item at `item_index` is scene-typed. Out-of-range
-/// indices are never scene items.
-fn item_is_scene(library: &InstanceLibrary, item_index: usize) -> bool {
-    library
-        .items
-        .get(item_index)
-        .is_some_and(|item| matches!(item.mesh_type, InstanceMeshType::Scene))
+/// The level of detail a block at `center` shows, coming from `level`: the
+/// coarser mesh only takes over a little further than its distance, so a
+/// viewer standing where two levels meet does not see them flip.
+fn level_towards(
+    center: Vector3f,
+    look: &MultiMeshLook,
+    viewers: &[Vector3f],
+    max_distance: f32,
+    level: usize,
+) -> usize {
+    let mut distance_squared = f32::INFINITY;
+    for viewer in viewers {
+        distance_squared = distance_squared.min(v3::length_squared(center - *viewer));
+    }
+    let level_count = look.level_count();
+    let mut wanted = level.min(level_count - 1);
+    while wanted + 1 < level_count
+        && distance_squared > (look.ratios[wanted] * max_distance * 1.05).powi(2)
+    {
+        wanted += 1;
+    }
+    while wanted > 0 && distance_squared < (look.ratios[wanted - 1] * max_distance).powi(2) {
+        wanted -= 1;
+    }
+    wanted
 }
 
-/// Split scattered instances into one bucket per library item, dropping
-/// instances whose item index is out of range.
+/// Show level `level` of an item's meshes on the MultiMesh of a block. Past
+/// the last mesh is where an item that hides beyond it shows nothing.
+fn show_level(look: &MultiMeshLook, level: usize, instance: &mut Gd<MultiMeshInstance3D>) {
+    if level >= look.meshes.len() {
+        instance.set_visible(false);
+        return;
+    }
+    instance.set_visible(true);
+    if let Some(mesh) = &look.meshes[level] {
+        if let Some(mut multimesh) = instance.get_multimesh() {
+            multimesh.set_mesh(mesh);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mesh_level_tests {
+    use super::*;
+
+    /// An item with `levels` meshes and the default distance ratios.
+    fn look(levels: usize) -> MultiMeshLook {
+        MultiMeshLook {
+            meshes: vec![None; levels],
+            ..MultiMeshLook::placeholder()
+        }
+    }
+
+    #[test]
+    fn a_block_shows_the_level_of_its_distance() {
+        // Ratios 0.2, 0.35 and 0.6 of a view distance of 100 voxels.
+        let look = look(4);
+        let viewer = [Vector3f::new(0.0, 0.0, 0.0)];
+        for (distance, level) in [(10.0, 0), (30.0, 1), (50.0, 2), (90.0, 3)] {
+            assert_eq!(
+                level_towards(Vector3f::new(distance, 0.0, 0.0), &look, &viewer, 100.0, 0),
+                level,
+                "at {distance} voxels"
+            );
+        }
+    }
+
+    #[test]
+    fn the_coarser_mesh_gives_way_closer_than_it_takes_over() {
+        let look = look(2);
+        let viewer = [Vector3f::new(0.0, 0.0, 0.0)];
+        let at = |distance: f32, level: usize| {
+            level_towards(
+                Vector3f::new(distance, 0.0, 0.0),
+                &look,
+                &viewer,
+                100.0,
+                level,
+            )
+        };
+        // The coarse mesh takes over a little past 20 voxels, at 21.
+        assert_eq!(at(21.0, 0), 0);
+        assert_eq!(at(22.0, 0), 1);
+        // Once it did, the same distance keeps it, so a viewer standing
+        // there does not see the two flip.
+        assert_eq!(at(22.0, 1), 1);
+        assert_eq!(at(21.0, 1), 1);
+        assert_eq!(at(19.0, 1), 0);
+    }
+
+    #[test]
+    fn the_nearest_viewer_decides_and_a_level_out_of_range_comes_back() {
+        let look = look(2);
+        let viewers = [Vector3f::new(500.0, 0.0, 0.0), Vector3f::new(5.0, 0.0, 0.0)];
+        assert_eq!(
+            level_towards(Vector3f::new(0.0, 0.0, 0.0), &look, &viewers, 100.0, 0),
+            0
+        );
+        // The item lost its meshes since the block took that level.
+        assert_eq!(
+            level_towards(Vector3f::new(0.0, 0.0, 0.0), &look, &viewers, 100.0, 9),
+            0
+        );
+    }
+}
+
+fn instance_key(instance: &BlockInstanceData) -> InstanceKey {
+    (
+        instance.item_index,
+        [
+            instance.position.x.to_bits(),
+            instance.position.y.to_bits(),
+            instance.position.z.to_bits(),
+        ],
+    )
+}
+
+/// Split scattered instances into one bucket per item, dropping instances
+/// whose item index is out of range.
 fn bucket_instances_by_item(
     instances: &[BlockInstanceData],
     library_len: usize,

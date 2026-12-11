@@ -92,12 +92,12 @@ impl RaycastBlockCache {
 /// sufficient because each LOD owns an independent render mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct MeshBlockRenderId {
-    position_in_blocks: Vector3i,
-    lod_index: u8,
+    pub(crate) position_in_blocks: Vector3i,
+    pub(crate) lod_index: u8,
 }
 
 impl MeshBlockRenderId {
-    const fn new(position_in_blocks: Vector3i, lod_index: u8) -> Self {
+    pub(crate) const fn new(position_in_blocks: Vector3i, lod_index: u8) -> Self {
         Self {
             position_in_blocks,
             lod_index,
@@ -1189,7 +1189,6 @@ impl INode3D for VoxelTerrain {
             self.generate_collision,
         );
 
-        let mut mesh_revision_delta = 0u64;
         let (pending_ops, edited_areas) = {
             let Some(core) = self.core.as_mut() else {
                 return;
@@ -1217,15 +1216,6 @@ impl INode3D for VoxelTerrain {
                         Vec::new()
                     };
                     for event in &events {
-                        if matches!(
-                            event,
-                            voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockEntered(_)
-                                | voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockUpdated(_)
-                                | voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockBecameEmpty(_)
-                                | voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockExited(_)
-                        ) {
-                            mesh_revision_delta = mesh_revision_delta.wrapping_add(1);
-                        }
                         match event {
                             voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::DataBlockLoaded(loc) => {
                                 self.signals().block_loaded().emit(godot::builtin::Vector3i::new(loc.position.x, loc.position.y, loc.position.z));
@@ -1272,8 +1262,6 @@ impl INode3D for VoxelTerrain {
                 edited_areas,
             )
         };
-        self.mesh_revision = self.mesh_revision.wrapping_add(mesh_revision_delta);
-
         // Scripts run only after the terrain core borrow ends.
         if self.area_edit_notification_enabled_value {
             for area in edited_areas {
@@ -1306,6 +1294,8 @@ impl INode3D for VoxelTerrain {
         for (_, mut rendered) in self.mesh_instances.drain() {
             rendered.instance.queue_free();
         }
+        // Every mesh block is gone, so the counter advances.
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
         self.render_state.reset();
     }
 }
@@ -2175,6 +2165,44 @@ pub(crate) fn pack_mesh_block_locations(
     packed
 }
 
+/// The signed distance of a terrain's data at a position between voxels.
+/// `None` when the data holds block types rather than distances. Where
+/// nothing is loaded the distance reads zero, as in `get_voxel_sdf`.
+pub(crate) fn interpolated_sdf(
+    data: &voxel_core::terrain::voxel_terrain_core::VoxelTerrainDataView,
+    position: voxel_core::math::Vector3f,
+) -> Option<f32> {
+    let channel = ChannelId::Sdf.index();
+    let settings = data.settings_snapshot();
+    let depth = settings.format.depths[channel];
+    if depth == ChannelDepth::Bit8 {
+        return None;
+    }
+    let block_size = i32::try_from(data.block_size()).ok()?;
+    let read = |pos: Vector3i| -> f32 {
+        let block_pos = voxel_core::storage::voxel_data_map::VoxelDataMap::voxel_to_block_b(
+            pos,
+            data.block_size_po2(),
+        );
+        let raw = data
+            .block_snapshot(block_pos, 0)
+            .filter(|block| block.has_voxels())
+            .map(|block| {
+                block.voxels().get_voxel(
+                    pos.x.rem_euclid(block_size),
+                    pos.y.rem_euclid(block_size),
+                    pos.z.rem_euclid(block_size),
+                    channel,
+                )
+            })
+            .unwrap_or(0);
+        voxel_core::storage::voxel_buffer::raw_voxel_to_real(raw, depth)
+    };
+    Some(voxel_core::edition::voxel_tool::get_sdf_interpolated(
+        read, position,
+    ))
+}
+
 /// Whether the surface of a terrain using `mesher` is made of distances
 /// rather than block models: so is every mesher but the blocky one, the
 /// default included.
@@ -2426,6 +2454,28 @@ impl VoxelTerrain {
     #[func]
     pub(crate) fn get_mesh_block_locations(&self) -> PackedInt32Array {
         pack_mesh_block_locations(self.mesh_instances.keys().copied())
+    }
+
+    /// The signed distance at a position between voxels, in the terrain's own
+    /// coordinates. `None` when the terrain holds block types instead.
+    pub(crate) fn interpolated_sdf(&self, position: voxel_core::math::Vector3f) -> Option<f32> {
+        self.core
+            .as_ref()
+            .and_then(|core| interpolated_sdf(&core.data(), position))
+    }
+
+    /// The revision the mesh block was last meshed at, or `None` when the
+    /// terrain has no such block.
+    pub(crate) fn mesh_block_revision(&self, position: Vector3i, lod: u8) -> Option<u64> {
+        self.mesh_instances
+            .get(&MeshBlockRenderId::new(position, lod))
+            .map(|block| block.revision)
+    }
+
+    /// How far in voxels the terrain loads its finest blocks around a
+    /// viewer.
+    pub(crate) fn max_view_distance_voxels(&self) -> i32 {
+        self.get_max_view_distance()
     }
 
     /// Whether the surface of this terrain is made of distances rather than
@@ -3403,6 +3453,9 @@ pub(crate) fn resolve_core_mesher(
 
 impl VoxelTerrain {
     fn apply_render_op(&mut self, op: PendingRenderOp) {
+        // One mesh block was created, updated or removed: this is where the
+        // counter advances, so it misses no path that touches a mesh.
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
         let material_override = self.material_override_value.clone();
         let generate_collision = self.generate_collision;
         let collision_settings = self.collision_settings();

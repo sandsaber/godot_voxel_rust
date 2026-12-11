@@ -149,7 +149,7 @@ fn paging_view_distance(viewer_distance: i32, terrain_cap: i32) -> i32 {
         .min(crate::terrain::clamp_view_distance(i64::from(terrain_cap)))
 }
 
-fn lod_distance_to_voxels(distance: f32) -> i32 {
+pub(crate) fn lod_distance_to_voxels(distance: f32) -> i32 {
     if !distance.is_finite() || distance < 0.0 {
         return 0;
     }
@@ -1536,7 +1536,6 @@ impl INode3D for VoxelLodTerrainGD {
             self.generate_collision,
         );
 
-        let mut mesh_revision_delta = 0u64;
         let pending_ops = {
             let Some(core) = self.core.as_mut() else {
                 return;
@@ -1545,15 +1544,6 @@ impl INode3D for VoxelLodTerrainGD {
                 Ok(events) => {
                     let data_block_size = core.data().block_size() as i32;
                     for event in &events {
-                        if matches!(
-                            event,
-                            voxel_core::terrain::VoxelTerrainEvent::MeshBlockEntered(_)
-                                | voxel_core::terrain::VoxelTerrainEvent::MeshBlockUpdated(_)
-                                | voxel_core::terrain::VoxelTerrainEvent::MeshBlockBecameEmpty(_)
-                                | voxel_core::terrain::VoxelTerrainEvent::MeshBlockExited(_)
-                        ) {
-                            mesh_revision_delta = mesh_revision_delta.wrapping_add(1);
-                        }
                         match event {
                             voxel_core::terrain::VoxelTerrainEvent::DataBlockLoaded(loc) => {
                                 let p = loc.position * data_block_size;
@@ -1593,8 +1583,6 @@ impl INode3D for VoxelLodTerrainGD {
             };
             crate::terrain::reduce_render_events(&mut self.render_state, events)
         };
-        self.mesh_revision = self.mesh_revision.wrapping_add(mesh_revision_delta);
-
         // Godot nodes are mutated only after the terrain core borrow ends.
         for op in pending_ops {
             self.apply_render_op(op);
@@ -1624,6 +1612,8 @@ impl INode3D for VoxelLodTerrainGD {
         for (_, mut rendered) in self.mesh_instances.drain() {
             rendered.instance.queue_free();
         }
+        // Every mesh block is gone, so the counter advances.
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
         crate::debug_draw::refresh_debug_overlay(
             &mut self.to_gd().upcast::<Node3D>(),
             None,
@@ -1689,6 +1679,27 @@ impl VoxelLodTerrainGD {
     #[func]
     pub(crate) fn get_mesh_block_locations(&self) -> PackedInt32Array {
         crate::terrain::pack_mesh_block_locations(self.mesh_instances.keys().copied())
+    }
+
+    /// The signed distance at a position between voxels, in the terrain's own
+    /// coordinates. `None` when the terrain holds block types instead. See
+    /// `VoxelTerrain.interpolated_sdf`.
+    pub(crate) fn interpolated_sdf(&self, position: voxel_core::math::Vector3f) -> Option<f32> {
+        self.core
+            .as_ref()
+            .and_then(|core| crate::terrain::interpolated_sdf(&core.data(), position))
+    }
+
+    /// The revision the mesh block was last meshed at, or `None` when the
+    /// terrain has no such block. See `VoxelTerrain.mesh_block_revision`.
+    pub(crate) fn mesh_block_revision(
+        &self,
+        position: voxel_core::math::Vector3i,
+        lod: u8,
+    ) -> Option<u64> {
+        self.mesh_instances
+            .get(&crate::terrain::MeshBlockRenderId::new(position, lod))
+            .map(|block| block.revision)
     }
 
     /// Returns the voxel-core version string (diagnostic).
@@ -2756,6 +2767,8 @@ impl VoxelLodTerrainGD {
     }
 
     fn apply_render_op(&mut self, op: crate::terrain::PendingRenderOp) {
+        // See `VoxelTerrain.apply_render_op`: the counter advances here.
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
         let material_override = self.material_override.clone();
         let generate_collision = self.generate_collision;
         let collision_settings = crate::terrain::CollisionBodySettings::from_inspector(
@@ -2797,6 +2810,12 @@ impl VoxelLodTerrainGD {
             self.debug_draw_enabled_value,
             flags,
         );
+    }
+
+    /// How far in voxels the terrain loads its finest blocks around a
+    /// viewer.
+    pub(crate) fn finest_lod_distance_voxels(&self) -> i32 {
+        lod_distance_to_voxels(self.lod_distance_value)
     }
 
     /// Whether the surface of this terrain is made of distances rather than

@@ -762,81 +762,144 @@ A mesh baked into an SDF volume, for use by mesh-based modifiers.
 
 Inherits: `Node3D`
 
-Scatters instances (trees, rocks, grass) on a parent `VoxelTerrain` using an instance library and a random scatter generator.
+Scatters the items of a `VoxelInstanceLibrary` over a parent `VoxelTerrain` or `VoxelLodTerrain`. See [instancing](../instancing.md) for the behaviour.
 
 **Properties**
 
+- `library: VoxelInstanceLibrary` — the items; without one, the items are those `add_item` made
 - `density_multiplier: f32`
+- `mesh_lod_update_budget_microseconds: int`
 
 **Methods**
 
-- `add_item(name: GString, density: f64, min_scale: f64, max_scale: f64) -> i32`
-- `get_item_count() -> i32`
-- `set_seed(seed: i64)`
-- `scatter_from_buffer(buffer: Gd<RefCounted>) -> i32` — extracts surface points from a `VoxelBuffer` and returns the total instance count
-- `scatter_test(count: i32) -> i32`
-- `set_item_mesh(index: i32, mesh: Mesh)` — switches the item to MultiMesh mode and clears its scene
-- `set_item_scene(index: i32, scene: PackedScene)` — scene mode: instantiate the scene's `Node3D` root per instance (rejected when the root is not a `Node3D`); clears the mesh
-- `get_item_scene(index: i32) -> PackedScene?` — the assigned scene, or null
-- `sync_stream() -> i32` — load/unload instance blocks to match parent terrain mesh blocks
-- `get_streamed_block_count() -> i32`
-- `get_streamed_instance_count() -> i32`
+- `get_library() -> VoxelInstanceLibrary`, `set_library(library)`
+- `get_density_multiplier() -> f32`, `set_density_multiplier(density_multiplier)`
+- `get_mesh_lod_update_budget_microseconds() -> int`, `set_mesh_lod_update_budget_microseconds(micros)`
+- `add_item(name: String, density: f64, min_scale: f64, max_scale: f64) -> int` — refused while the node has a library
+- `get_item_count() -> int`
+- `set_seed(seed: int)`
+- `set_item_mesh(index: int, mesh: Mesh)` — for an item made by `add_item`; clears its scene
+- `set_item_scene(index: int, scene: PackedScene)` — the scene's `Node3D` root is instantiated per instance; clears the mesh
+- `get_item_scene(index: int) -> PackedScene?`
+- `scatter_from_buffer(buffer: VoxelBuffer) -> int` — scatters over the buffer's surface and replaces the node's children
+- `scatter_test(count: int) -> int`
+- `sync_stream() -> int` — brings the instance blocks in step with the parent's mesh blocks; returns the instance count
+- `get_streamed_block_count() -> int`
+- `get_streamed_instance_count() -> int`
+- `debug_get_block_count() -> int`
+- `debug_get_instance_counts() -> Dictionary` — `{item id: count}`
+- `debug_get_block_infos(world_position: Vector3, item_id: int) -> Dictionary`
+- `remove_instances_in_sphere(center: Vector3, radius: f64)`
+
+**Constants**
+
+`MAX_LOD = 8`, `UP_MODE_POSITIVE_Y = 0`, `UP_MODE_SPHERE = 1`,
+`DEBUG_DRAW_ALL_BLOCKS = 0`, `DEBUG_DRAW_EDITED_BLOCKS = 1`,
+`DEBUG_DRAW_FLAGS_COUNT = 2`. The `UP_MODE_*` and `DEBUG_DRAW_*` constants
+are the upstream ones, kept for scripts; their features (`up_mode`, debug
+drawing) are not implemented.
 
 ### VoxelInstanceLibrary
 
 Inherits: `Resource`
 
-A library of scatter items for instancing.
+A library of items for instancing, kept by id from `0` to `MAX_ID` (`65535`).
 
 **Methods**
 
-- `add_item(name: GString, density: f32, min_scale: f32, max_scale: f32, snap_to_normal: bool) -> i32`
-- `get_item_count() -> i32`
-- `is_empty() -> bool`
+- `add_item(id: int, item: Resource)` — the item must be a `VoxelInstanceLibraryItem`, `VoxelInstanceLibraryMultiMeshItem` or `VoxelInstanceLibrarySceneItem`
+- `add_named_item(name: String, density: f32, min_scale: f32, max_scale: f32, snap_to_normal: bool) -> int` — makes an item at the lowest free id
+- `remove_item(id: int)`, `clear()`
+- `get_item(id: int) -> Resource?`, `find_item_by_name(name: String) -> int` — `-1` when not found
+- `get_all_item_ids() -> PackedInt32Array`
+- `get_item_count() -> int`, `is_empty() -> bool`
+
+gdext cannot make one extension class inherit another, so the kinds of item
+are siblings here and the library takes and returns them as `Resource`.
 
 ### VoxelInstanceLibraryItem
 
 Inherits: `Resource`
 
-One entry in a `VoxelInstanceLibrary`, defining what to scatter and how.
+The base of the three kinds of item, and a usable item on its own, drawn as
+a MultiMesh of boxes.
 
 **Properties**
 
-- `name: GString` — accessed explicitly through `get_item_name` / `set_item_name`
-- `density: f32`
-- `min_scale: f32`
-- `max_scale: f32`
+- `name: String`
+- `density: f32` — probability that a surface point gets an instance, `0..=1`
+- `min_scale: f32`, `max_scale: f32`
 - `snap_to_normal: bool`
+- `floating_sdf_offset_along_normal: f32`, `floating_sdf_threshold: f32`
+- `lod_index: int`
+- `generator: Resource` — kept; no generator runs in this port yet
+- `persistent: bool` — kept; instances are not saved in the stream yet
 
 **Methods**
 
-- `get_average_scale() -> f32`
-- `get_scale_range() -> f32`
+- `get_item_name() -> String`, `set_item_name(name)`
+- `get_density() -> f32`, `set_density(density)`
+- `get_min_scale() -> f32`, `set_min_scale(scale)`, `get_max_scale() -> f32`, `set_max_scale(scale)`
+- `get_snap_to_normal() -> bool`, `set_snap_to_normal(enabled)`
+- `get_floating_sdf_offset_along_normal() -> f32`, `set_floating_sdf_offset_along_normal(offset)`
+- `get_floating_sdf_threshold() -> f32`, `set_floating_sdf_threshold(threshold)`
+- `get_lod_index() -> int`, `set_lod_index(index)`
+- `get_generator() -> Resource`, `set_generator(generator)`
+- `is_persistent() -> bool`, `set_persistent(persistent)`
+- `get_average_scale() -> f32`, `get_scale_range() -> f32`
 - `is_disabled() -> bool`
 
 ### VoxelInstanceLibraryMultiMeshItem
 
 Inherits: `Resource`
 
-A MultiMesh-based instance library item.
-
-*Stub: not equivalent to the upstream C++ class.* Only tracks an instance count; no multimesh setup.
+An item drawn with `MultiMeshInstance3D` nodes, with up to four meshes as
+levels of detail. Everything of `VoxelInstanceLibraryItem`, and:
 
 **Properties**
 
-- `mesh_instance_count: i32`
+- `mesh: Mesh`, `mesh_lod1: Mesh`, `mesh_lod2: Mesh`, `mesh_lod3: Mesh`
+- `mesh_lod0_distance_ratio: f32` … `mesh_lod3_distance_ratio: f32` — defaults `0.2`, `0.35`, `0.6`, `1`
+- `material_override: Material`, `render_layer: int`, `cast_shadow: int`, `gi_mode: int`
+- `hide_beyond_max_lod: bool`
+- `removal_behavior: int`, `removal_scene: PackedScene`
+- `scene: PackedScene` — when assigned, the item takes its meshes and look from it
 
 **Methods**
 
-- `has_instances() -> bool`
+- `get_mesh(mesh_lod_index: int) -> Mesh`, `set_mesh(mesh, mesh_lod_index)`
+- `get_mesh_lod0() -> Mesh` … `get_mesh_lod3() -> Mesh`, and `set_mesh_lod0(mesh)` … `set_mesh_lod3(mesh)`
+- `get_mesh_lod_distance_ratio(mesh_lod_index: int) -> f32`, `set_mesh_lod_distance_ratio(mesh_lod_index, ratio)`
+- `get_mesh_lod0_distance_ratio() -> f32` … and `set_mesh_lod0_distance_ratio(ratio)` …
+- `get_mesh_lod_distance_ratios() -> PackedFloat32Array`, `set_mesh_lod_distance_ratios(ratios)`
+- `get_material_override() -> Material`, `set_material_override(material)`
+- `get_render_layer() -> int`, `set_render_layer(render_layer)`
+- `get_cast_shadows_setting() -> int`, `set_cast_shadows_setting(mode)`
+- `get_gi_mode() -> int`, `set_gi_mode(mode)`
+- `get_hide_beyond_max_lod() -> bool`, `set_hide_beyond_max_lod(enabled)`
+- `get_removal_behavior() -> int`, `set_removal_behavior(behavior)`
+- `get_removal_scene() -> PackedScene`, `set_removal_scene(scene)`
+- `get_scene() -> PackedScene`, `set_scene(scene)`
+- `setup_from_template(node: Node)` — takes the meshes and look from the `MeshInstance3D` children of `node`
+- `_on_instance_removed(instancer: VoxelInstancer, transform: Transform3D)` — override in a script
+
+**Constants**
+
+`MAX_MESH_LODS = 4`, `REMOVAL_BEHAVIOR_NONE = 0`,
+`REMOVAL_BEHAVIOR_INSTANTIATE = 1`, `REMOVAL_BEHAVIOR_CALLBACK = 2`.
+
+The collision members of the upstream class are not registered: they need
+the physics path.
 
 ### VoxelInstanceLibrarySceneItem
 
-Holds a real `PackedScene` slot, paralleling the instancer's scene mode; not yet attachable to the node's internal library.
+Inherits: `Resource`
 
-- `get_scene() -> PackedScene?`
-- `set_scene(scene: PackedScene)`
-- `has_scene() -> bool`
+An item that instantiates a scene once per instance. Everything of
+`VoxelInstanceLibraryItem`, and:
+
+- `scene: PackedScene`
+- `get_scene() -> PackedScene`, `set_scene(scene)`
 
 ### VoxelInstanceComponent
 
