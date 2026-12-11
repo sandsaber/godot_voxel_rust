@@ -29,6 +29,8 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from upstream_properties import upstream_properties
+
 API_DIR = Path(__file__).resolve().parent
 REPOSITORY = API_DIR.parents[2]
 MANIFEST = API_DIR / "port_status.json"
@@ -61,22 +63,55 @@ UNTYPED_ARRAYS = {
     ("VoxelMesherBlocky", "build_mesh"),
     ("VoxelMesherCubes", "build_mesh"),
     ("VoxelMesherTransvoxel", "build_mesh"),
+    # So do the blocky models' collision boxes, a type's attributes and a
+    # type library's types.
+    ("VoxelBlockyModel", "collision_aabbs"),
+    ("VoxelBlockyModelCube", "collision_aabbs"),
+    ("VoxelBlockyModelEmpty", "collision_aabbs"),
+    ("VoxelBlockyModelFluid", "collision_aabbs"),
+    ("VoxelBlockyModelMesh", "collision_aabbs"),
+    ("VoxelBlockyLibrary", "models"),
+    ("VoxelBlockyType", "attributes"),
+    ("VoxelBlockyTypeLibrary", "types"),
 }
 
 # Upstream members typed with a base class that registered subclasses cannot
 # stand in for: the port's classes are all direct engine subclasses, so no
 # registered type accepts every subclass the base accepts upstream. These are
-# counted apart from real differences.
+# counted apart from real differences. Each takes a `Resource` and checks the
+# class instead.
 UNTYPABLE_BASES = {
-    "VoxelBlockyLibrary": {"add_model", "get_model", "models"},
-    "VoxelMesherBlocky": {"library"},
+    "VoxelBlockyLibrary": {"add_model", "get_model", "get_model_index_from_resource_name"},
+    "VoxelBlockyType": {
+        "base_model",
+        "get_attributes",
+        "get_base_model",
+        "get_rotation_attribute",
+        "set_variant_model",
+    },
+    "VoxelBlockyTypeLibrary": {"get_types"},
+    "VoxelGeneratorNoise": {"noise", "get_noise", "set_noise"},
+    # `Curve` and the port's `ZN_Curve` are both taken.
+    "VoxelGeneratorNoise2D": {"noise", "get_noise", "set_noise", "curve", "get_curve", "set_curve"},
+    "VoxelInstanceLibrary": {
+        "_selected_item",
+        "_get_selected_item",
+        "_set_selected_item",
+        "add_item",
+        "get_item",
+        "remove_item",
+        "find_item_by_name",
+    },
     "VoxelInstanceLibraryItem": {"generator"},
-    "VoxelBlockyType": {"get_rotation_attribute"},
+    "VoxelInstanceLibraryMultiMeshItem": {"generator"},
+    "VoxelInstanceLibrarySceneItem": {"generator"},
     "VoxelLodTerrain": {
         "get_normalmap_generator_override",
         "set_normalmap_generator_override",
     },
+    "VoxelMesherBlocky": {"library"},
     "VoxelNode": {"generator", "mesher", "stream"},
+    "VoxelTerrain": {"generator", "mesher", "stream"},
 }
 
 
@@ -91,6 +126,18 @@ def git(*arguments: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        cwd=REPOSITORY,
+    )
+    return result.stdout
+
+
+def git_batch(objects: list[str]) -> bytes:
+    """The contents of git `objects`, in order, in one `git cat-file --batch`."""
+    result = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input=("\n".join(objects) + "\n").encode(),
+        check=True,
+        capture_output=True,
         cwd=REPOSITORY,
     )
     return result.stdout
@@ -156,6 +203,145 @@ def upstream_surface(root: ET.Element) -> dict[str, dict]:
     for constant in root.iter("constant"):
         surface["constants"][constant.attrib["name"]] = constant.attrib.get("value")
     return surface
+
+
+def upstream_ancestors(name: str, classes: dict[str, ET.Element]) -> list[str]:
+    """The module's own classes `name` inherits from, the root first."""
+    chain, current = [], name
+    while current in classes and current not in chain:
+        chain.append(current)
+        current = classes[current].attrib.get("inherits", "")
+    return chain[::-1]
+
+
+# Godot's `PropertyUsageFlags` and `PropertyHint` values.
+USAGE_STORAGE, USAGE_EDITOR = 1 << 1, 1 << 2
+HINT_ARRAY_TYPE, HINT_TYPE_STRING = 31, 23
+
+
+def expected_usage(upstream: str) -> tuple[bool, bool]:
+    """(saved, shown) of an upstream `PROPERTY_USAGE_*` expression."""
+    tokens = upstream.split("|")
+    # NO_EDITOR is STORAGE | INTERNAL: saved, and hidden from the inspector.
+    saved = "STORAGE" in tokens or "NO_EDITOR" in tokens or "DEFAULT" in tokens
+    shown = "EDITOR" in tokens or "DEFAULT" in tokens
+    return saved, shown
+
+
+def hints_agree(hint: str, hint_string: str, found: dict, upstream: str) -> str | None:
+    """Why a registered hint differs from upstream's, or None when they agree.
+
+    Godot 4.3+ types arrays as `TYPE_STRING "16:"` (an element's builtin type) or
+    `"24/17:Mesh"` (its class), which is what upstream's `ARRAY_TYPE` says.
+    """
+    have_hint, have_string = found["hint"], found["hint_string"]
+    if upstream == "ARRAY_TYPE":
+        tail = have_string.rsplit(":", 1)[-1]
+        agrees = have_hint in ("ARRAY_TYPE", "TYPE_STRING") and (
+            tail == hint_string or hint_string.isdigit() and have_string.startswith(hint_string + ":")
+        )
+        return None if agrees else f'{upstream} "{hint_string}"'
+    if found["type"].startswith("Packed") and have_hint == "TYPE_STRING":
+        return None
+    if have_hint == hint and have_string == hint_string:
+        return None
+    return f'{hint or "none"} "{hint_string}"'
+
+
+def compare_inspector_layout(
+    classes: dict[str, ET.Element], registered: dict, commit: str, only: list[str]
+) -> dict[str, int]:
+    """How the editor presents each property, against upstream's registration:
+    whether it is saved and shown, its order, its group and its hint."""
+    declared = upstream_properties(commit, git, git_batch)
+    report = {"compared": 0, "usage": 0, "order": 0, "groups": 0, "hints": 0, "generic": 0}
+    generic: dict[str, list[str]] = {}
+
+    def states(hint_string: str) -> list[str]:
+        return [part.strip() for part in hint_string.split(",") if part.strip()]
+
+    def statable(hint_string: str) -> bool:
+        """Whether the port can name upstream's classes as a hint. The module's
+        base classes have their concrete classes registered as siblings here, so
+        naming one would keep the editor from offering them; a class the port
+        lacks cannot be named either."""
+        for name in states(hint_string):
+            if name not in classes:
+                continue  # an engine class
+            derived = any(c.attrib.get("inherits") == name for c in classes.values())
+            if derived or name not in registered:
+                return False
+        return True
+
+    for name in sorted(classes):
+        if (only and name not in only) or name not in registered:
+            continue
+        found = registered[name]
+        if "property_order" not in found or "property_info" not in found:
+            continue  # a dump from before these were recorded
+        order, info = found["property_order"], found["property_info"]
+        expected: dict[str, dict] = {}
+        for ancestor in upstream_ancestors(name, classes):
+            for prop in declared.get(ancestor, {}).get("properties", []):
+                expected.setdefault(prop["name"], prop)
+        present = [n for n in order if n in expected]
+        lines: list[str] = []
+        for prop in expected.values():
+            found_info = info.get(prop["name"])
+            if found_info is None:
+                continue
+            report["compared"] += 1
+            want_saved, want_shown = expected_usage(prop.get("usage", "DEFAULT"))
+            have = int(found_info["usage"])
+            if (bool(have & USAGE_STORAGE), bool(have & USAGE_EDITOR)) != (want_saved, want_shown):
+                lines.append(
+                    f"  usage    {prop['name']}: upstream {'saved' if want_saved else 'unsaved'}"
+                    f" and {'shown' if want_shown else 'hidden'}, registered usage {have}"
+                )
+                report["usage"] += 1
+            why = hints_agree(
+                prop.get("hint", "NONE"), prop.get("hint_string", ""), found_info, prop.get("hint", "NONE")
+            )
+            if why:
+                untyped_array = (
+                    prop.get("hint") == "ARRAY_TYPE" and (name, prop["name"]) in UNTYPED_ARRAYS
+                )
+                if (prop.get("hint") in ("RESOURCE_TYPE", "ARRAY_TYPE") and not statable(
+                    prop.get("hint_string", "")
+                )) or untyped_array:
+                    generic.setdefault(prop.get("hint_string", ""), []).append(f"{name}.{prop['name']}")
+                    report["generic"] += 1
+                else:
+                    lines.append(f"  hint     {prop['name']}: upstream {why}")
+                    report["hints"] += 1
+        if present != [n for n in expected if n in present]:
+            lines.append(f"  order    {', '.join(n for n in expected if n in present)}")
+            report["order"] += 1
+        # A group reaches until the next one begins, on both sides.
+        port_groups, current = {}, None
+        for entry in order:
+            if info.get(entry, {}).get("type") == "Nil":
+                current = entry
+            else:
+                port_groups[entry] = current
+        upstream_groups, current = {}, None
+        for prop in expected.values():
+            current = prop.get("group", current)
+            upstream_groups[prop["name"]] = current
+        if [(n, port_groups[n]) for n in present] != [
+            (n, upstream_groups[n]) for n in present if n in upstream_groups
+        ]:
+            lines.append("  groups   differ from upstream's")
+            report["groups"] += 1
+        if lines:
+            print(f"{name} (inspector):")
+            print("\n".join(lines))
+    if generic:
+        print()
+        print("resource hints the port leaves generic, as the classes they name have siblings here:")
+        for hint_string, members in sorted(generic.items()):
+            print(f'  "{hint_string}": {", ".join(members)}')
+    return report
 
 
 def types_match(registered: str, upstream: str) -> bool:
@@ -304,11 +490,17 @@ def main() -> int:
                 lines.append(f"  property {member}: {member_type}")
                 missing["properties"] += 1
             elif not types_match(actual_properties[member], member_type):
-                lines.append(
-                    f"  proptype {member}: upstream {member_type}"
-                    f" vs registered {actual_properties[member]}"
+                untyped_array = (
+                    (name, member) in UNTYPED_ARRAYS
+                    and member_type.endswith("[]")
+                    and actual_properties[member] == "Array"
                 )
-                differing += differs(member)
+                if not untyped_array:
+                    lines.append(
+                        f"  proptype {member}: upstream {member_type}"
+                        f" vs registered {actual_properties[member]}"
+                    )
+                differing += differs(member) if not untyped_array else False
             # A missing property takes its accessors with it; they are only
             # worth a line when the property is there under other names.
             if member in actual_properties:
@@ -335,6 +527,21 @@ def main() -> int:
             print("\n".join(lines))
 
     print()
+    # How the editor presents the properties: only a dump that recorded it.
+    if any("property_order" in value for value in registered.values()):
+        layout = compare_inspector_layout(upstream, registered, commit, arguments.only)
+        print()
+        print(
+            f"inspector layout of {layout['compared']} upstream properties present: "
+            f"{layout['usage']} with another usage (saved, shown), "
+            f"{layout['order']} classes in another order, "
+            f"{layout['groups']} with other groups, "
+            f"{layout['hints']} with another hint, "
+            f"{layout['generic']} resource hints left generic"
+        )
+        if layout["usage"] or layout["order"] or layout["groups"] or layout["hints"]:
+            differing += 1
+    print()
     print(
         f"upstream {commit[:9]}: {len(upstream)} classes, {totals['methods']} methods, "
         f"{totals['properties']} properties, {totals['accessors']} property accessors, "
@@ -344,8 +551,8 @@ def main() -> int:
         f"missing: {missing['methods']} methods, {missing['properties']} properties, "
         f"{missing['accessors']} accessors of present properties, "
         f"{missing['signals']} signals, {missing['constants']} constants; "
-        f"{differing} declarations differ, {untypable} cannot match because"
-        " registered classes are siblings"
+        f"{differing} declarations differ, {untypable} take any Resource where"
+        " upstream names a base class (the registered ones are siblings) or an engine one"
     )
     return 1 if arguments.strict and (any(missing.values()) or differing) else 0
 

@@ -89,9 +89,55 @@ const CLASSES: Array[String] = [
 func _type_name(info: Dictionary) -> String:
 	if not String(info["class_name"]).is_empty():
 		return String(info["class_name"])
-	if int(info["type"]) == TYPE_ARRAY and int(info.get("hint", 0)) == PROPERTY_HINT_ARRAY_TYPE:
-		return "%s[]" % String(info["hint_string"])
+	if int(info["type"]) == TYPE_ARRAY:
+		var hint := int(info.get("hint", 0))
+		var hint_string := String(info.get("hint_string", ""))
+		if hint == PROPERTY_HINT_ARRAY_TYPE:
+			return "%s[]" % hint_string
+		# Godot 4.3+ types an array by its element: "16:" (a builtin, by number)
+		# or "24/17:Mesh" (an object, by class).
+		if hint == PROPERTY_HINT_TYPE_STRING and hint_string.contains(":"):
+			var last := hint_string.get_slice(":", hint_string.get_slice_count(":") - 1)
+			var first := hint_string.get_slice(":", 0)
+			if last != "":
+				return "%s[]" % last
+			if first.is_valid_int():
+				return "%s[]" % type_string(int(first))
 	return type_string(int(info["type"]))
+
+
+const HINT_NAMES := {
+	PROPERTY_HINT_NONE: "NONE",
+	PROPERTY_HINT_RANGE: "RANGE",
+	PROPERTY_HINT_ENUM: "ENUM",
+	PROPERTY_HINT_ENUM_SUGGESTION: "ENUM_SUGGESTION",
+	PROPERTY_HINT_EXP_EASING: "EXP_EASING",
+	PROPERTY_HINT_LINK: "LINK",
+	PROPERTY_HINT_FLAGS: "FLAGS",
+	PROPERTY_HINT_LAYERS_2D_RENDER: "LAYERS_2D_RENDER",
+	PROPERTY_HINT_LAYERS_2D_PHYSICS: "LAYERS_2D_PHYSICS",
+	PROPERTY_HINT_LAYERS_2D_NAVIGATION: "LAYERS_2D_NAVIGATION",
+	PROPERTY_HINT_LAYERS_3D_RENDER: "LAYERS_3D_RENDER",
+	PROPERTY_HINT_LAYERS_3D_PHYSICS: "LAYERS_3D_PHYSICS",
+	PROPERTY_HINT_LAYERS_3D_NAVIGATION: "LAYERS_3D_NAVIGATION",
+	PROPERTY_HINT_FILE: "FILE",
+	PROPERTY_HINT_DIR: "DIR",
+	PROPERTY_HINT_GLOBAL_FILE: "GLOBAL_FILE",
+	PROPERTY_HINT_GLOBAL_DIR: "GLOBAL_DIR",
+	PROPERTY_HINT_RESOURCE_TYPE: "RESOURCE_TYPE",
+	PROPERTY_HINT_MULTILINE_TEXT: "MULTILINE_TEXT",
+	PROPERTY_HINT_PLACEHOLDER_TEXT: "PLACEHOLDER_TEXT",
+	PROPERTY_HINT_COLOR_NO_ALPHA: "COLOR_NO_ALPHA",
+	PROPERTY_HINT_TYPE_STRING: "TYPE_STRING",
+	PROPERTY_HINT_NODE_PATH_VALID_TYPES: "NODE_PATH_VALID_TYPES",
+	PROPERTY_HINT_ARRAY_TYPE: "ARRAY_TYPE",
+	PROPERTY_HINT_DICTIONARY_TYPE: "DICTIONARY_TYPE",
+	PROPERTY_HINT_NODE_TYPE: "NODE_TYPE",
+}
+
+
+func _hint_name(hint: int) -> String:
+	return HINT_NAMES.get(hint, str(hint))
 
 
 func _init() -> void:
@@ -114,8 +160,20 @@ func _init() -> void:
 				"return": _type_name(method["return"]),
 			}
 		var properties: Dictionary = {}
+		# How the editor presents each property: class, hint, hint string and usage.
+		var property_info: Dictionary = {}
+		# JSON sorts dictionary keys: the registration order needs its own list.
+		var property_order: Array[String] = []
 		for prop in ClassDB.class_get_property_list(cls, true):
 			properties[prop["name"]] = _type_name(prop)
+			property_order.append(prop["name"])
+			property_info[prop["name"]] = {
+				"type": type_string(int(prop["type"])),
+				"class_name": String(prop["class_name"]),
+				"hint": _hint_name(int(prop.get("hint", 0))),
+				"hint_string": String(prop.get("hint_string", "")),
+				"usage": int(prop.get("usage", 0)),
+			}
 		var signals: Array = []
 		for sig in ClassDB.class_get_signal_list(cls, true):
 			signals.append(sig["name"])
@@ -125,6 +183,8 @@ func _init() -> void:
 		report[cls] = {
 			"methods": methods,
 			"properties": properties,
+			"property_info": property_info,
+			"property_order": property_order,
 			"signals": signals,
 			"constants": constants,
 		}

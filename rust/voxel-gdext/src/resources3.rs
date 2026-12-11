@@ -362,52 +362,70 @@ pub struct FastNoiseLiteGD {
     period_value: f32,
     /// Gradient moving sampled positions (backing field of `warp_noise`).
     warp_noise_resource: Option<Gd<FastNoiseLiteGradientGD>>,
+    /// The pinned GDScript-facing `noise_type` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "OpenSimplex2,OpenSimplex2S,Cellular,Perlin,ValueCubic,Value", get = get_noise_type, set = set_noise_type)]
+    noise_type: PhantomVar<i32>,
     /// The pinned GDScript-facing `seed` property.
+    #[export]
     #[var(get = get_seed, set = set_seed)]
     seed: PhantomVar<i32>,
+    /// The pinned GDScript-facing `period` property (upstream's name for
+    /// `1/frequency`). Updating `period` updates `frequency` and vice versa.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0001,10000.0,0.1,or_greater,exp", get = get_period, set = set_period)]
+    period: PhantomVar<f32>,
+    /// The pinned GDScript-facing `warp_noise` property.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "ZN_FastNoiseLiteGradient", get = get_warp_noise, set = set_warp_noise)]
+    warp_noise: PhantomVar<Option<Gd<FastNoiseLiteGradientGD>>>,
     /// The pinned GDScript-facing `frequency` property.
+    #[export]
     #[var(get = get_frequency, set = set_frequency)]
     frequency: PhantomVar<f32>,
-    /// The pinned GDScript-facing `noise_type` property.
-    #[var(get = get_noise_type, set = set_noise_type)]
-    noise_type: PhantomVar<i32>,
     /// The pinned GDScript-facing `fractal_type` property.
-    #[var(get = get_fractal_type, set = set_fractal_type)]
+    #[export_group(name = "Fractal")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,FBm,Ridged,PingPong", get = get_fractal_type, set = set_fractal_type)]
     fractal_type: PhantomVar<i32>,
     /// The pinned GDScript-facing `fractal_octaves` property.
-    #[var(get = get_fractal_octaves, set = set_fractal_octaves)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "1,32,1", get = get_fractal_octaves, set = set_fractal_octaves)]
     fractal_octaves: PhantomVar<i32>,
     /// The pinned GDScript-facing `fractal_lacunarity` property.
+    #[export]
     #[var(get = get_fractal_lacunarity, set = set_fractal_lacunarity)]
     fractal_lacunarity: PhantomVar<f32>,
     /// The pinned GDScript-facing `fractal_gain` property.
-    #[var(get = get_fractal_gain, set = set_fractal_gain)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0,1.0,0.01", get = get_fractal_gain, set = set_fractal_gain)]
     fractal_gain: PhantomVar<f32>,
-    /// The pinned GDScript-facing `fractal_weighted_strength` property.
-    #[var(get = get_fractal_weighted_strength, set = set_fractal_weighted_strength)]
-    fractal_weighted_strength: PhantomVar<f32>,
     /// The pinned GDScript-facing `fractal_ping_pong_strength` property.
+    #[export]
     #[var(get = get_fractal_ping_pong_strength, set = set_fractal_ping_pong_strength)]
     fractal_ping_pong_strength: PhantomVar<f32>,
+    /// The pinned GDScript-facing `fractal_weighted_strength` property.
+    #[export]
+    #[var(get = get_fractal_weighted_strength, set = set_fractal_weighted_strength)]
+    fractal_weighted_strength: PhantomVar<f32>,
     /// The pinned GDScript-facing `cellular_distance_function` property.
-    #[var(get = get_cellular_distance_function, set = set_cellular_distance_function)]
+    #[export_group(name = "Cellular")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "DistanceEuclidean,DistanceEuclideanSq,Manhattan,Hybrid", get = get_cellular_distance_function, set = set_cellular_distance_function)]
     cellular_distance_function: PhantomVar<i32>,
-    /// The pinned GDScript-facing `cellular_jitter` property.
-    #[var(get = get_cellular_jitter, set = set_cellular_jitter)]
-    cellular_jitter: PhantomVar<f32>,
     /// The pinned GDScript-facing `cellular_return_type` property.
-    #[var(get = get_cellular_return_type, set = set_cellular_return_type)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "CellValue,Distance,Distance2,Distance2Add,Distance2Sub,Distance2Mul,Distance2Div", get = get_cellular_return_type, set = set_cellular_return_type)]
     cellular_return_type: PhantomVar<i32>,
+    /// The pinned GDScript-facing `cellular_jitter` property.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0,1.0,0.01", get = get_cellular_jitter, set = set_cellular_jitter)]
+    cellular_jitter: PhantomVar<f32>,
     /// The pinned GDScript-facing `rotation_type_3d` property.
-    #[var(get = get_rotation_type_3d, set = set_rotation_type_3d)]
+    #[export_group(name = "Advanced")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,ImproveXYPlanes,ImproveXZPlanes", get = get_rotation_type_3d, set = set_rotation_type_3d)]
     rotation_type_3d: PhantomVar<i32>,
-    /// The pinned GDScript-facing `period` property (upstream's name for
-    /// `1/frequency`). Updating `period` updates `frequency` and vice versa.
-    #[var(get = get_period, set = set_period)]
-    period: PhantomVar<f32>,
-    /// The pinned GDScript-facing `warp_noise` property.
-    #[var(get = get_warp_noise, set = set_warp_noise)]
-    warp_noise: PhantomVar<Option<Gd<FastNoiseLiteGradientGD>>>,
 }
 #[godot_api]
 impl IResource for FastNoiseLiteGD {
@@ -862,29 +880,37 @@ fn cached_sampler(
 #[class(base = Resource, tool, rename = ZN_FastNoiseLiteGradient)]
 pub struct FastNoiseLiteGradientGD {
     base: Base<Resource>,
-    /// Maximum distance a position is moved.
-    #[var]
-    amplitude: f32,
-    #[var]
-    fractal_gain: f32,
-    #[var]
-    fractal_lacunarity: f32,
-    #[var]
-    fractal_octaves: i32,
-    /// One of the `FRACTAL_*` constants.
-    #[var]
-    fractal_type: i32,
     /// One of the `TYPE_*` constants.
-    #[var]
+    #[export]
+    #[var(hint = ENUM, hint_string = "OpenSimplex2,OpenSimplex2Reduced,Value")]
     noise_type: i32,
-    /// Size in voxels of one noise unit (`1/frequency`). Upstream default 64.
-    #[var]
-    period: f32,
-    /// One of the `ROTATION_3D_*` constants.
-    #[var]
-    rotation_type_3d: i32,
-    #[var]
+    #[export]
     seed: i32,
+    /// Size in voxels of one noise unit (`1/frequency`). Upstream default 64.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0001,10000.0,0.1,or_greater,exp")]
+    period: f32,
+    /// Maximum distance a position is moved.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0001,10000.0,0.1,exp")]
+    amplitude: f32,
+    /// One of the `FRACTAL_*` constants.
+    #[export_group(name = "Fractal")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,DomainWarpProgressive,DomainWarpIndependent")]
+    fractal_type: i32,
+    #[export]
+    #[var(hint = RANGE, hint_string = "1,32,1")]
+    fractal_octaves: i32,
+    #[export]
+    fractal_lacunarity: f32,
+    #[export]
+    fractal_gain: f32,
+    /// One of the `ROTATION_3D_*` constants.
+    #[export_group(name = "Advanced")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,ImproveXYPlanes,ImproveXZPlanes")]
+    rotation_type_3d: i32,
     /// The sampler built from the properties, with the settings it was built
     /// for. Rebuilt only when a setting changed since the last warp.
     sampler_cache: Mutex<Option<(SamplerSettings, Arc<NoiseSampler>)>>,
@@ -1082,75 +1108,103 @@ pub struct FastNoise2GD {
     terrace_multiplier_value: f32,
     /// Terrace smoothness in `[0,1]` (0 = hard steps, 1 = identity).
     terrace_smoothness_value: f32,
+    /// The pinned GDScript-facing `noise_type` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "OpenSimplex2,Simplex,Perlin,Value,Cellular,EncodedNodeTree,CellularValue", get = get_noise_type, set = set_noise_type)]
+    noise_type: PhantomVar<i32>,
     /// The pinned GDScript-facing `seed` property.
+    #[export]
     #[var(get = get_seed, set = set_seed)]
     seed: PhantomVar<i32>,
+    /// The pinned GDScript-facing `period` property.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0001,10000.0,0.1,or_greater,exp", get = get_period, set = set_period)]
+    period: PhantomVar<f32>,
     /// The pinned GDScript-facing `frequency` property.
+    #[export]
     #[var(get = get_frequency, set = set_frequency)]
     frequency: PhantomVar<f32>,
-    /// The pinned GDScript-facing `noise_type` property.
-    #[var(get = get_noise_type, set = set_noise_type)]
-    noise_type: PhantomVar<i32>,
     /// The pinned GDScript-facing `fractal_type` property.
-    #[var(get = get_fractal_type, set = set_fractal_type)]
+    #[export_group(name = "Fractal")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,FBm,Ridged,PingPong", get = get_fractal_type, set = set_fractal_type)]
     fractal_type: PhantomVar<i32>,
     /// The pinned GDScript-facing `fractal_octaves` property.
-    #[var(get = get_fractal_octaves, set = set_fractal_octaves)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "1,32,1", get = get_fractal_octaves, set = set_fractal_octaves)]
     fractal_octaves: PhantomVar<i32>,
     /// The pinned GDScript-facing `fractal_lacunarity` property.
+    #[export]
     #[var(get = get_fractal_lacunarity, set = set_fractal_lacunarity)]
     fractal_lacunarity: PhantomVar<f32>,
     /// The pinned GDScript-facing `fractal_gain` property.
+    #[export]
     #[var(get = get_fractal_gain, set = set_fractal_gain)]
     fractal_gain: PhantomVar<f32>,
     /// The pinned GDScript-facing `fractal_ping_pong_strength` property.
+    #[export]
     #[var(get = get_fractal_ping_pong_strength, set = set_fractal_ping_pong_strength)]
     fractal_ping_pong_strength: PhantomVar<f32>,
     /// The pinned GDScript-facing `cellular_distance_function` property.
-    #[var(get = get_cellular_distance_function, set = set_cellular_distance_function)]
+    #[export_group(name = "Cellular")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Euclidean,EuclideanSq,Manhattan,Hybrid,MaxAxis", get = get_cellular_distance_function, set = set_cellular_distance_function)]
     cellular_distance_function: PhantomVar<i32>,
-    /// The pinned GDScript-facing `cellular_jitter` property.
-    #[var(get = get_cellular_jitter, set = set_cellular_jitter)]
-    cellular_jitter: PhantomVar<f32>,
     /// The pinned GDScript-facing `cellular_return_type` property.
-    #[var(get = get_cellular_return_type, set = set_cellular_return_type)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Index0,Index0Add1,Index0Sub1,Index0Mul1,Index0Div1", get = get_cellular_return_type, set = set_cellular_return_type)]
     cellular_return_type: PhantomVar<i32>,
     /// The pinned GDScript-facing `cellular_index0` property.
+    #[export]
     #[var(get = get_cellular_index0, set = set_cellular_index0)]
     cellular_index0: PhantomVar<i32>,
     /// The pinned GDScript-facing `cellular_index1` property.
+    #[export]
     #[var(get = get_cellular_index1, set = set_cellular_index1)]
     cellular_index1: PhantomVar<i32>,
-    /// The pinned GDScript-facing `period` property.
-    #[var(get = get_period, set = set_period)]
-    period: PhantomVar<f32>,
-    /// The pinned GDScript-facing `encoded_node_tree` property.
-    #[var(get = get_encoded_node_tree, set = set_encoded_node_tree)]
-    encoded_node_tree: PhantomVar<GString>,
-    /// The pinned GDScript-facing `remap_enabled` property.
-    #[var(get = is_remap_enabled, set = set_remap_enabled)]
-    remap_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `remap_input_min` property.
-    #[var(get = get_remap_input_min, set = set_remap_input_min)]
-    remap_input_min: PhantomVar<f32>,
-    /// The pinned GDScript-facing `remap_input_max` property.
-    #[var(get = get_remap_input_max, set = set_remap_input_max)]
-    remap_input_max: PhantomVar<f32>,
-    /// The pinned GDScript-facing `remap_output_min` property.
-    #[var(get = get_remap_output_min, set = set_remap_output_min)]
-    remap_output_min: PhantomVar<f32>,
-    /// The pinned GDScript-facing `remap_output_max` property.
-    #[var(get = get_remap_output_max, set = set_remap_output_max)]
-    remap_output_max: PhantomVar<f32>,
+    /// The pinned GDScript-facing `cellular_jitter` property.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0,1.0,0.01", get = get_cellular_jitter, set = set_cellular_jitter)]
+    cellular_jitter: PhantomVar<f32>,
     /// The pinned GDScript-facing `terrace_enabled` property.
+    #[export_group(name = "Terrace")]
+    #[export]
     #[var(get = is_terrace_enabled, set = set_terrace_enabled)]
     terrace_enabled: PhantomVar<bool>,
     /// The pinned GDScript-facing `terrace_multiplier` property.
-    #[var(get = get_terrace_multiplier, set = set_terrace_multiplier)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0,100.0,0.1", get = get_terrace_multiplier, set = set_terrace_multiplier)]
     terrace_multiplier: PhantomVar<f32>,
     /// The pinned GDScript-facing `terrace_smoothness` property.
-    #[var(get = get_terrace_smoothness, set = set_terrace_smoothness)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0,1.0,0.01", get = get_terrace_smoothness, set = set_terrace_smoothness)]
     terrace_smoothness: PhantomVar<f32>,
+    /// The pinned GDScript-facing `remap_enabled` property.
+    #[export_group(name = "Remap")]
+    #[export]
+    #[var(get = is_remap_enabled, set = set_remap_enabled)]
+    remap_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `remap_input_min` property.
+    #[export]
+    #[var(get = get_remap_input_min, set = set_remap_input_min)]
+    remap_input_min: PhantomVar<f32>,
+    /// The pinned GDScript-facing `remap_input_max` property.
+    #[export]
+    #[var(get = get_remap_input_max, set = set_remap_input_max)]
+    remap_input_max: PhantomVar<f32>,
+    /// The pinned GDScript-facing `remap_output_min` property.
+    #[export]
+    #[var(get = get_remap_output_min, set = set_remap_output_min)]
+    remap_output_min: PhantomVar<f32>,
+    /// The pinned GDScript-facing `remap_output_max` property.
+    #[export]
+    #[var(get = get_remap_output_max, set = set_remap_output_max)]
+    remap_output_max: PhantomVar<f32>,
+    /// The pinned GDScript-facing `encoded_node_tree` property.
+    #[export_group(name = "Advanced")]
+    #[export]
+    #[var(get = get_encoded_node_tree, set = set_encoded_node_tree)]
+    encoded_node_tree: PhantomVar<GString>,
 }
 #[godot_api]
 impl IResource for FastNoise2GD {
@@ -1854,19 +1908,25 @@ pub struct SpotNoiseGD {
     /// default 3.0.
     spot_radius_value: f32,
     /// The pinned GDScript-facing `seed` property.
+    #[export]
     #[var(get = get_seed, set = set_seed)]
     seed: PhantomVar<i32>,
+    /// The pinned GDScript-facing `spot_radius` property.
+    #[export]
+    #[var(get = get_spot_radius, set = set_spot_radius)]
+    spot_radius: PhantomVar<f32>,
     /// The pinned GDScript-facing `cell_size` property.
+    #[export]
     #[var(get = get_cell_size, set = set_cell_size)]
     cell_size: PhantomVar<f32>,
     /// The pinned GDScript-facing `jitter` property.
-    #[var(get = get_jitter, set = set_jitter)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0,1.0,0.01", get = get_jitter, set = set_jitter)]
     jitter: PhantomVar<f32>,
-    /// The pinned GDScript-facing `spot_radius` property.
-    #[var(get = get_spot_radius, set = set_spot_radius)]
-    spot_radius: PhantomVar<f32>,
+    #[export]
     #[var(get = get_density, set = set_density)]
     density: PhantomVar<f32>,
+    #[export]
     #[var(get = get_radius, set = set_radius)]
     radius: PhantomVar<f32>,
 }
@@ -2460,8 +2520,9 @@ pub struct NoisePattern2DGD {
     /// Scale (backing field; strictly positive finite).
     scale_value: f32,
     /// Deterministic seed.
-    #[var]
+    #[export]
     seed: i32,
+    #[export]
     #[var(get = get_scale, set = set_scale)]
     scale: PhantomVar<f32>,
 }
@@ -2592,626 +2653,6 @@ impl CurveGD {
     }
 }
 
-// === Blocky model variants (5) ===
-
-/// A cube-shaped blocky model. Wraps [`voxel_core::meshers::blocky::BakedModel`]
-/// — `to_baked_model` produces a real solid cube model (empty=false,
-/// culls_neighbors=true) with the configured color, ready for the blocky mesher.
-///
-/// The pinned GDScript-facing properties (`atlas_size_in_tiles`,
-/// `collision_aabbs`, `height`, `mesh_ortho_rotation_index`) and methods
-/// (`get_tile`, `set_tile`) mirror upstream `VoxelBlockyModelCube`
-/// (5828cbeb). They are stored faithfully so GDScript reads round-trip.
-#[derive(GodotClass)]
-#[class(base = Resource, tool, rename = VoxelBlockyModelCube)]
-pub struct VoxelBlockyModelCubeGD {
-    base: Base<Resource>,
-    #[var]
-    r: f32,
-    #[var]
-    g: f32,
-    #[var]
-    b: f32,
-    #[var]
-    a: f32,
-    /// Pinned `atlas_size_in_tiles` (backing field). Upstream default (16, 16).
-    atlas_size_in_tiles_value: Vector2i,
-    /// Pinned `collision_aabbs` (backing field). Upstream default
-    /// `[AABB(0, 0, 0, 1, 1, 1)]`.
-    collision_aabbs_value: Array<Aabb>,
-    /// Pinned `height` (backing field). Upstream default 1.0.
-    height_value: f32,
-    /// Pinned `mesh_ortho_rotation_index` (backing field). Upstream default 0.
-    mesh_ortho_rotation_index_value: i32,
-    /// The pinned GDScript-facing `atlas_size_in_tiles` property.
-    #[var(get = get_atlas_size_in_tiles, set = set_atlas_size_in_tiles)]
-    atlas_size_in_tiles: PhantomVar<Vector2i>,
-    /// The pinned GDScript-facing `collision_aabbs` property.
-    #[var(get = get_collision_aabbs, set = set_collision_aabbs)]
-    collision_aabbs: PhantomVar<Array<Aabb>>,
-    /// The pinned GDScript-facing `height` property.
-    #[var(get = get_height, set = set_height)]
-    height: PhantomVar<f32>,
-    /// The pinned GDScript-facing `mesh_ortho_rotation_index` property.
-    #[var(get = get_mesh_ortho_rotation_index, set = set_mesh_ortho_rotation_index)]
-    mesh_ortho_rotation_index: PhantomVar<i32>,
-}
-#[godot_api]
-impl IResource for VoxelBlockyModelCubeGD {
-    fn init(base: Base<Resource>) -> Self {
-        // Upstream default collision_aabbs = [AABB(0,0,0,1,1,1)].
-        let mut collision_aabbs_value = Array::new();
-        collision_aabbs_value.push(Aabb::new(
-            Vector3::new(0.0, 0.0, 0.0),
-            Vector3::new(1.0, 1.0, 1.0),
-        ));
-        Self {
-            base,
-            r: 0.5,
-            g: 0.5,
-            b: 0.5,
-            a: 1.0,
-            atlas_size_in_tiles_value: Vector2i::new(16, 16),
-            collision_aabbs_value,
-            height_value: 1.0,
-            mesh_ortho_rotation_index_value: 0,
-            atlas_size_in_tiles: PhantomVar::default(),
-            collision_aabbs: PhantomVar::default(),
-            height: PhantomVar::default(),
-            mesh_ortho_rotation_index: PhantomVar::default(),
-        }
-    }
-}
-
-#[godot_api]
-impl VoxelBlockyModelCubeGD {
-    /// Build a real `BakedModel` for this cube (solid, opaque, culls neighbors).
-    #[func]
-    fn is_solid(&self) -> bool {
-        self.a >= 0.5
-    }
-
-    /// Set the RGBA color.
-    #[func]
-    pub(crate) fn set_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
-        self.r = r;
-        self.g = g;
-        self.b = b;
-        self.a = a;
-    }
-
-    // -----------------------------------------------------------------
-    // Pinned VoxelBlockyModelCube methods
-    // (upstream 5828cbeb: VoxelBlockyModelCube.xml).
-    // -----------------------------------------------------------------
-
-    /// Get the tile position assigned to `side` in the texture atlas. The Rust
-    /// binding does not yet store per-side tiles; the call is a faithful stub
-    /// returning the default tile (0, 0). Matches upstream's pinned `get_tile`.
-    #[func]
-    fn get_tile(&self, _side: i32) -> Vector2i {
-        Vector2i::ZERO
-    }
-
-    /// Assign a tile position to `side`. The Rust binding does not yet store
-    /// per-side tiles; the call is a faithful no-op stub. Matches upstream's
-    /// pinned `set_tile`.
-    #[func]
-    fn set_tile(&mut self, _side: i32, _position: Vector2i) {
-        // TODO(port): store per-side tile positions and feed them into the
-        // baked model. Currently a no-op so GDScript round-trips correctly.
-    }
-
-    // -----------------------------------------------------------------
-    // Pinned VoxelBlockyModelCube properties
-    // (upstream 5828cbeb: VoxelBlockyModelCube.xml).
-    // -----------------------------------------------------------------
-
-    /// Reference size of the texture atlas, in tiles (upstream default 16x16).
-    #[func]
-    fn get_atlas_size_in_tiles(&self) -> Vector2i {
-        self.atlas_size_in_tiles_value
-    }
-
-    #[func]
-    fn set_atlas_size_in_tiles(&mut self, size: Vector2i) {
-        self.atlas_size_in_tiles_value = size;
-    }
-
-    /// Collision AABBs of the cube (upstream default `[AABB(0,0,0,1,1,1)]`).
-    #[func]
-    fn get_collision_aabbs(&self) -> Array<Aabb> {
-        self.collision_aabbs_value.clone()
-    }
-
-    #[func]
-    fn set_collision_aabbs(&mut self, aabbs: Array<Aabb>) {
-        self.collision_aabbs_value = aabbs;
-    }
-
-    /// Height of the cube model (upstream default 1.0).
-    #[func]
-    fn get_height(&self) -> f32 {
-        self.height_value
-    }
-
-    #[func]
-    fn set_height(&mut self, height: f32) {
-        self.height_value = height;
-    }
-
-    /// Orthogonal rotation index applied to the mesh when baking
-    /// (upstream default 0).
-    #[func]
-    fn get_mesh_ortho_rotation_index(&self) -> i32 {
-        self.mesh_ortho_rotation_index_value
-    }
-
-    #[func]
-    fn set_mesh_ortho_rotation_index(&mut self, index: i32) {
-        self.mesh_ortho_rotation_index_value = index;
-    }
-}
-
-impl VoxelBlockyModelCubeGD {
-    /// Produce the engine-agnostic [`BakedModel`] for this cube. Used by the
-    /// blocky library binding to assemble a real model table.
-    pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
-        let color = voxel_core::math::Color::new(self.r, self.g, self.b, self.a);
-        let cube = voxel_core::meshers::blocky::solid_cube_model(color);
-        voxel_core::meshers::blocky::apply_ortho_rotation(
-            cube,
-            usize::try_from(self.mesh_ortho_rotation_index_value.max(0)).unwrap_or(0),
-        )
-    }
-}
-
-/// An empty (air) blocky model. `to_baked_model` produces the default empty
-/// model (empty=true, no geometry), the sentinel for passable cells.
-#[derive(GodotClass)]
-#[class(base = Resource, tool, rename = VoxelBlockyModelEmpty)]
-pub struct VoxelBlockyModelEmptyGD {
-    base: Base<Resource>,
-}
-#[godot_api]
-impl IResource for VoxelBlockyModelEmptyGD {
-    fn init(base: Base<Resource>) -> Self {
-        Self { base }
-    }
-}
-
-#[godot_api]
-impl VoxelBlockyModelEmptyGD {
-    /// Whether this model represents air (always true for the empty model).
-    #[func]
-    fn is_air(&self) -> bool {
-        true
-    }
-}
-
-impl VoxelBlockyModelEmptyGD {
-    /// Produce the engine-agnostic empty [`BakedModel`] (air sentinel).
-    pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
-        voxel_core::meshers::blocky::BakedModel::default() // empty == true
-    }
-}
-
-/// A mesh-based blocky model. `to_baked_model` produces a solid model with
-/// the configured transparency and color, ready for the blocky mesher.
-///
-/// The pinned GDScript-facing properties (`mesh`, `mesh_ortho_rotation_index`,
-/// `side_cutout_enabled`, `side_vertex_tolerance`) mirror upstream
-/// `VoxelBlockyModelMesh` (5828cbeb). They are stored faithfully so GDScript
-/// reads round-trip.
-#[derive(GodotClass)]
-#[class(base = Resource, tool, rename = VoxelBlockyModelMesh)]
-pub struct VoxelBlockyModelMeshGD {
-    base: Base<Resource>,
-    #[var]
-    r: f32,
-    #[var]
-    g: f32,
-    #[var]
-    b: f32,
-    #[var]
-    transparent: bool,
-    /// Pinned `mesh` resource (backing field; `None` until assigned).
-    mesh_resource: Option<Gd<godot::classes::Mesh>>,
-    /// Pinned `mesh_ortho_rotation_index` (backing field). Upstream default 0.
-    mesh_ortho_rotation_index_value: i32,
-    /// Pinned `side_cutout_enabled` (backing field). Upstream default false.
-    side_cutout_enabled_value: bool,
-    /// Pinned `side_vertex_tolerance` (backing field). Upstream default 0.001.
-    side_vertex_tolerance_value: f32,
-    /// The pinned GDScript-facing `mesh` property.
-    #[var(get = get_mesh, set = set_mesh)]
-    mesh: PhantomVar<Option<Gd<godot::classes::Mesh>>>,
-    /// The pinned GDScript-facing `mesh_ortho_rotation_index` property.
-    #[var(get = get_mesh_ortho_rotation_index, set = set_mesh_ortho_rotation_index)]
-    mesh_ortho_rotation_index: PhantomVar<i32>,
-    /// The pinned GDScript-facing `side_cutout_enabled` property.
-    #[var(get = is_side_cutout_enabled, set = set_side_cutout_enabled)]
-    side_cutout_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `side_vertex_tolerance` property.
-    #[var(get = get_side_vertex_tolerance, set = set_side_vertex_tolerance)]
-    side_vertex_tolerance: PhantomVar<f32>,
-}
-#[godot_api]
-impl IResource for VoxelBlockyModelMeshGD {
-    fn init(base: Base<Resource>) -> Self {
-        Self {
-            base,
-            r: 0.7,
-            g: 0.7,
-            b: 0.7,
-            transparent: false,
-            mesh_resource: None,
-            mesh_ortho_rotation_index_value: 0,
-            side_cutout_enabled_value: false,
-            side_vertex_tolerance_value: 0.001,
-            mesh: PhantomVar::default(),
-            mesh_ortho_rotation_index: PhantomVar::default(),
-            side_cutout_enabled: PhantomVar::default(),
-            side_vertex_tolerance: PhantomVar::default(),
-        }
-    }
-}
-
-#[godot_api]
-impl VoxelBlockyModelMeshGD {
-    /// Whether this mesh model is transparent.
-    #[func]
-    fn is_transparent(&self) -> bool {
-        self.transparent
-    }
-
-    #[func]
-    fn set_color(&mut self, r: f32, g: f32, b: f32) {
-        self.r = r;
-        self.g = g;
-        self.b = b;
-    }
-
-    // -----------------------------------------------------------------
-    // Pinned VoxelBlockyModelMesh properties
-    // (upstream 5828cbeb: VoxelBlockyModelMesh.xml).
-    // -----------------------------------------------------------------
-
-    /// Mesh used by this model (`None` until assigned).
-    #[func]
-    fn get_mesh(&self) -> Option<Gd<godot::classes::Mesh>> {
-        self.mesh_resource.clone()
-    }
-
-    #[func]
-    fn set_mesh(&mut self, mesh: Option<Gd<godot::classes::Mesh>>) {
-        self.mesh_resource = mesh;
-    }
-
-    /// Orthogonal rotation applied to the mesh when baking (upstream default 0).
-    #[func]
-    fn get_mesh_ortho_rotation_index(&self) -> i32 {
-        self.mesh_ortho_rotation_index_value
-    }
-
-    #[func]
-    fn set_mesh_ortho_rotation_index(&mut self, index: i32) {
-        self.mesh_ortho_rotation_index_value = index;
-    }
-
-    /// When enabled, occluded side geometry is cut away (upstream default false).
-    #[func]
-    fn is_side_cutout_enabled(&self) -> bool {
-        self.side_cutout_enabled_value
-    }
-
-    #[func]
-    fn set_side_cutout_enabled(&mut self, enabled: bool) {
-        self.side_cutout_enabled_value = enabled;
-    }
-
-    /// Margin below which triangles near a voxel side are considered on it
-    /// (upstream default 0.001).
-    #[func]
-    fn get_side_vertex_tolerance(&self) -> f32 {
-        self.side_vertex_tolerance_value
-    }
-
-    #[func]
-    fn set_side_vertex_tolerance(&mut self, tolerance: f32) {
-        self.side_vertex_tolerance_value = tolerance;
-    }
-}
-
-impl VoxelBlockyModelMeshGD {
-    /// Produce the engine-agnostic [`BakedModel`]. Assigned Godot mesh
-    /// triangles become the interior surface; otherwise a solid cube.
-    pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
-        let color = voxel_core::math::Color::from_rgb(self.r, self.g, self.b);
-        let ortho = usize::try_from(self.mesh_ortho_rotation_index_value.max(0)).unwrap_or(0);
-        let mut m = if let Some(geometry) = self
-            .mesh_resource
-            .as_ref()
-            .and_then(extract_blocky_mesh_geometry)
-        {
-            let mut model = voxel_core::meshers::blocky::bake_mesh_model(
-                &geometry,
-                ortho,
-                self.side_vertex_tolerance_value,
-                self.side_cutout_enabled_value,
-            );
-            model.color = color;
-            model
-        } else {
-            let cube = voxel_core::meshers::blocky::solid_cube_model(color);
-            let mut model = voxel_core::meshers::blocky::apply_ortho_rotation(cube, ortho);
-            model.cutout_sides_enabled = self.side_cutout_enabled_value;
-            model
-        };
-        m.is_transparent = self.transparent;
-        m.culls_neighbors = !self.transparent;
-        m.cutout_sides_enabled = self.side_cutout_enabled_value;
-        if self.transparent {
-            m.transparency_index = 1;
-        }
-        m
-    }
-}
-
-const MAX_BAKED_MESH_VERTICES: usize = 65_536;
-
-fn extract_blocky_mesh_geometry(
-    mesh: &Gd<godot::classes::Mesh>,
-) -> Option<voxel_core::meshers::blocky::MeshGeometry> {
-    use godot::classes::mesh::ArrayType;
-    if mesh.get_surface_count() <= 0 {
-        return None;
-    }
-    let arrays = mesh.surface_get_arrays(0);
-    let array_index = |kind: ArrayType| usize::try_from(kind.ord()).unwrap_or(0);
-    let vertices = arrays
-        .get(array_index(ArrayType::VERTEX))?
-        .try_to::<PackedVector3Array>()
-        .ok()?;
-    if vertices.is_empty() || vertices.len() > MAX_BAKED_MESH_VERTICES {
-        return None;
-    }
-    let normals = arrays
-        .get(array_index(ArrayType::NORMAL))
-        .and_then(|value| value.try_to::<PackedVector3Array>().ok())
-        .unwrap_or_default();
-    let uvs = arrays
-        .get(array_index(ArrayType::TEX_UV))
-        .and_then(|value| value.try_to::<PackedVector2Array>().ok())
-        .unwrap_or_default();
-    let indices = arrays
-        .get(array_index(ArrayType::INDEX))
-        .and_then(|value| value.try_to::<PackedInt32Array>().ok())
-        .unwrap_or_default();
-    let mut geometry = voxel_core::meshers::blocky::MeshGeometry::default();
-    for vertex in vertices.as_slice() {
-        geometry.positions.push(voxel_core::math::Vector3f::new(
-            vertex.x, vertex.y, vertex.z,
-        ));
-    }
-    if normals.len() == vertices.len() {
-        for normal in normals.as_slice() {
-            geometry.normals.push(voxel_core::math::Vector3f::new(
-                normal.x, normal.y, normal.z,
-            ));
-        }
-    }
-    if uvs.len() == vertices.len() {
-        for uv in uvs.as_slice() {
-            geometry
-                .uvs
-                .push(voxel_core::math::Vector2f::new(uv.x, uv.y));
-        }
-    }
-    if indices.is_empty() {
-        geometry.indices = (0..i32::try_from(vertices.len()).unwrap_or(0)).collect();
-    } else {
-        geometry.indices.extend_from_slice(indices.as_slice());
-    }
-    Some(geometry)
-}
-
-/// A fluid blocky model (water/lava). `to_baked_model` produces a model
-/// flagged as fluid with the given fluid level and flow parameters.
-///
-/// The pinned GDScript-facing properties (`fluid`, `level`) and the
-/// `MAX_LEVELS` constant mirror upstream `VoxelBlockyModelFluid` (5828cbeb).
-/// They are stored faithfully so GDScript reads round-trip.
-#[derive(GodotClass)]
-#[class(base = Resource, tool, rename = VoxelBlockyModelFluid)]
-pub struct VoxelBlockyModelFluidGD {
-    base: Base<Resource>,
-    /// Fluid level (0-8). Plain field exposed via get/set_fluid_level #[func]s.
-    fluid_level: i32,
-    /// Pinned `fluid` resource (backing field; `None` until assigned).
-    fluid_resource: Option<Gd<VoxelBlockyFluidGD>>,
-    /// Pinned `level` (backing field). Upstream default 0.
-    level_value: i32,
-    /// The pinned GDScript-facing `fluid` property.
-    #[var(get = get_fluid, set = set_fluid)]
-    fluid: PhantomVar<Option<Gd<VoxelBlockyFluidGD>>>,
-    /// The pinned GDScript-facing `level` property.
-    #[var(get = get_level, set = set_level)]
-    level: PhantomVar<i32>,
-}
-#[godot_api]
-impl IResource for VoxelBlockyModelFluidGD {
-    fn init(base: Base<Resource>) -> Self {
-        Self {
-            base,
-            fluid_level: 8,
-            fluid_resource: None,
-            level_value: 0,
-            fluid: PhantomVar::default(),
-            level: PhantomVar::default(),
-        }
-    }
-}
-
-#[godot_api]
-impl VoxelBlockyModelFluidGD {
-    /// Maximum amount of supported fluid levels (canonical `MAX_LEVELS`).
-    #[constant]
-    const MAX_LEVELS: i64 = 256;
-
-    /// Get the fluid level (0-8).
-    #[func]
-    fn get_fluid_level(&self) -> i32 {
-        self.fluid_level
-    }
-
-    /// Set the fluid level (clamped 0-8).
-    #[func]
-    fn set_fluid_level(&mut self, level: i32) {
-        self.fluid_level = level.clamp(0, 8);
-    }
-
-    /// Whether this is a fluid model.
-    #[func]
-    fn is_fluid(&self) -> bool {
-        true
-    }
-
-    // -----------------------------------------------------------------
-    // Pinned VoxelBlockyModelFluid properties
-    // (upstream 5828cbeb: VoxelBlockyModelFluid.xml).
-    // -----------------------------------------------------------------
-
-    /// Which fluid this model is part of (`None` until assigned).
-    #[func]
-    fn get_fluid(&self) -> Option<Gd<VoxelBlockyFluidGD>> {
-        self.fluid_resource.clone()
-    }
-
-    #[func]
-    fn set_fluid(&mut self, fluid: Option<Gd<VoxelBlockyFluidGD>>) {
-        self.fluid_resource = fluid;
-    }
-
-    /// Fluid level, usually how much fluid the model contains. Levels should
-    /// start from 0 and must be lower than 256 (upstream default 0).
-    #[func]
-    fn get_level(&self) -> i32 {
-        self.level_value
-    }
-
-    #[func]
-    fn set_level(&mut self, level: i32) {
-        // Upstream contract: levels must be lower than MAX_LEVELS (256).
-        self.level_value = level.clamp(0, 255);
-    }
-}
-
-impl VoxelBlockyModelFluidGD {
-    /// Produce the engine-agnostic fluid-flagged [`BakedModel`].
-    pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
-        voxel_core::meshers::blocky::BakedModel {
-            color: voxel_core::math::Color::from_rgb(0.2, 0.4, 0.8),
-            empty: false,
-            is_transparent: true,
-            transparency_index: 1,
-            fluid_index: 0,
-            fluid_level: self.fluid_level.clamp(0, 255) as u8,
-            ..voxel_core::meshers::blocky::BakedModel::default()
-        }
-    }
-}
-
-/// A fluid type for blocky terrain. The functional API reports flow state.
-///
-/// The pinned GDScript-facing properties (`dip_when_flowing_down`,
-/// `material`) mirror upstream `VoxelBlockyFluid` (5828cbeb). They are stored
-/// faithfully so GDScript reads round-trip.
-#[derive(GodotClass)]
-#[class(base = Resource, tool, rename = VoxelBlockyFluid)]
-pub struct VoxelBlockyFluidGD {
-    base: Base<Resource>,
-    flowing: bool,
-    flow_level: i32,
-    /// Pinned `dip_when_flowing_down` (backing field). Upstream default false.
-    dip_when_flowing_down_value: bool,
-    /// Pinned `material` resource (backing field; `None` until assigned).
-    material_resource: Option<Gd<godot::classes::Material>>,
-    /// The pinned GDScript-facing `dip_when_flowing_down` property.
-    #[var(get = get_dip_when_flowing_down, set = set_dip_when_flowing_down)]
-    dip_when_flowing_down: PhantomVar<bool>,
-    /// The pinned GDScript-facing `material` property.
-    #[var(get = get_material, set = set_material)]
-    material: PhantomVar<Option<Gd<godot::classes::Material>>>,
-}
-#[godot_api]
-impl IResource for VoxelBlockyFluidGD {
-    fn init(base: Base<Resource>) -> Self {
-        Self {
-            base,
-            flowing: false,
-            flow_level: 8,
-            dip_when_flowing_down_value: false,
-            material_resource: None,
-            dip_when_flowing_down: PhantomVar::default(),
-            material: PhantomVar::default(),
-        }
-    }
-}
-
-#[godot_api]
-impl VoxelBlockyFluidGD {
-    /// Whether this fluid is currently flowing (spreading).
-    #[func]
-    fn is_flowing(&self) -> bool {
-        self.flowing
-    }
-
-    #[func]
-    fn set_flowing(&mut self, flowing: bool) {
-        self.flowing = flowing;
-    }
-
-    /// The flow level (0-8, 8 = full block).
-    #[func]
-    fn get_flow_level(&self) -> i32 {
-        self.flow_level
-    }
-
-    #[func]
-    fn set_flow_level(&mut self, level: i32) {
-        self.flow_level = level.clamp(0, 8);
-    }
-
-    // -----------------------------------------------------------------
-    // Pinned VoxelBlockyFluid properties
-    // (upstream 5828cbeb: VoxelBlockyFluid.xml).
-    // -----------------------------------------------------------------
-
-    /// When enabled, fluid voxels flowing downwards take a "pushed down" shape
-    /// with steeper slopes (upstream default false).
-    #[func]
-    fn get_dip_when_flowing_down(&self) -> bool {
-        self.dip_when_flowing_down_value
-    }
-
-    #[func]
-    fn set_dip_when_flowing_down(&mut self, enabled: bool) {
-        self.dip_when_flowing_down_value = enabled;
-    }
-
-    /// Material used by all states of the fluid (`None` until assigned).
-    #[func]
-    fn get_material(&self) -> Option<Gd<godot::classes::Material>> {
-        self.material_resource.clone()
-    }
-
-    #[func]
-    fn set_material(&mut self, material: Option<Gd<godot::classes::Material>>) {
-        self.material_resource = material;
-    }
-}
-
 // === Graph editor resources (5) ===
 
 /// A graph node descriptor. The functional API validates the node type name
@@ -3220,7 +2661,7 @@ impl VoxelBlockyFluidGD {
 #[class(base = Resource, tool, rename = VoxelGraphNode)]
 pub struct VoxelGraphNodeGD {
     base: Base<Resource>,
-    #[var]
+    #[export]
     node_type: GString,
 }
 #[godot_api]
@@ -3296,7 +2737,7 @@ impl VoxelGraphConnectionGD {
 #[class(base = Resource, tool, rename = VoxelGraphPreview)]
 pub struct VoxelGraphPreviewGD {
     base: Base<Resource>,
-    #[var]
+    #[export]
     resolution: i32,
 }
 #[godot_api]
@@ -3415,7 +2856,8 @@ impl VoxelGraphEditorWindowGD {
 #[class(base = Resource, tool, rename = VoxelStreamSQLite)]
 pub struct VoxelStreamSQLiteGD {
     base: Base<Resource>,
-    #[var]
+    #[export]
+    #[var(hint = FILE)]
     database_path: GString,
 }
 #[godot_api]
@@ -3581,97 +3023,129 @@ pub struct VoxelInstanceLibraryMultiMeshItemGD {
     pub(crate) removal_scene_value: Option<Gd<PackedScene>>,
     /// The scene the item was set up from, when it was.
     pub(crate) scene_value: Option<Gd<PackedScene>>,
-    /// Placement density.
-    #[var(get = get_density, set = set_density)]
-    density: PhantomVar<f32>,
-    /// Minimum random scale.
-    #[var(get = get_min_scale, set = set_min_scale)]
-    min_scale: PhantomVar<f32>,
-    /// Maximum random scale.
-    #[var(get = get_max_scale, set = set_max_scale)]
-    max_scale: PhantomVar<f32>,
-    /// Whether instances follow the slope they stand on.
-    #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
-    snap_to_normal: PhantomVar<bool>,
+    /// Name of the item, by which the library finds it.
+    #[export]
+    #[var(get = get_item_name, set = set_item_name)]
+    name: PhantomVar<GString>,
+    /// LOD index of the terrain blocks the item spawns in.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0,8,1", get = get_lod_index, set = set_lod_index)]
+    lod_index: PhantomVar<i32>,
+    /// Generator picking where the item spawns.
+    #[export]
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
+    /// Whether the item is saved across sessions.
+    #[export]
+    #[var(get = is_persistent, set = set_persistent)]
+    persistent: PhantomVar<bool>,
+    /// Threshold above which the SDF counts as air for the floating check.
+    #[export_group(name = "Auto-removal detection")]
+    #[export]
+    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
+    floating_sdf_threshold: PhantomVar<f32>,
     /// Offset along the instance's upward axis for the floating check.
+    #[export]
     #[var(
         get = get_floating_sdf_offset_along_normal,
         set = set_floating_sdf_offset_along_normal
     )]
     floating_sdf_offset_along_normal: PhantomVar<f32>,
-    /// Threshold above which the SDF counts as air for the floating check.
-    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
-    floating_sdf_threshold: PhantomVar<f32>,
-    /// Generator picking where the item spawns.
-    #[var(get = get_generator, set = set_generator)]
-    generator: PhantomVar<Option<Gd<Resource>>>,
-    /// LOD index of the terrain blocks the item spawns in.
-    #[var(get = get_lod_index, set = set_lod_index)]
-    lod_index: PhantomVar<i32>,
-    /// Name of the item, by which the library finds it.
-    #[var(get = get_item_name, set = set_item_name)]
-    name: PhantomVar<GString>,
-    /// Whether the item is saved across sessions.
-    #[var(get = is_persistent, set = set_persistent)]
-    persistent: PhantomVar<bool>,
+    /// The scene the item was set up from: its meshes and look are taken
+    /// from it when it is assigned.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "PackedScene", get = get_scene, set = set_scene)]
+    scene: PhantomVar<Option<Gd<PackedScene>>>,
     /// The mesh of the finest level of detail.
-    #[var(get = _get_mesh_lod0, set = _set_mesh_lod0)]
+    #[export_group(name = "Manual settings")]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Mesh", get = _get_mesh_lod0, set = _set_mesh_lod0)]
     mesh: PhantomVar<Option<Gd<Mesh>>>,
     /// The mesh of the second level of detail.
-    #[var(get = _get_mesh_lod1, set = _set_mesh_lod1)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Mesh", get = _get_mesh_lod1, set = _set_mesh_lod1)]
     mesh_lod1: PhantomVar<Option<Gd<Mesh>>>,
     /// The mesh of the third level of detail.
-    #[var(get = _get_mesh_lod2, set = _set_mesh_lod2)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Mesh", get = _get_mesh_lod2, set = _set_mesh_lod2)]
     mesh_lod2: PhantomVar<Option<Gd<Mesh>>>,
     /// The mesh of the fourth level of detail.
-    #[var(get = _get_mesh_lod3, set = _set_mesh_lod3)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Mesh", get = _get_mesh_lod3, set = _set_mesh_lod3)]
     mesh_lod3: PhantomVar<Option<Gd<Mesh>>>,
+    /// Render layer the instances are drawn on, as a bitmask.
+    #[export]
+    #[var(hint = LAYERS_3D_RENDER, get = get_render_layer, set = set_render_layer)]
+    render_layer: PhantomVar<i64>,
+    /// Material drawn instead of the meshes' own.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Material", get = get_material_override, set = set_material_override)]
+    material_override: PhantomVar<Option<Gd<Material>>>,
+    /// How the instances cast shadows: off, on, double-sided or shadows
+    /// only.
+    #[export]
+    #[var(hint = ENUM, hint_string = "Off,On,Double-Sided,Shadows Only", get = get_cast_shadows_setting, set = set_cast_shadows_setting)]
+    cast_shadow: PhantomVar<i64>,
+    /// How the instances take global illumination.
+    #[export]
+    #[var(hint = ENUM, hint_string = "Disabled,Static (VoxelGI/SDFGI/LightmapGI),Dynamic (VoxelGI only)", get = get_gi_mode, set = set_gi_mode)]
+    gi_mode: PhantomVar<i64>,
     /// How far the finest mesh stays, as a share of the view distance.
-    #[var(get = _get_mesh_lod0_distance_ratio, set = _set_mesh_lod0_distance_ratio)]
+    #[export_group(name = "Mesh LOD settings")]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = _get_mesh_lod0_distance_ratio, set = _set_mesh_lod0_distance_ratio)]
     mesh_lod0_distance_ratio: PhantomVar<f32>,
     /// How far the second mesh stays, as a share of the view distance.
-    #[var(get = _get_mesh_lod1_distance_ratio, set = _set_mesh_lod1_distance_ratio)]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = _get_mesh_lod1_distance_ratio, set = _set_mesh_lod1_distance_ratio)]
     mesh_lod1_distance_ratio: PhantomVar<f32>,
     /// How far the third mesh stays, as a share of the view distance.
-    #[var(get = _get_mesh_lod2_distance_ratio, set = _set_mesh_lod2_distance_ratio)]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = _get_mesh_lod2_distance_ratio, set = _set_mesh_lod2_distance_ratio)]
     mesh_lod2_distance_ratio: PhantomVar<f32>,
     /// How far the fourth mesh stays, as a share of the view distance.
-    #[var(get = _get_mesh_lod3_distance_ratio, set = _set_mesh_lod3_distance_ratio)]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = _get_mesh_lod3_distance_ratio, set = _set_mesh_lod3_distance_ratio)]
     mesh_lod3_distance_ratio: PhantomVar<f32>,
     /// The four distances at which the meshes take over.
+    #[export]
     #[var(
+        usage_flags = [STORAGE],
         get = _get_mesh_lod_distance_ratios,
         set = _set_mesh_lod_distance_ratios
     )]
     _mesh_lod_distance_ratios: PhantomVar<PackedFloat32Array>,
-    /// Material drawn instead of the meshes' own.
-    #[var(get = get_material_override, set = set_material_override)]
-    material_override: PhantomVar<Option<Gd<Material>>>,
-    /// Render layer the instances are drawn on, as a bitmask.
-    #[var(get = get_render_layer, set = set_render_layer)]
-    render_layer: PhantomVar<i64>,
-    /// How the instances cast shadows: off, on, double-sided or shadows
-    /// only.
-    #[var(get = get_cast_shadows_setting, set = set_cast_shadows_setting)]
-    cast_shadow: PhantomVar<i64>,
-    /// How the instances take global illumination.
-    #[var(get = get_gi_mode, set = set_gi_mode)]
-    gi_mode: PhantomVar<i64>,
     /// Whether instances beyond the coarsest mesh are not drawn at all.
+    #[export]
     #[var(get = get_hide_beyond_max_lod, set = set_hide_beyond_max_lod)]
     hide_beyond_max_lod: PhantomVar<bool>,
     /// What takes the place of a removed instance: none, a scene, or a call
     /// of `_on_instance_removed`.
-    #[var(get = get_removal_behavior, set = set_removal_behavior)]
+    #[export_group(name = "Removal")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,Instantiate,Callback", get = get_removal_behavior, set = set_removal_behavior)]
     removal_behavior: PhantomVar<i64>,
     /// The scene instantiated in place of a removed instance, for
     /// `REMOVAL_BEHAVIOR_INSTANTIATE`.
-    #[var(get = get_removal_scene, set = set_removal_scene)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "PackedScene", get = get_removal_scene, set = set_removal_scene)]
     removal_scene: PhantomVar<Option<Gd<PackedScene>>>,
-    /// The scene the item was set up from: its meshes and look are taken
-    /// from it when it is assigned.
-    #[var(get = get_scene, set = set_scene)]
-    scene: PhantomVar<Option<Gd<PackedScene>>>,
+    /// Placement density.
+    #[export]
+    #[var(get = get_density, set = set_density)]
+    density: PhantomVar<f32>,
+    /// Minimum random scale.
+    #[export]
+    #[var(get = get_min_scale, set = set_min_scale)]
+    min_scale: PhantomVar<f32>,
+    /// Maximum random scale.
+    #[export]
+    #[var(get = get_max_scale, set = set_max_scale)]
+    max_scale: PhantomVar<f32>,
+    /// Whether instances follow the slope they stand on.
+    #[export]
+    #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
+    snap_to_normal: PhantomVar<bool>,
 }
 
 #[godot_api]
@@ -4055,42 +3529,54 @@ pub struct VoxelInstanceLibrarySceneItemGD {
     base: Base<Resource>,
     pub(crate) common: crate::resources::InstanceItemCommon,
     pub(crate) scene_value: Option<Gd<PackedScene>>,
-    /// Placement density.
-    #[var(get = get_density, set = set_density)]
-    density: PhantomVar<f32>,
-    /// Minimum random scale.
-    #[var(get = get_min_scale, set = set_min_scale)]
-    min_scale: PhantomVar<f32>,
-    /// Maximum random scale.
-    #[var(get = get_max_scale, set = set_max_scale)]
-    max_scale: PhantomVar<f32>,
-    /// Whether instances follow the slope they stand on.
-    #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
-    snap_to_normal: PhantomVar<bool>,
+    /// Name of the item, by which the library finds it.
+    #[export]
+    #[var(get = get_item_name, set = set_item_name)]
+    name: PhantomVar<GString>,
+    /// LOD index of the terrain blocks the item spawns in.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0,8,1", get = get_lod_index, set = set_lod_index)]
+    lod_index: PhantomVar<i32>,
+    /// Generator picking where the item spawns.
+    #[export]
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
+    /// Whether the item is saved across sessions.
+    #[export]
+    #[var(get = is_persistent, set = set_persistent)]
+    persistent: PhantomVar<bool>,
+    /// Threshold above which the SDF counts as air for the floating check.
+    #[export_group(name = "Auto-removal detection")]
+    #[export]
+    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
+    floating_sdf_threshold: PhantomVar<f32>,
     /// Offset along the instance's upward axis for the floating check.
+    #[export]
     #[var(
         get = get_floating_sdf_offset_along_normal,
         set = set_floating_sdf_offset_along_normal
     )]
     floating_sdf_offset_along_normal: PhantomVar<f32>,
-    /// Threshold above which the SDF counts as air for the floating check.
-    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
-    floating_sdf_threshold: PhantomVar<f32>,
-    /// Generator picking where the item spawns.
-    #[var(get = get_generator, set = set_generator)]
-    generator: PhantomVar<Option<Gd<Resource>>>,
-    /// LOD index of the terrain blocks the item spawns in.
-    #[var(get = get_lod_index, set = set_lod_index)]
-    lod_index: PhantomVar<i32>,
-    /// Name of the item, by which the library finds it.
-    #[var(get = get_item_name, set = set_item_name)]
-    name: PhantomVar<GString>,
-    /// Whether the item is saved across sessions.
-    #[var(get = is_persistent, set = set_persistent)]
-    persistent: PhantomVar<bool>,
     /// The scene instantiated once per instance.
-    #[var(get = get_scene, set = set_scene)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "PackedScene", get = get_scene, set = set_scene)]
     scene: PhantomVar<Option<Gd<PackedScene>>>,
+    /// Placement density.
+    #[export]
+    #[var(get = get_density, set = set_density)]
+    density: PhantomVar<f32>,
+    /// Minimum random scale.
+    #[export]
+    #[var(get = get_min_scale, set = set_min_scale)]
+    min_scale: PhantomVar<f32>,
+    /// Maximum random scale.
+    #[export]
+    #[var(get = get_max_scale, set = set_max_scale)]
+    max_scale: PhantomVar<f32>,
+    /// Whether instances follow the slope they stand on.
+    #[export]
+    #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
+    snap_to_normal: PhantomVar<bool>,
 }
 
 #[godot_api]
@@ -4176,7 +3662,7 @@ impl VoxelInstanceComponentGD {
 #[class(base = RefCounted, tool, rename = VoxelTaskIndicator)]
 pub struct VoxelTaskIndicatorGD {
     base: Base<RefCounted>,
-    #[var]
+    #[export]
     task_count: i32,
 }
 #[godot_api]

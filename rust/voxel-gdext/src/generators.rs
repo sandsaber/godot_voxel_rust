@@ -183,24 +183,34 @@ pub struct VoxelGeneratorWaves {
     frequency_value: f32,
     /// Deprecated legacy alias of `pattern_size` (both components).
     period_value: f32,
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
+    channel: PhantomVar<i32>,
+    #[export]
     #[var(get = get_height_start, set = set_height_start)]
     height_start: PhantomVar<f32>,
+    #[export]
     #[var(get = get_height_range, set = set_height_range)]
     height_range: PhantomVar<f32>,
-    #[var(get = get_iso_scale, set = set_iso_scale)]
-    iso_scale: PhantomVar<f32>,
-    #[var(get = get_channel, set = set_channel)]
-    channel: PhantomVar<i32>,
+    #[export]
     #[var(get = get_offset, set = set_offset)]
     offset: PhantomVar<Vector2i>,
-    #[var(get = get_pattern_offset, set = set_pattern_offset)]
-    pattern_offset: PhantomVar<Vector2>,
+    #[export]
+    #[var(get = get_iso_scale, set = set_iso_scale)]
+    iso_scale: PhantomVar<f32>,
+    #[export]
     #[var(get = get_pattern_size, set = set_pattern_size)]
     pattern_size: PhantomVar<Vector2>,
+    #[export]
+    #[var(get = get_pattern_offset, set = set_pattern_offset)]
+    pattern_offset: PhantomVar<Vector2>,
+    #[export]
     #[var(get = get_amplitude, set = set_amplitude)]
     amplitude: PhantomVar<f32>,
+    #[export]
     #[var(get = get_frequency, set = set_frequency)]
     frequency: PhantomVar<f32>,
+    #[export]
     #[var(get = get_period, set = set_period)]
     period: PhantomVar<f32>,
 }
@@ -469,10 +479,9 @@ impl VoxelGeneratorWaves {
 #[class(base = Resource, tool)]
 pub struct VoxelGeneratorFlat {
     base: Base<Resource>,
-    /// Integer height of the flat surface (back-compat alias of the canonical
-    /// float `height`). Exposed as the `height_int` GDScript property.
-    #[var(get = get_height_int, set = set_height_int)]
-    pub height_int: i64,
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
+    channel: PhantomVar<i32>,
     /// Canonical `height` (float) of the flat surface (backing field; finite).
     height_value: f32,
     /// Canonical `channel` (VoxelBuffer channel id 0..=7).
@@ -480,12 +489,17 @@ pub struct VoxelGeneratorFlat {
     /// Canonical `voxel_type` (block type / material id written into the
     /// channel; default 1).
     voxel_type_value: i32,
+    #[export]
     #[var(get = get_height, set = set_height)]
     height: PhantomVar<f32>,
-    #[var(get = get_channel, set = set_channel)]
-    channel: PhantomVar<i32>,
-    #[var(get = get_voxel_type, set = set_voxel_type)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0,65536,1", get = get_voxel_type, set = set_voxel_type)]
     voxel_type: PhantomVar<i32>,
+    /// Integer height of the flat surface (back-compat alias of the canonical
+    /// float `height`). Exposed as the `height_int` GDScript property.
+    #[export]
+    #[var(get = get_height_int, set = set_height_int)]
+    pub height_int: i64,
 }
 
 #[godot_api]
@@ -608,9 +622,9 @@ impl VoxelGeneratorFlat {
 #[class(base = Resource, tool)]
 pub struct VoxelGeneratorNoise {
     base: Base<Resource>,
-    /// Random seed for the noise.
-    #[var]
-    pub seed: i64,
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
+    channel: PhantomVar<i32>,
     /// Noise frequency (backing field; strictly positive finite).
     frequency_value: f32,
     /// Bottom of the noise slab, world Y (backing field; finite).
@@ -621,16 +635,21 @@ pub struct VoxelGeneratorNoise {
     channel_value: i32,
     /// Canonical `noise` resource (typically a `ZN_FastNoiseLite`).
     noise_resource: Option<Gd<Resource>>,
-    #[var(get = get_frequency, set = set_frequency)]
-    frequency: PhantomVar<f32>,
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "FastNoiseLite", get = get_noise, set = set_noise)]
+    noise: PhantomVar<Option<Gd<Resource>>>,
+    #[export]
     #[var(get = get_height_start, set = set_height_start)]
     height_start: PhantomVar<f32>,
+    #[export]
     #[var(get = get_height_range, set = set_height_range)]
     height_range: PhantomVar<f32>,
-    #[var(get = get_channel, set = set_channel)]
-    channel: PhantomVar<i32>,
-    #[var(get = get_noise, set = set_noise)]
-    noise: PhantomVar<Option<Gd<Resource>>>,
+    /// Random seed for the noise.
+    #[export]
+    pub seed: i64,
+    #[export]
+    #[var(get = get_frequency, set = set_frequency)]
+    frequency: PhantomVar<f32>,
 }
 
 #[godot_api]
@@ -735,7 +754,24 @@ fn fastnoise2_noise_type_from_godot_enum(value: i32) -> Option<NoiseType> {
 fn noise_type_from_resource_enum(class_name: &str, value: i32) -> Option<NoiseType> {
     match class_name {
         "ZN_FastNoiseLite" => noise_type_from_godot_enum(value),
+        "FastNoiseLite" => builtin_fast_noise_lite_type(value),
         "FastNoise2" => fastnoise2_noise_type_from_godot_enum(value),
+        _ => None,
+    }
+}
+
+/// Map Godot's builtin `FastNoiseLite.NoiseType` onto the port's sampler, as
+/// upstream's generators take that resource. The cellular, Perlin and value
+/// kinds keep their meaning; since Godot 4.5 the builtin has two simplex kinds
+/// instead of OpenSimplex, which the port samples with its closest ones.
+fn builtin_fast_noise_lite_type(value: i32) -> Option<NoiseType> {
+    match value {
+        0 => Some(NoiseType::OpenSimplex2S), // TYPE_SIMPLEX_SMOOTH
+        1 => Some(NoiseType::OpenSimplex2),  // TYPE_SIMPLEX
+        2 => Some(NoiseType::Cellular),
+        3 => Some(NoiseType::Perlin),
+        4 => Some(NoiseType::ValueCubic),
+        5 => Some(NoiseType::Value),
         _ => None,
     }
 }
@@ -993,9 +1029,9 @@ impl VoxelGeneratorNoise {
 #[class(base = Resource, tool)]
 pub struct VoxelGeneratorHeightmap {
     base: Base<Resource>,
-    /// Random seed.
-    #[var]
-    pub seed: i64,
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
+    channel: PhantomVar<i32>,
     /// Noise frequency (backing field; strictly positive finite).
     frequency_value: f32,
     /// Height range of the terrain / amplitude (backing field; finite).
@@ -1008,18 +1044,24 @@ pub struct VoxelGeneratorHeightmap {
     channel_value: i32,
     /// Canonical `offset` (backing field).
     offset_value: Vector2i,
-    #[var(get = get_frequency, set = set_frequency)]
-    frequency: PhantomVar<f32>,
-    #[var(get = get_height_range, set = set_height_range)]
-    height_range: PhantomVar<f32>,
+    #[export]
     #[var(get = get_height_start, set = set_height_start)]
     height_start: PhantomVar<f32>,
-    #[var(get = get_iso_scale, set = set_iso_scale)]
-    iso_scale: PhantomVar<f32>,
-    #[var(get = get_channel, set = set_channel)]
-    channel: PhantomVar<i32>,
+    #[export]
+    #[var(get = get_height_range, set = set_height_range)]
+    height_range: PhantomVar<f32>,
+    #[export]
     #[var(get = get_offset, set = set_offset)]
     offset: PhantomVar<Vector2i>,
+    #[export]
+    #[var(get = get_iso_scale, set = set_iso_scale)]
+    iso_scale: PhantomVar<f32>,
+    /// Random seed.
+    #[export]
+    pub seed: i64,
+    #[export]
+    #[var(get = get_frequency, set = set_frequency)]
+    frequency: PhantomVar<f32>,
 }
 
 #[godot_api]
@@ -1280,19 +1322,26 @@ pub struct VoxelGeneratorNoise2D {
     offset_value: Vector2i,
     noise_resource: Option<Gd<Resource>>,
     curve_resource: Option<Gd<Resource>>,
-    #[var(get = get_channel, set = set_channel)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
     channel: PhantomVar<i32>,
-    #[var(get = get_height_range, set = set_height_range)]
-    height_range: PhantomVar<f32>,
+    #[export]
     #[var(get = get_height_start, set = set_height_start)]
     height_start: PhantomVar<f32>,
-    #[var(get = get_iso_scale, set = set_iso_scale)]
-    iso_scale: PhantomVar<f32>,
+    #[export]
+    #[var(get = get_height_range, set = set_height_range)]
+    height_range: PhantomVar<f32>,
+    #[export]
     #[var(get = get_offset, set = set_offset)]
     offset: PhantomVar<Vector2i>,
-    #[var(get = get_noise, set = set_noise)]
+    #[export]
+    #[var(get = get_iso_scale, set = set_iso_scale)]
+    iso_scale: PhantomVar<f32>,
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "FastNoiseLite", get = get_noise, set = set_noise)]
     noise: PhantomVar<Option<Gd<Resource>>>,
-    #[var(get = get_curve, set = set_curve)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Curve", get = get_curve, set = set_curve)]
     curve: PhantomVar<Option<Gd<Resource>>>,
 }
 
@@ -1734,22 +1783,23 @@ fn image_generator_from_params(
 #[class(base = Resource, tool)]
 pub struct VoxelGeneratorImage {
     base: Base<Resource>,
+    /// Output channel: `0` = Type (blocky), `1` = Sdf (smooth).
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7")]
+    pub channel: i32,
+    /// World Y that a black pixel (0) maps to.
+    #[export]
+    pub height_start: f32,
     /// Vertical extent of the terrain; pixel values `0..1` scale by this.
     /// Pinned subclass override default: 200 (base class default is 30).
-    #[var]
+    #[export]
     pub height_range: f32,
-    /// World Y that a black pixel (0) maps to.
-    #[var]
-    pub height_start: f32,
-    /// Output channel: `0` = Type (blocky), `1` = Sdf (smooth).
-    #[var]
-    pub channel: i32,
-    /// Tile the image beyond its edges (upstream repeats; default true).
-    #[var]
-    pub repeat: bool,
     /// Canonical `offset` (inherited from `VoxelGeneratorHeightmap`).
-    #[var]
+    #[export]
     pub offset: Vector2i,
+    #[export]
+    #[var(get = get_iso_scale, set = set_iso_scale)]
+    iso_scale: PhantomVar<f32>,
     /// Canonical `iso_scale` (backing field; strictly positive finite).
     iso_scale_value: f32,
     /// Canonical `blur_enabled` (backing field).
@@ -1760,12 +1810,15 @@ pub struct VoxelGeneratorImage {
     values: Vec<f32>,
     /// Image size: `[width, height]`.
     size: [i32; 2],
-    #[var(get = get_iso_scale, set = set_iso_scale)]
-    iso_scale: PhantomVar<f32>,
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Image", get = get_image, set = set_image)]
+    image: PhantomVar<Option<Gd<GodotImage>>>,
+    #[export]
     #[var(get = is_blur_enabled, set = set_blur_enabled)]
     blur_enabled: PhantomVar<bool>,
-    #[var(get = get_image, set = set_image)]
-    image: PhantomVar<Option<Gd<GodotImage>>>,
+    /// Tile the image beyond its edges (upstream repeats; default true).
+    #[export]
+    pub repeat: bool,
 }
 
 #[godot_api]
@@ -2032,8 +2085,22 @@ mod generator_contract_tests {
             Some(NoiseType::Value)
         );
         assert_eq!(noise_type_from_resource_enum("ZN_FastNoiseLite", 9), None);
+        // Godot's builtin FastNoiseLite, which upstream's generators take too.
+        for (value, kind) in [
+            (0, NoiseType::OpenSimplex2S),
+            (1, NoiseType::OpenSimplex2),
+            (2, NoiseType::Cellular),
+            (3, NoiseType::Perlin),
+            (4, NoiseType::ValueCubic),
+            (5, NoiseType::Value),
+        ] {
+            assert_eq!(
+                noise_type_from_resource_enum("FastNoiseLite", value),
+                Some(kind)
+            );
+        }
+        assert_eq!(noise_type_from_resource_enum("FastNoiseLite", 6), None);
         // Unknown classes fall back to the sampler default.
-        assert_eq!(noise_type_from_resource_enum("FastNoiseLite", 0), None);
         assert_eq!(noise_type_from_resource_enum("Resource", 2), None);
     }
 

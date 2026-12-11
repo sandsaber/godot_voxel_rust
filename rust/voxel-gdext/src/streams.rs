@@ -181,19 +181,22 @@ pub struct VoxelStreamMemory {
     handle: MemoryStreamHandle,
     /// Pinned `artificial_save_latency_usec` (backing field). Upstream default 0.
     artificial_save_latency_usec_value: i32,
-    /// The pinned GDScript-facing `artificial_save_latency_usec` property.
-    #[var(get = get_artificial_save_latency_usec, set = set_artificial_save_latency_usec)]
-    artificial_save_latency_usec: PhantomVar<i32>,
+    /// The inherited GDScript-facing `save_generator_output` property.
+    #[export]
+    #[var(get = get_save_generator_output, set = set_save_generator_output)]
+    save_generator_output: PhantomVar<bool>,
     /// Inherited `compression_mode` (backing field): 0 None, 1 Lz4Be, 2 Lz4.
     compression_mode_value: i32,
     /// Inherited `save_generator_output` (backing field).
     save_generator_output_value: bool,
     /// The inherited GDScript-facing `compression_mode` property.
-    #[var(get = get_compression_mode, set = set_compression_mode)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,LZ4,ZSTD", get = get_compression_mode, set = set_compression_mode)]
     compression_mode: PhantomVar<i32>,
-    /// The inherited GDScript-facing `save_generator_output` property.
-    #[var(get = get_save_generator_output, set = set_save_generator_output)]
-    save_generator_output: PhantomVar<bool>,
+    /// The pinned GDScript-facing `artificial_save_latency_usec` property.
+    #[export]
+    #[var(get = get_artificial_save_latency_usec, set = set_artificial_save_latency_usec)]
+    artificial_save_latency_usec: PhantomVar<i32>,
 }
 
 #[godot_api]
@@ -519,9 +522,10 @@ mod tests {
 #[class(base = Resource, tool)]
 pub struct VoxelStreamRegionFiles {
     base: Base<Resource>,
-    /// Directory where `.vxr` region files are stored.
-    #[var]
-    directory: GString,
+    /// The inherited GDScript-facing `save_generator_output` property.
+    #[export]
+    #[var(get = get_save_generator_output, set = set_save_generator_output)]
+    save_generator_output: PhantomVar<bool>,
     /// Stream over that directory, keeping opened region files cached.
     handle: RegionFilesHandle,
     /// Pinned `block_size_po2` (backing field). Upstream default 4.
@@ -531,25 +535,31 @@ pub struct VoxelStreamRegionFiles {
     /// Sector size in bytes of new region files (backing field). Upstream
     /// default 512.
     sector_size_value: i32,
-    /// The pinned GDScript-facing `block_size_po2` property.
-    #[var(get = get_block_size_po2, set = set_block_size_po2)]
-    block_size_po2: PhantomVar<i32>,
+    /// The inherited GDScript-facing `compression_mode` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,LZ4,ZSTD", get = get_compression_mode, set = set_compression_mode)]
+    compression_mode: PhantomVar<i32>,
+    /// Directory where `.vxr` region files are stored.
+    #[export]
+    #[var(hint = DIR)]
+    directory: GString,
     /// The pinned GDScript-facing `region_size_po2` property.
+    #[export_group(name = "Dimensions")]
+    #[export]
     #[var(get = get_region_size_po2, set = set_region_size_po2)]
     region_size_po2: PhantomVar<i32>,
-    /// The pinned GDScript-facing `sector_size` property.
-    #[var(get = get_sector_size, set = set_sector_size)]
-    sector_size: PhantomVar<i32>,
     /// Inherited `compression_mode` (backing field): 0 None, 1 Lz4Be, 2 Lz4.
     compression_mode_value: i32,
     /// Inherited `save_generator_output` (backing field).
     save_generator_output_value: bool,
-    /// The inherited GDScript-facing `compression_mode` property.
-    #[var(get = get_compression_mode, set = set_compression_mode)]
-    compression_mode: PhantomVar<i32>,
-    /// The inherited GDScript-facing `save_generator_output` property.
-    #[var(get = get_save_generator_output, set = set_save_generator_output)]
-    save_generator_output: PhantomVar<bool>,
+    /// The pinned GDScript-facing `block_size_po2` property.
+    #[export]
+    #[var(get = get_block_size_po2, set = set_block_size_po2)]
+    block_size_po2: PhantomVar<i32>,
+    /// The pinned GDScript-facing `sector_size` property.
+    #[export]
+    #[var(get = get_sector_size, set = set_sector_size)]
+    sector_size: PhantomVar<i32>,
 }
 
 #[godot_api]

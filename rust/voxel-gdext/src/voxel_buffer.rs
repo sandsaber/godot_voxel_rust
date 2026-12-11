@@ -1841,20 +1841,22 @@ pub struct VoxelInstancerGD {
     /// How far the last update of the mesh levels went over the sorted block
     /// keys: the next one resumes there.
     lod_update_cursor: usize,
-    /// Density multiplier.
-    #[var]
-    density_multiplier: f32,
+    /// The library the items come from.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "VoxelInstanceLibrary", get = get_library, set = set_library)]
+    library: PhantomVar<Option<Gd<crate::resources::VoxelInstanceLibraryGD>>>,
     /// How long one update of the mesh levels may take, in microseconds.
     mesh_lod_update_budget: i64,
     /// The pinned `mesh_lod_update_budget_microseconds` property.
+    #[export]
     #[var(
         get = get_mesh_lod_update_budget_microseconds,
         set = set_mesh_lod_update_budget_microseconds
     )]
     mesh_lod_update_budget_microseconds: PhantomVar<i64>,
-    /// The library the items come from.
-    #[var(get = get_library, set = set_library)]
-    library: PhantomVar<Option<Gd<crate::resources::VoxelInstanceLibraryGD>>>,
+    /// Density multiplier.
+    #[export]
+    density_multiplier: f32,
     /// Whether the no-surface-points warning has fired (one-shot).
     warned_no_surface: bool,
     /// The parent's mesh counter as last seen. When it advances, the resident
@@ -3653,19 +3655,23 @@ pub struct VoxelRaycastResultGD {
     base: Base<RefCounted>,
     hit: Vector3i,
     previous: Vector3i,
-    /// The pinned read-only `distance` member.
-    #[var(get = get_distance, no_set)]
-    distance: f32,
-    normal_value: Vector3f,
-    /// The pinned read-only `normal` member.
-    #[var(get = get_normal, no_set)]
-    normal: PhantomVar<Vector3>,
     /// The pinned read-only `position` member.
+    #[export]
     #[var(get = get_position, no_set)]
     position: PhantomVar<godot::builtin::Vector3i>,
+    normal_value: Vector3f,
     /// The pinned read-only `previous_position` member.
+    #[export]
     #[var(get = get_previous_position, no_set)]
     previous_position: PhantomVar<godot::builtin::Vector3i>,
+    /// The pinned read-only `distance` member.
+    #[export]
+    #[var(get = get_distance, no_set)]
+    distance: f32,
+    /// The pinned read-only `normal` member.
+    #[export]
+    #[var(get = get_normal, no_set)]
+    normal: PhantomVar<Vector3>,
 }
 
 #[godot_api]
@@ -3851,12 +3857,14 @@ impl VoxelRaycastResultGD {
 #[class(base = Node3D, tool, rename = VoxelNode)]
 pub struct VoxelNodeGD {
     base: Base<Node3D>,
-    /// Whether the terrain streams blocks around viewers.
-    #[var]
-    auto_load: bool,
-    /// Maximum view distance in voxels.
-    #[var]
-    max_view_distance: i64,
+    /// The pinned GDScript-facing `stream` property.
+    #[export]
+    #[var(get = get_stream, set = set_stream)]
+    stream: PhantomVar<Option<Gd<Resource>>>,
+    /// The pinned GDScript-facing `generator` property.
+    #[export]
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
     /// Pinned `cast_shadow` (backing field; enum `ShadowCastingSetting`).
     /// Upstream default 1 (SHADOW_CASTING_SETTING_ONE_PASS).
     cast_shadow_value: i32,
@@ -3873,27 +3881,32 @@ pub struct VoxelNodeGD {
     mesher_resource: Option<Gd<Resource>>,
     /// Pinned `stream` resource (backing field; `None` until assigned).
     stream_resource: Option<Gd<Resource>>,
-    /// The pinned GDScript-facing `cast_shadow` property.
-    #[var(get = get_shadow_casting, set = set_shadow_casting)]
-    cast_shadow: PhantomVar<i32>,
-    /// The pinned GDScript-facing `format` property.
-    #[var(get = get_format, set = set_format)]
-    format: PhantomVar<Option<Gd<crate::resources::VoxelFormatGD>>>,
-    /// The pinned GDScript-facing `generator` property.
-    #[var(get = get_generator, set = set_generator)]
-    generator: PhantomVar<Option<Gd<Resource>>>,
-    /// The pinned GDScript-facing `gi_mode` property.
-    #[var(get = get_gi_mode, set = set_gi_mode)]
-    gi_mode: PhantomVar<i32>,
     /// The pinned GDScript-facing `mesher` property.
+    #[export]
     #[var(get = get_mesher, set = set_mesher)]
     mesher: PhantomVar<Option<Gd<Resource>>>,
+    /// The pinned GDScript-facing `format` property.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "VoxelFormat", get = get_format, set = set_format)]
+    format: PhantomVar<Option<Gd<crate::resources::VoxelFormatGD>>>,
+    /// The pinned GDScript-facing `gi_mode` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "Disabled,Static (VoxelGI/SDFGI/LightmapGI),Dynamic (VoxelGI only)", get = get_gi_mode, set = set_gi_mode)]
+    gi_mode: PhantomVar<i32>,
+    /// The pinned GDScript-facing `cast_shadow` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "Off,On,Double-Sided,Shadows Only", get = get_shadow_casting, set = set_shadow_casting)]
+    cast_shadow: PhantomVar<i32>,
     /// The pinned GDScript-facing `render_layers_mask` property.
-    #[var(get = get_render_layers_mask, set = set_render_layers_mask)]
+    #[export]
+    #[var(hint = LAYERS_3D_RENDER, get = get_render_layers_mask, set = set_render_layers_mask)]
     render_layers_mask: PhantomVar<i32>,
-    /// The pinned GDScript-facing `stream` property.
-    #[var(get = get_stream, set = set_stream)]
-    stream: PhantomVar<Option<Gd<Resource>>>,
+    /// Whether the terrain streams blocks around viewers.
+    #[export]
+    auto_load: bool,
+    /// Maximum view distance in voxels.
+    #[export]
+    max_view_distance: i64,
 }
 
 #[godot_api]
@@ -4117,27 +4130,35 @@ pub struct VoxelGeneratorGraphGD {
     /// Pinned `use_xz_caching` — wired to the core generator's XZ-prefix
     /// cache (see `create_core_generator`).
     use_xz_caching_value: bool,
-    /// Pinned `debug_block_clipping` GDScript property.
-    #[var(get = is_debug_clipped_blocks, set = set_debug_clipped_blocks)]
-    debug_block_clipping: PhantomVar<bool>,
+    /// Pinned `texture_mode` GDScript property (enum `TextureMode`).
+    #[export]
+    #[var(hint = ENUM, hint_string = "Mixel4,Single", get = get_texture_mode, set = set_texture_mode)]
+    texture_mode: PhantomVar<i64>,
     /// Pinned `sdf_clip_threshold` GDScript property.
+    #[export_group(name = "Performance Tuning")]
+    #[export]
     #[var(get = get_sdf_clip_threshold, set = set_sdf_clip_threshold)]
     sdf_clip_threshold: PhantomVar<f32>,
-    /// Pinned `subdivision_size` GDScript property.
-    #[var(get = get_subdivision_size, set = set_subdivision_size)]
-    subdivision_size: PhantomVar<i64>,
-    /// Pinned `texture_mode` GDScript property (enum `TextureMode`).
-    #[var(get = get_texture_mode, set = set_texture_mode)]
-    texture_mode: PhantomVar<i64>,
     /// Pinned `use_optimized_execution_map` GDScript property.
+    #[export]
     #[var(get = is_using_optimized_execution_map, set = set_use_optimized_execution_map)]
     use_optimized_execution_map: PhantomVar<bool>,
     /// Pinned `use_subdivision` GDScript property.
+    #[export]
     #[var(get = is_using_subdivision, set = set_use_subdivision)]
     use_subdivision: PhantomVar<bool>,
+    /// Pinned `subdivision_size` GDScript property.
+    #[export]
+    #[var(get = get_subdivision_size, set = set_subdivision_size)]
+    subdivision_size: PhantomVar<i64>,
     /// Pinned `use_xz_caching` GDScript property.
+    #[export]
     #[var(get = is_using_xz_caching, set = set_use_xz_caching)]
     use_xz_caching: PhantomVar<bool>,
+    /// Pinned `debug_block_clipping` GDScript property.
+    #[export]
+    #[var(get = is_debug_clipped_blocks, set = set_debug_clipped_blocks)]
+    debug_block_clipping: PhantomVar<bool>,
 }
 
 #[godot_api]

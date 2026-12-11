@@ -19,16 +19,11 @@ use voxel_core::modifiers::{
 };
 
 pub(crate) const MAX_MULTIPASS_PASSES: i32 = 256;
-pub(crate) const MAX_CARVE_PATH_STEPS: i64 = 65_536;
 pub(crate) const MAX_EXHAUSTIVE_LOD_COUNT: i32 = 6;
 /// At most eight million full-buffer voxel visits may run synchronously from
 /// one `generate_layers` script call. This still permits 256 passes over a
 /// 32³ buffer or 32 passes over a 64³ buffer.
 const MAX_MULTIPASS_VOXEL_VISITS: u64 = 8_388_608;
-/// At most eight million clipped stamp voxel visits may run synchronously from
-/// one `carve_path` script call.
-const MAX_CARVE_PATH_VOXEL_VISITS: u64 = 8_388_608;
-
 pub(crate) fn validate_nonnegative_count(count: i32) -> Result<usize, &'static str> {
     usize::try_from(count).map_err(|_| "count must be non-negative")
 }
@@ -38,13 +33,6 @@ fn validate_multipass_count(count: i32) -> Result<i32, &'static str> {
         return Err("pass count must be within the script workload limit");
     }
     Ok(count)
-}
-
-fn validate_carve_path_steps(steps: i64) -> Result<i64, &'static str> {
-    if !(1..=MAX_CARVE_PATH_STEPS).contains(&steps) {
-        return Err("path length exceeds the script workload limit");
-    }
-    Ok(steps)
 }
 
 fn validate_multipass_work(pass_count: i32, buffer_volume: u64) -> Result<u64, &'static str> {
@@ -59,22 +47,6 @@ fn validate_multipass_work(pass_count: i32, buffer_volume: u64) -> Result<u64, &
     Ok(work)
 }
 
-fn validate_carve_path_work(
-    steps: i64,
-    max_clipped_stamp_volume: u64,
-) -> Result<u64, &'static str> {
-    let steps = u64::try_from(validate_carve_path_steps(steps)?)
-        .map_err(|_| "path length must be non-negative")?;
-    let stamp_count = steps.checked_add(1).ok_or("path stamp count overflowed")?;
-    let work = stamp_count
-        .checked_mul(max_clipped_stamp_volume)
-        .ok_or("path voxel visit count overflowed")?;
-    if work > MAX_CARVE_PATH_VOXEL_VISITS {
-        return Err("path voxel visit count exceeds the script workload limit");
-    }
-    Ok(work)
-}
-
 fn checked_nonnegative_volume(size: voxel_core::math::Vector3i) -> Result<u64, &'static str> {
     let x = u64::try_from(size.x).map_err(|_| "buffer width must be non-negative")?;
     let y = u64::try_from(size.y).map_err(|_| "buffer height must be non-negative")?;
@@ -82,45 +54,6 @@ fn checked_nonnegative_volume(size: voxel_core::math::Vector3i) -> Result<u64, &
     x.checked_mul(y)
         .and_then(|area| area.checked_mul(z))
         .ok_or("buffer volume overflowed")
-}
-
-fn max_clipped_stamp_volume(
-    half_size: i32,
-    buffer_size: voxel_core::math::Vector3i,
-) -> Result<u64, &'static str> {
-    let half_size = u64::try_from(half_size).map_err(|_| "stamp half-size must be non-negative")?;
-    let stamp_extent = half_size.checked_mul(2).ok_or("stamp extent overflowed")?;
-    let width = u64::try_from(buffer_size.x).map_err(|_| "buffer width must be non-negative")?;
-    let height = u64::try_from(buffer_size.y).map_err(|_| "buffer height must be non-negative")?;
-    let depth = u64::try_from(buffer_size.z).map_err(|_| "buffer depth must be non-negative")?;
-    stamp_extent
-        .min(width)
-        .checked_mul(stamp_extent.min(height))
-        .and_then(|area| area.checked_mul(stamp_extent.min(depth)))
-        .ok_or("clipped stamp volume overflowed")
-}
-
-fn validate_carve_path_stamp_range(
-    start: voxel_core::math::Vector3i,
-    target: voxel_core::math::Vector3i,
-    origin_x: i32,
-    half_size: i32,
-) -> Result<(), &'static str> {
-    let half_size =
-        i128::from(u32::try_from(half_size).map_err(|_| "stamp half-size must be non-negative")?);
-    for endpoint in [start, target] {
-        let center = [
-            i128::from(endpoint.x) + i128::from(origin_x),
-            i128::from(endpoint.y),
-            i128::from(endpoint.z),
-        ];
-        for coordinate in center {
-            i32::try_from(coordinate - half_size)
-                .and_then(|_| i32::try_from(coordinate + half_size))
-                .map_err(|_| "stamp position exceeds i32 range")?;
-        }
-    }
-    Ok(())
 }
 
 fn validate_exhaustive_lod_count(count: i32) -> Result<i32, &'static str> {
@@ -345,12 +278,14 @@ pub struct VoxelStreamGD {
     /// Whether generator output is persisted on save (backing field for the
     /// canonical `save_generator_output` property).
     save_generator_output_value: bool,
-    /// The pinned GDScript-facing `compression_mode` property.
-    #[var(get = get_compression_mode, set = set_compression_mode)]
-    compression_mode: PhantomVar<i32>,
     /// The pinned GDScript-facing `save_generator_output` property.
+    #[export]
     #[var(get = get_save_generator_output, set = set_save_generator_output)]
     save_generator_output: PhantomVar<bool>,
+    /// The pinned GDScript-facing `compression_mode` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,LZ4,ZSTD", get = get_compression_mode, set = set_compression_mode)]
+    compression_mode: PhantomVar<i32>,
 }
 #[godot_api]
 impl IResource for VoxelStreamGD {
@@ -488,7 +423,7 @@ pub struct VoxelMesherGD {
     base: Base<Resource>,
     /// Extra legacy knob, not part of the pinned upstream surface: the base
     /// class has no `padding` property upstream (its `get_*_padding` report 0).
-    #[var]
+    #[export]
     padding: i32,
 }
 #[godot_api]
@@ -555,9 +490,11 @@ impl VoxelMesherGD {
 #[class(base = Node3D, tool, rename = VoxelModifier)]
 pub struct VoxelModifierGD {
     base: Base<Node3D>,
-    #[var]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Add,Remove")]
     operation: i32,
-    #[var]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0, 100.0, 0.1")]
     smoothness: f32,
 }
 #[godot_api]
@@ -736,15 +673,18 @@ pub struct VoxelModifierSphereGD {
     base: Base<Node3D>,
     radius_value: f32,
     state: ModifierState,
-    /// The pinned GDScript-facing `radius` property.
-    #[var(get = get_radius, set = set_radius)]
-    radius: PhantomVar<f32>,
     /// The pinned GDScript-facing `operation` property.
-    #[var(get = get_operation, set = set_operation)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Add,Remove", get = get_operation, set = set_operation)]
     operation: PhantomVar<i32>,
     /// The pinned GDScript-facing `smoothness` property.
-    #[var(get = get_smoothness, set = set_smoothness)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0, 100.0, 0.1", get = get_smoothness, set = set_smoothness)]
     smoothness: PhantomVar<f32>,
+    /// The pinned GDScript-facing `radius` property.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0, 100.0, 0.1", get = get_radius, set = set_radius)]
+    radius: PhantomVar<f32>,
 }
 
 #[godot_api]
@@ -880,18 +820,22 @@ pub struct VoxelModifierMeshGD {
     /// The baked field the current entry was built from.
     baked: Option<Arc<MeshSdf>>,
     state: ModifierState,
-    /// The pinned GDScript-facing `isolevel` property.
-    #[var(get = get_isolevel, set = set_isolevel)]
-    isolevel: PhantomVar<f32>,
-    /// The pinned GDScript-facing `mesh_sdf` property.
-    #[var(get = get_mesh_sdf, set = set_mesh_sdf)]
-    mesh_sdf: PhantomVar<Option<Gd<VoxelMeshSDFGD>>>,
     /// The pinned GDScript-facing `operation` property.
-    #[var(get = get_operation, set = set_operation)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Add,Remove", get = get_operation, set = set_operation)]
     operation: PhantomVar<i32>,
     /// The pinned GDScript-facing `smoothness` property.
-    #[var(get = get_smoothness, set = set_smoothness)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0.0, 100.0, 0.1", get = get_smoothness, set = set_smoothness)]
     smoothness: PhantomVar<f32>,
+    /// The pinned GDScript-facing `mesh_sdf` property.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "VoxelMeshSDF", get = get_mesh_sdf, set = set_mesh_sdf)]
+    mesh_sdf: PhantomVar<Option<Gd<VoxelMeshSDFGD>>>,
+    /// The pinned GDScript-facing `isolevel` property.
+    #[export]
+    #[var(hint = RANGE, hint_string = "-100.0, 100.0, 0.01", get = get_isolevel, set = set_isolevel)]
+    isolevel: PhantomVar<f32>,
 }
 
 #[godot_api]
@@ -1098,6 +1042,11 @@ pub struct VoxelLodTerrainGD {
     mesh_revision: u64,
     generator_resource: Option<Gd<Resource>>,
     mesher_resource: Option<Gd<Resource>>,
+    /// The material of each index the blocky models of the mesher's library
+    /// refer to, taken when the terrain became ready.
+    surface_materials: Vec<Option<Gd<Material>>>,
+    /// The assigned `format` resource, a `VoxelFormat`.
+    format_resource: Option<Gd<Resource>>,
     #[export]
     #[var(get = get_stream, set = set_stream)]
     stream: PhantomVar<Option<Gd<Resource>>>,
@@ -1165,128 +1114,194 @@ pub struct VoxelLodTerrainGD {
     render_layers_mask_value: i32,
     gi_mode_value: i32,
     cast_shadow_value: i32,
-    /// The GDScript-facing `render_layers_mask` property.
-    #[var(get = get_render_layers_mask, set = set_render_layers_mask)]
-    render_layers_mask: PhantomVar<i32>,
+    /// The `VoxelNode` property upstream's terrains inherit: the generator
+    /// resource, resolved when the terrain becomes ready.
+    #[export]
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
+    /// The `VoxelNode` property upstream's terrains inherit: the mesher
+    /// resource, resolved when the terrain becomes ready.
+    #[export]
+    #[var(get = get_mesher, set = set_mesher)]
+    mesher: PhantomVar<Option<Gd<Resource>>>,
+    /// The `VoxelNode` property upstream's terrains inherit: a `VoxelFormat`
+    /// giving the channel depths, resolved when the terrain becomes ready.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "VoxelFormat", get = get_format, set = set_format)]
+    format: PhantomVar<Option<Gd<Resource>>>,
+    voxel_bounds_value: Aabb,
     /// The GDScript-facing `gi_mode` property.
-    #[var(get = get_gi_mode, set = set_gi_mode)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Disabled,Static (VoxelGI/SDFGI/LightmapGI),Dynamic (VoxelGI only)", get = get_gi_mode, set = set_gi_mode)]
     gi_mode: PhantomVar<i32>,
     /// The GDScript-facing `cast_shadow` property.
-    #[var(get = get_cast_shadow, set = set_cast_shadow)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Off,On,Double-Sided,Shadows Only", get = get_cast_shadow, set = set_cast_shadow)]
     cast_shadow: PhantomVar<i32>,
-    voxel_bounds_value: Aabb,
-    /// The pinned GDScript-facing `mesh_block_size` property. Must match the
-    /// data block size (currently 16) and is locked after `_ready`.
-    #[var(get = get_mesh_block_size, set = set_mesh_block_size)]
-    mesh_block_size: PhantomVar<i32>,
-    /// The pinned GDScript-facing `secondary_lod_distance` property.
-    #[var(get = get_secondary_lod_distance, set = set_secondary_lod_distance)]
-    secondary_lod_distance: PhantomVar<f32>,
-    /// The pinned GDScript-facing `lod_fade_duration` property.
-    #[var(get = get_lod_fade_duration, set = set_lod_fade_duration)]
-    lod_fade_duration: PhantomVar<f32>,
+    /// The GDScript-facing `render_layers_mask` property.
+    #[export]
+    #[var(hint = LAYERS_3D_RENDER, get = get_render_layers_mask, set = set_render_layers_mask)]
+    render_layers_mask: PhantomVar<i32>,
     /// The pinned GDScript-facing `view_distance` property.
+    #[export_group(name = "Bounds")]
+    #[export]
     #[var(get = get_view_distance, set = set_view_distance)]
     view_distance: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_layer` property.
-    #[var(get = get_collision_layer, set = set_collision_layer)]
-    collision_layer: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_mask` property.
-    #[var(get = get_collision_mask, set = set_collision_mask)]
-    collision_mask: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_margin` property.
-    #[var(get = get_collision_margin, set = set_collision_margin)]
-    collision_margin: PhantomVar<f32>,
-    /// The pinned GDScript-facing `collision_lod_count` property.
-    #[var(get = get_collision_lod_count, set = set_collision_lod_count)]
-    collision_lod_count: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_update_delay` property.
-    #[var(get = get_collision_update_delay, set = set_collision_update_delay)]
-    collision_update_delay: PhantomVar<i32>,
-    /// The pinned GDScript-facing `cache_generated_blocks` property.
-    #[var(get = get_cache_generated_blocks, set = set_cache_generated_blocks)]
-    cache_generated_blocks: PhantomVar<bool>,
-    /// The pinned GDScript-facing `generate_collisions` property (plural alias
-    /// of `generate_collision`).
-    #[var(get = get_generate_collisions, set = set_generate_collisions)]
-    generate_collisions: PhantomVar<bool>,
-    /// The pinned GDScript-facing `full_load_mode_enabled` property.
-    #[var(get = is_full_load_mode_enabled, set = set_full_load_mode_enabled)]
-    full_load_mode_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `threaded_update_enabled` property.
-    #[var(get = is_threaded_update_enabled, set = set_threaded_update_enabled)]
-    threaded_update_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `use_gpu_generation` property.
-    #[var(get = get_generator_use_gpu, set = set_generator_use_gpu)]
-    use_gpu_generation: PhantomVar<bool>,
-    /// The pinned GDScript-facing `streaming_system` property.
-    #[var(get = get_streaming_system, set = set_streaming_system)]
-    streaming_system: PhantomVar<i32>,
-    /// The pinned GDScript-facing `normalmap_enabled` property.
-    #[var(get = is_normalmap_enabled, set = set_normalmap_enabled)]
-    normalmap_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `normalmap_begin_lod_index` property.
-    #[var(get = get_normalmap_begin_lod_index, set = set_normalmap_begin_lod_index)]
-    normalmap_begin_lod_index: PhantomVar<i32>,
-    /// The pinned GDScript-facing `normalmap_max_deviation_degrees` property.
-    #[var(get = get_normalmap_max_deviation_degrees, set = set_normalmap_max_deviation_degrees)]
-    normalmap_max_deviation_degrees: PhantomVar<i32>,
-    /// The pinned GDScript-facing `normalmap_tile_resolution_min` property.
-    #[var(get = get_normalmap_tile_resolution_min, set = set_normalmap_tile_resolution_min)]
-    normalmap_tile_resolution_min: PhantomVar<i32>,
-    /// The pinned GDScript-facing `normalmap_tile_resolution_max` property.
-    #[var(get = get_normalmap_tile_resolution_max, set = set_normalmap_tile_resolution_max)]
-    normalmap_tile_resolution_max: PhantomVar<i32>,
-    /// The pinned GDScript-facing `normalmap_octahedral_encoding_enabled`
-    /// property.
-    #[var(get = get_octahedral_normal_encoding, set = set_octahedral_normal_encoding)]
-    normalmap_octahedral_encoding_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `normalmap_use_gpu` property.
-    #[var(get = get_normalmap_use_gpu, set = set_normalmap_use_gpu)]
-    normalmap_use_gpu: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_enabled` property.
-    #[var(get = debug_is_draw_enabled, set = debug_set_draw_enabled)]
-    debug_draw_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_shadow_occluders` property.
-    #[var(get = debug_get_draw_shadow_occluders, set = debug_set_draw_shadow_occluders)]
-    debug_draw_shadow_occluders: PhantomVar<bool>,
     /// The pinned GDScript-facing `voxel_bounds` property.
+    #[export]
     #[var(get = get_voxel_bounds, set = set_voxel_bounds)]
     voxel_bounds: PhantomVar<Aabb>,
     /// The pinned GDScript-facing `lod_count` property.
+    #[export_group(name = "Level of detail")]
+    #[export]
     #[var(get = get_lod_count, set = set_lod_count)]
     lod_count: PhantomVar<i32>,
     /// The pinned GDScript-facing `lod_distance` property.
+    #[export]
     #[var(get = get_lod_distance, set = set_lod_distance)]
     lod_distance: PhantomVar<f32>,
+    /// The pinned GDScript-facing `secondary_lod_distance` property.
+    #[export]
+    #[var(get = get_secondary_lod_distance, set = set_secondary_lod_distance)]
+    secondary_lod_distance: PhantomVar<f32>,
+    /// The pinned GDScript-facing `lod_fade_duration` property.
+    #[export]
+    #[var(get = get_lod_fade_duration, set = set_lod_fade_duration)]
+    lod_fade_duration: PhantomVar<f32>,
     /// The pinned GDScript-facing `material` property.
-    #[var(get = get_material, set = set_material)]
+    #[export_group(name = "Material")]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "BaseMaterial3D,ShaderMaterial", get = get_material, set = set_material)]
     material: PhantomVar<Option<Gd<Material>>>,
-    /// The pinned GDScript-facing debug draw flags.
-    #[var(get = get_debug_draw_active_mesh_blocks, set = set_debug_draw_active_mesh_blocks)]
-    debug_draw_active_mesh_blocks: PhantomVar<bool>,
-    #[var(get = get_debug_draw_active_visual_and_collision_blocks, set = set_debug_draw_active_visual_and_collision_blocks)]
-    debug_draw_active_visual_and_collision_blocks: PhantomVar<bool>,
-    #[var(get = get_debug_draw_edit_boxes, set = set_debug_draw_edit_boxes)]
-    debug_draw_edit_boxes: PhantomVar<bool>,
-    #[var(get = get_debug_draw_edited_blocks, set = set_debug_draw_edited_blocks)]
-    debug_draw_edited_blocks: PhantomVar<bool>,
-    #[var(get = get_debug_draw_loaded_visual_and_collision_blocks, set = set_debug_draw_loaded_visual_and_collision_blocks)]
-    debug_draw_loaded_visual_and_collision_blocks: PhantomVar<bool>,
-    #[var(get = get_debug_draw_mesh_updates, set = set_debug_draw_mesh_updates)]
-    debug_draw_mesh_updates: PhantomVar<bool>,
-    #[var(get = get_debug_draw_modifier_bounds, set = set_debug_draw_modifier_bounds)]
-    debug_draw_modifier_bounds: PhantomVar<bool>,
-    #[var(get = get_debug_draw_octree_bounds, set = set_debug_draw_octree_bounds)]
-    debug_draw_octree_bounds: PhantomVar<bool>,
-    #[var(get = get_debug_draw_octree_nodes, set = set_debug_draw_octree_nodes)]
+    /// The pinned GDScript-facing `normalmap_enabled` property.
+    #[export_group(name = "Detail normalmaps", prefix = "normalmap_")]
+    #[export]
+    #[var(get = is_normalmap_enabled, set = set_normalmap_enabled)]
+    normalmap_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `normalmap_tile_resolution_min` property.
+    #[export]
+    #[var(get = get_normalmap_tile_resolution_min, set = set_normalmap_tile_resolution_min)]
+    normalmap_tile_resolution_min: PhantomVar<i32>,
+    /// The pinned GDScript-facing `normalmap_tile_resolution_max` property.
+    #[export]
+    #[var(get = get_normalmap_tile_resolution_max, set = set_normalmap_tile_resolution_max)]
+    normalmap_tile_resolution_max: PhantomVar<i32>,
+    /// The pinned GDScript-facing `normalmap_begin_lod_index` property.
+    #[export]
+    #[var(get = get_normalmap_begin_lod_index, set = set_normalmap_begin_lod_index)]
+    normalmap_begin_lod_index: PhantomVar<i32>,
+    /// The pinned GDScript-facing `normalmap_max_deviation_degrees` property.
+    #[export]
+    #[var(get = get_normalmap_max_deviation_degrees, set = set_normalmap_max_deviation_degrees)]
+    normalmap_max_deviation_degrees: PhantomVar<i32>,
+    /// The pinned GDScript-facing `normalmap_octahedral_encoding_enabled`
+    /// property.
+    #[export]
+    #[var(get = get_octahedral_normal_encoding, set = set_octahedral_normal_encoding)]
+    normalmap_octahedral_encoding_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `normalmap_use_gpu` property.
+    #[export]
+    #[var(get = get_normalmap_use_gpu, set = set_normalmap_use_gpu)]
+    normalmap_use_gpu: PhantomVar<bool>,
+
+    /// The pinned GDScript-facing `generate_collisions` property (plural alias
+    /// of `generate_collision`).
+    #[export_group(name = "Collisions")]
+    #[export]
+    #[var(get = get_generate_collisions, set = set_generate_collisions)]
+    generate_collisions: PhantomVar<bool>,
+    /// The pinned GDScript-facing `collision_layer` property.
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_collision_layer, set = set_collision_layer)]
+    collision_layer: PhantomVar<i32>,
+    /// The pinned GDScript-facing `collision_mask` property.
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_collision_mask, set = set_collision_mask)]
+    collision_mask: PhantomVar<i32>,
+    /// The pinned GDScript-facing `collision_lod_count` property.
+    #[export]
+    #[var(get = get_collision_lod_count, set = set_collision_lod_count)]
+    collision_lod_count: PhantomVar<i32>,
+    /// The pinned GDScript-facing `collision_update_delay` property.
+    #[export]
+    #[var(get = get_collision_update_delay, set = set_collision_update_delay)]
+    collision_update_delay: PhantomVar<i32>,
+    /// The pinned GDScript-facing `collision_margin` property.
+    #[export]
+    #[var(get = get_collision_margin, set = set_collision_margin)]
+    collision_margin: PhantomVar<f32>,
+    /// The pinned GDScript-facing `mesh_block_size` property. Must match the
+    /// data block size (currently 16) and is locked after `_ready`.
+    #[export_group(name = "Advanced")]
+    #[export]
+    #[var(get = get_mesh_block_size, set = set_mesh_block_size)]
+    mesh_block_size: PhantomVar<i32>,
+    /// The pinned GDScript-facing `full_load_mode_enabled` property.
+    #[export]
+    #[var(get = is_full_load_mode_enabled, set = set_full_load_mode_enabled)]
+    full_load_mode_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `cache_generated_blocks` property.
+    #[export]
+    #[var(get = get_cache_generated_blocks, set = set_cache_generated_blocks)]
+    cache_generated_blocks: PhantomVar<bool>,
+    /// The pinned GDScript-facing `threaded_update_enabled` property.
+    #[export]
+    #[var(get = is_threaded_update_enabled, set = set_threaded_update_enabled)]
+    threaded_update_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `use_gpu_generation` property.
+    #[export]
+    #[var(get = get_generator_use_gpu, set = set_generator_use_gpu)]
+    use_gpu_generation: PhantomVar<bool>,
+    /// The pinned GDScript-facing `streaming_system` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "Octree (legacy),Clipbox", get = get_streaming_system, set = set_streaming_system)]
+    streaming_system: PhantomVar<i32>,
+    /// The pinned GDScript-facing `debug_draw_enabled` property.
+    #[export_group(name = "Debug Drawing", prefix = "debug_")]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = debug_is_draw_enabled, set = debug_set_draw_enabled)]
+    debug_draw_enabled: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_octree_nodes, set = set_debug_draw_octree_nodes)]
     debug_draw_octree_nodes: PhantomVar<bool>,
-    #[var(get = get_debug_draw_viewer_clipboxes, set = set_debug_draw_viewer_clipboxes)]
-    debug_draw_viewer_clipboxes: PhantomVar<bool>,
-    #[var(get = get_debug_draw_volume_bounds, set = set_debug_draw_volume_bounds)]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_octree_bounds, set = set_debug_draw_octree_bounds)]
+    debug_draw_octree_bounds: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_mesh_updates, set = set_debug_draw_mesh_updates)]
+    debug_draw_mesh_updates: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_edit_boxes, set = set_debug_draw_edit_boxes)]
+    debug_draw_edit_boxes: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_volume_bounds, set = set_debug_draw_volume_bounds)]
     debug_draw_volume_bounds: PhantomVar<bool>,
-    #[var(get = get_debug_draw_voxel_metadata, set = set_debug_draw_voxel_metadata)]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_edited_blocks, set = set_debug_draw_edited_blocks)]
+    debug_draw_edited_blocks: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_modifier_bounds, set = set_debug_draw_modifier_bounds)]
+    debug_draw_modifier_bounds: PhantomVar<bool>,
+    /// The pinned GDScript-facing debug draw flags.
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_active_mesh_blocks, set = set_debug_draw_active_mesh_blocks)]
+    debug_draw_active_mesh_blocks: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_viewer_clipboxes, set = set_debug_draw_viewer_clipboxes)]
+    debug_draw_viewer_clipboxes: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_loaded_visual_and_collision_blocks, set = set_debug_draw_loaded_visual_and_collision_blocks)]
+    debug_draw_loaded_visual_and_collision_blocks: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_active_visual_and_collision_blocks, set = set_debug_draw_active_visual_and_collision_blocks)]
+    debug_draw_active_visual_and_collision_blocks: PhantomVar<bool>,
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_voxel_metadata, set = set_debug_draw_voxel_metadata)]
     debug_draw_voxel_metadata: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_shadow_occluders` property.
+    #[export]
+    #[var(usage_flags = [EDITOR], get = debug_get_draw_shadow_occluders, set = debug_set_draw_shadow_occluders)]
+    debug_draw_shadow_occluders: PhantomVar<bool>,
 }
 impl VoxelLodTerrainGD {
     /// The mesher resource, as `separate_floating_chunks` builds the meshes
@@ -1353,6 +1368,8 @@ impl INode3D for VoxelLodTerrainGD {
             debug_edit_items: Vec::new(),
             generator_resource: None,
             mesher_resource: None,
+            surface_materials: Vec::new(),
+            format_resource: None,
             stream: Default::default(),
             stream_resource: None,
             modifiers: SharedModifierStack::new(),
@@ -1419,6 +1436,10 @@ impl INode3D for VoxelLodTerrainGD {
             full_load_mode_enabled: PhantomVar::default(),
             threaded_update_enabled: PhantomVar::default(),
             use_gpu_generation: PhantomVar::default(),
+            generator: PhantomVar::default(),
+            mesher: PhantomVar::default(),
+            format: PhantomVar::default(),
+
             streaming_system: PhantomVar::default(),
             normalmap_enabled: PhantomVar::default(),
             normalmap_begin_lod_index: PhantomVar::default(),
@@ -1455,6 +1476,8 @@ impl INode3D for VoxelLodTerrainGD {
             godot_print!("VoxelLodTerrain ready — reusing retained terrain core");
             return;
         }
+        self.surface_materials =
+            crate::terrain::resolve_surface_materials(self.mesher_resource.as_ref());
 
         let lod_count_u8 = match resolve_lod_count_u8(self.lod_count_value) {
             Ok(value) => value,
@@ -1508,10 +1531,9 @@ impl INode3D for VoxelLodTerrainGD {
         data.set_bounds(bounds);
         data.set_streaming_enabled(false);
         data.set_full_load_completed(true);
-        let mut format = voxel_core::storage::VoxelFormat::new();
-        format.depths[voxel_core::storage::ChannelId::Sdf.index()] =
-            voxel_core::storage::ChannelDepth::Bit32;
-        data.set_format(format);
+        data.set_format(crate::terrain::resolve_core_format(
+            self.format_resource.as_ref(),
+        ));
 
         let generator = crate::terrain::resolve_core_generator(self.generator_resource.as_ref());
         // Blocks come out with the modifiers of the child nodes applied.
@@ -1713,6 +1735,21 @@ impl VoxelLodTerrainGD {
         self.core.as_mut()
     }
 
+    /// What the voxels of this terrain collide as, which its mesher decides.
+    pub(crate) fn collision(&self) -> crate::voxel_tool::TerrainCollision {
+        crate::voxel_tool::TerrainCollision::of_mesher(self.mesher_resource.as_ref())
+    }
+
+    /// Run `query` with read access to the terrain's voxels, once it is ready.
+    pub(crate) fn read_voxels<R>(
+        &mut self,
+        query: impl FnOnce(&mut dyn voxel_core::edition::voxel_tool::VoxelToolAccess) -> R,
+    ) -> Option<R> {
+        let core = self.core_mut()?;
+        let mut access = voxel_core::edition::voxel_tool_terrain::VoxelTerrainToolAccess::new(core);
+        Some(query(&mut access))
+    }
+
     /// The baked model library of this node's `VoxelMesherBlocky`, if it uses
     /// one with a `VoxelBlockyLibrary`.
     pub(crate) fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
@@ -1820,31 +1857,66 @@ impl VoxelLodTerrainGD {
         }
     }
 
-    /// The generator resource (VoxelGeneratorWaves/Flat/Noise/Heightmap).
+    /// The generator resource: a `VoxelGenerator` such as
+    /// `VoxelGeneratorWaves`, `Flat`, `Noise` or `Graph`. Assign it before the
+    /// terrain enters the tree; it is read when the terrain becomes ready.
     #[func]
-    fn get_generator(&self) -> Variant {
-        match &self.generator_resource {
-            Some(g) => g.to_variant(),
-            None => Variant::nil(),
+    fn get_generator(&self) -> Option<Gd<Resource>> {
+        self.generator_resource.clone()
+    }
+
+    #[func]
+    fn set_generator(&mut self, value: Option<Gd<Resource>>) {
+        if self.core.is_some() {
+            godot_error!(
+                "VoxelLodTerrain.generator: the generator is resolved once in _ready; assign it before adding the terrain to the tree"
+            );
         }
+        self.generator_resource = value;
+    }
+
+    /// The mesher resource: `VoxelMesherTransvoxel`, `VoxelMesherCubes` or
+    /// `VoxelMesherBlocky`. Assign it before the terrain enters the tree.
+    #[func]
+    fn get_mesher(&self) -> Option<Gd<Resource>> {
+        self.mesher_resource.clone()
     }
 
     #[func]
-    fn set_generator(&mut self, value: Gd<Resource>) {
-        self.generator_resource = Some(value);
-    }
-
-    #[func]
-    fn get_mesher(&self) -> Variant {
-        match &self.mesher_resource {
-            Some(mesher) => mesher.to_variant(),
-            None => Variant::nil(),
+    fn set_mesher(&mut self, value: Option<Gd<Resource>>) {
+        if self.core.is_some() {
+            godot_error!(
+                "VoxelLodTerrain.mesher: the mesher is resolved once in _ready; assign it before adding the terrain to the tree"
+            );
         }
+        self.mesher_resource = value;
+    }
+
+    /// A `VoxelFormat` giving the depth of each channel. Assign it before the
+    /// terrain enters the tree. Without one the terrain uses a 32-bit SDF.
+    #[func]
+    fn get_format(&self) -> Option<Gd<Resource>> {
+        self.format_resource.clone()
     }
 
     #[func]
-    fn set_mesher(&mut self, value: Gd<Resource>) {
-        self.mesher_resource = Some(value);
+    fn set_format(&mut self, value: Option<Gd<Resource>>) {
+        if let Some(resource) = &value {
+            if resource
+                .clone()
+                .try_cast::<crate::resources::VoxelFormatGD>()
+                .is_err()
+            {
+                godot_error!("VoxelLodTerrain.format must be a VoxelFormat");
+                return;
+            }
+        }
+        if self.core.is_some() {
+            godot_error!(
+                "VoxelLodTerrain.format: the format is resolved once in _ready; assign it before adding the terrain to the tree"
+            );
+        }
+        self.format_resource = value;
     }
 
     #[func]
@@ -3068,6 +3140,7 @@ impl VoxelLodTerrainGD {
         let material_override = self.material_override.clone();
         let style = crate::terrain::RenderBlockStyle {
             material_override: material_override.as_ref(),
+            surface_materials: &self.surface_materials,
             look: self.look(),
             collision: self.collision_policy(),
         };
@@ -3288,13 +3361,13 @@ impl VoxelLodTerrainGD {
 #[class(base = RefCounted, tool, rename = VoxelBlockRaycastResult)]
 pub struct VoxelBlockRaycastResultGD {
     base: Base<RefCounted>,
-    #[var]
+    #[export]
     voxel_id: i64,
-    #[var]
+    #[export]
     hit_x: i32,
-    #[var]
+    #[export]
     hit_y: i32,
-    #[var]
+    #[export]
     hit_z: i32,
 }
 #[godot_api]
@@ -3863,9 +3936,8 @@ mod validation_tests {
     }
 
     #[test]
-    fn script_work_limits_reject_oversized_pass_and_path_counts_without_replacing_state() {
+    fn script_work_limits_reject_oversized_pass_counts_without_replacing_state() {
         assert!(validate_multipass_count(MAX_MULTIPASS_PASSES + 1).is_err());
-        assert!(validate_carve_path_steps(MAX_CARVE_PATH_STEPS + 1).is_err());
 
         let mut pass_count = 2;
         if let Ok(next) = validate_multipass_count(MAX_MULTIPASS_PASSES + 1) {
@@ -3897,52 +3969,12 @@ mod validation_tests {
     }
 
     #[test]
-    fn carve_path_compound_work_rejects_individually_valid_inputs() {
-        let buffer_size = voxel_core::math::Vector3i::new(64, 64, 64);
-        let modest_stamp_volume = 8 * 8 * 8;
-        assert!(validate_carve_path_steps(MAX_CARVE_PATH_STEPS).is_ok());
-        assert_eq!(validate_finite_nonnegative_float(4.0), Ok(4.0));
-        assert_eq!(floor_to_i32(4.0), Ok(4));
-        assert_eq!(
-            max_clipped_stamp_volume(4, buffer_size),
-            Ok(modest_stamp_volume)
-        );
-        assert!(validate_carve_path_work(MAX_CARVE_PATH_STEPS, modest_stamp_volume).is_err());
-    }
-
-    #[test]
-    fn carve_path_compound_work_accepts_an_ordinary_workload() {
-        let default_stamp_volume = 4 * 4 * 4;
-        assert_eq!(
-            validate_carve_path_work(MAX_CARVE_PATH_STEPS, default_stamp_volume),
-            Ok(4_194_368)
-        );
-    }
-
-    #[test]
-    fn carve_path_compound_work_rejects_overflow() {
-        assert!(validate_carve_path_work(2, u64::MAX).is_err());
-    }
-
-    #[test]
-    fn checked_volume_and_clipped_stamp_volume_use_checked_arithmetic() {
+    fn checked_volume_uses_checked_arithmetic() {
         let size = voxel_core::math::Vector3i::new(2, 3, 4);
         assert_eq!(checked_nonnegative_volume(size), Ok(24));
-        assert_eq!(max_clipped_stamp_volume(4, size), Ok(24));
-        assert_eq!(max_clipped_stamp_volume(0, size), Ok(0));
 
         let overflowing = voxel_core::math::Vector3i::new(i32::MAX, i32::MAX, i32::MAX);
         assert!(checked_nonnegative_volume(overflowing).is_err());
-    }
-
-    #[test]
-    fn carve_path_stamp_range_rejects_a_late_endpoint_before_stamping() {
-        let start = voxel_core::math::Vector3i::zero();
-        let ordinary_target = voxel_core::math::Vector3i::new(100, 20, 10);
-        assert!(validate_carve_path_stamp_range(start, ordinary_target, 5, 2).is_ok());
-
-        let overflowing_target = voxel_core::math::Vector3i::new(i32::MAX, 0, 0);
-        assert!(validate_carve_path_stamp_range(start, overflowing_target, 0, 1).is_err());
     }
 
     #[test]
@@ -4438,27 +4470,34 @@ pub struct VoxelMeshSDFGD {
     voxel_buffer: RwLock<Option<Gd<crate::voxel_buffer::VoxelBufferGD>>>,
     /// A bake started by `bake_async` and not collected yet.
     pending: Mutex<Option<PendingBake>>,
-    /// The pinned GDScript-facing `_data` property.
-    #[var(get = _get_data, set = _set_data)]
-    _data: PhantomVar<VarDictionary>,
-    /// The pinned GDScript-facing `bake_mode` property.
-    #[var(get = get_bake_mode, set = set_bake_mode)]
-    bake_mode: PhantomVar<i64>,
-    /// The pinned GDScript-facing `boundary_sign_fix_enabled` property.
-    #[var(get = is_boundary_sign_fix_enabled, set = set_boundary_sign_fix_enabled)]
-    boundary_sign_fix_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `mesh` property.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "Mesh", get = get_mesh, set = set_mesh)]
+    mesh: PhantomVar<Option<Gd<Mesh>>>,
     /// The pinned GDScript-facing `cell_count` property.
-    #[var(get = get_cell_count, set = set_cell_count)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "2,256,1", get = get_cell_count, set = set_cell_count)]
     cell_count: PhantomVar<i32>,
     /// The pinned GDScript-facing `margin_ratio` property.
-    #[var(get = get_margin_ratio, set = set_margin_ratio)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0,1,0.01", get = get_margin_ratio, set = set_margin_ratio)]
     margin_ratio: PhantomVar<f32>,
-    /// The pinned GDScript-facing `mesh` property.
-    #[var(get = get_mesh, set = set_mesh)]
-    mesh: PhantomVar<Option<Gd<Mesh>>>,
+    /// The pinned GDScript-facing `bake_mode` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "AccurateNaive,AccuratePartitioned,ApproxInterp,FloodFill", get = get_bake_mode, set = set_bake_mode)]
+    bake_mode: PhantomVar<i64>,
     /// The pinned GDScript-facing `partition_subdiv` property.
-    #[var(get = get_partition_subdiv, set = set_partition_subdiv)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "2,255,1", get = get_partition_subdiv, set = set_partition_subdiv)]
     partition_subdiv: PhantomVar<i32>,
+    /// The pinned GDScript-facing `boundary_sign_fix_enabled` property.
+    #[export]
+    #[var(get = is_boundary_sign_fix_enabled, set = set_boundary_sign_fix_enabled)]
+    boundary_sign_fix_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `_data` property.
+    #[export]
+    #[var(usage_flags = [STORAGE], get = _get_data, set = _set_data)]
+    _data: PhantomVar<VarDictionary>,
 }
 
 #[godot_api]
@@ -4898,33 +4937,39 @@ impl VoxelMeshSDFGD {
 #[class(base = Resource, tool, rename = VoxelBlockyType)]
 pub struct VoxelBlockyTypeGD {
     base: Base<Resource>,
-    #[var]
-    name: GString,
-    #[var]
-    transparent: bool,
-    #[var]
-    solid: bool,
+    /// The pinned GDScript-facing `unique_name` property.
+    #[export]
+    #[var(get = get_unique_name, set = set_unique_name)]
+    unique_name: PhantomVar<StringName>,
+    /// The pinned GDScript-facing `base_model` property. Any blocky model
+    /// fits: the concrete kinds are siblings of `VoxelBlockyModel` here.
+    #[export]
+    #[var(get = get_base_model, set = set_base_model)]
+    base_model: PhantomVar<Option<Gd<Resource>>>,
+    /// The pinned GDScript-facing `attributes` property. Untyped, so
+    /// GDScript's array literals convert; each entry must be an attribute.
+    #[export]
+    #[var(get = get_attributes, set = set_attributes)]
+    attributes: PhantomVar<Array<Variant>>,
     // -----------------------------------------------------------------
     // Pinned VoxelBlockyType properties (upstream 5828cbeb).
     // The type is a data carrier; canonical properties are stored
     // faithfully so GDScript reads round-trip.
     // -----------------------------------------------------------------
-    attributes_value: Array<Gd<VoxelBlockyAttributeGD>>,
-    base_model_value: Option<Gd<VoxelBlockyModelGD>>,
+    attributes_value: Array<Gd<Resource>>,
+    base_model_value: Option<Gd<Resource>>,
     unique_name_value: StringName,
     variant_models_data_value: Array<Variant>,
-    /// The pinned GDScript-facing `attributes` property.
-    #[var(get = get_attributes, set = set_attributes)]
-    attributes: PhantomVar<Array<Gd<VoxelBlockyAttributeGD>>>,
-    /// The pinned GDScript-facing `base_model` property.
-    #[var(get = get_base_model, set = set_base_model)]
-    base_model: PhantomVar<Option<Gd<VoxelBlockyModelGD>>>,
-    /// The pinned GDScript-facing `unique_name` property.
-    #[var(get = get_unique_name, set = set_unique_name)]
-    unique_name: PhantomVar<StringName>,
     /// The pinned GDScript-facing `_variant_models_data` property.
+    #[export]
     #[var(get = _get_variant_models_data, set = _set_variant_models_data)]
     _variant_models_data: PhantomVar<Array<Variant>>,
+    #[export]
+    name: GString,
+    #[export]
+    transparent: bool,
+    #[export]
+    solid: bool,
 }
 #[godot_api]
 impl IResource for VoxelBlockyTypeGD {
@@ -4970,19 +5015,28 @@ impl VoxelBlockyTypeGD {
     const MAX_ATTRIBUTES: i64 = 4;
 
     /// Returns the rotation attribute of this type, or null if it has none
-    /// (canonical `get_rotation_attribute`).
+    /// (canonical `get_rotation_attribute`). Only a concrete attribute class
+    /// knows whether it rotates, so each answers for itself.
     #[func]
-    fn get_rotation_attribute(&self) -> Option<Gd<VoxelBlockyAttributeGD>> {
-        self.attributes_value
-            .iter_shared()
-            .find(|attribute| attribute.bind().is_rotation())
+    fn get_rotation_attribute(&self) -> Option<Gd<Resource>> {
+        self.attributes_value.iter_shared().find(|attribute| {
+            let mut attribute = attribute.clone();
+            attribute
+                .call("is_rotation", &[])
+                .try_to::<bool>()
+                .unwrap_or(false)
+        })
     }
 
     /// Explicitly sets which model to use for a given combination of
     /// attributes (canonical `set_variant_model`). The `key` is an Array of
     /// attribute values; the binding records the assignment faithfully.
     #[func]
-    fn set_variant_model(&mut self, key: Array<Variant>, model: Gd<VoxelBlockyModelGD>) {
+    fn set_variant_model(&mut self, key: Array<Variant>, model: Gd<Resource>) {
+        if !crate::blocky_model::is_blocky_model(&model) {
+            godot_error!("VoxelBlockyType.set_variant_model: the model must be a VoxelBlockyModel");
+            return;
+        }
         // Record the (key, model) pairing in `_variant_models_data` as a
         // two-element Array, faithfully preserving round-trip semantics.
         let mut entry: Array<Variant> = Array::new();
@@ -4993,32 +5047,58 @@ impl VoxelBlockyTypeGD {
 
     /// Getter for the canonical `attributes` property.
     #[func]
-    fn get_attributes(&self) -> Array<Gd<VoxelBlockyAttributeGD>> {
-        self.attributes_value.clone()
+    fn get_attributes(&self) -> Array<Variant> {
+        self.attributes_value
+            .iter_shared()
+            .map(|attribute| attribute.to_variant())
+            .collect()
     }
 
     /// Setter for the canonical `attributes` property. Enforces the
-    /// `MAX_ATTRIBUTES` cap.
+    /// `MAX_ATTRIBUTES` cap; every entry must be a `VoxelBlockyAttribute`.
+    /// The concrete attribute classes are siblings of that base here, so each
+    /// is taken by its class.
     #[func]
-    fn set_attributes(&mut self, attributes: Array<Gd<VoxelBlockyAttributeGD>>) {
+    fn set_attributes(&mut self, attributes: Array<Variant>) {
         if attributes.len() as i64 > Self::MAX_ATTRIBUTES {
             godot_error!(
                 "VoxelBlockyType.set_attributes: attribute count must be <= MAX_ATTRIBUTES (4)"
             );
             return;
         }
-        self.attributes_value = attributes;
+        let mut valid: Array<Gd<Resource>> = Array::new();
+        for attribute in attributes.iter_shared() {
+            match attribute.try_to::<Gd<Resource>>() {
+                Ok(resource) if crate::blocky_model::is_blocky_attribute(&resource) => {
+                    valid.push(&resource);
+                }
+                _ => {
+                    godot_error!(
+                        "VoxelBlockyType.set_attributes: every attribute must be a VoxelBlockyAttribute"
+                    );
+                    return;
+                }
+            }
+        }
+        self.attributes_value = valid;
     }
 
     /// Getter for the canonical `base_model` property. Returns null if unset.
     #[func]
-    fn get_base_model(&self) -> Option<Gd<VoxelBlockyModelGD>> {
+    fn get_base_model(&self) -> Option<Gd<Resource>> {
         self.base_model_value.clone()
     }
 
     /// Setter for the canonical `base_model` property.
     #[func]
-    fn set_base_model(&mut self, model: Option<Gd<VoxelBlockyModelGD>>) {
+    fn set_base_model(&mut self, model: Option<Gd<Resource>>) {
+        if model
+            .as_ref()
+            .is_some_and(|model| !crate::blocky_model::is_blocky_model(model))
+        {
+            godot_error!("VoxelBlockyType.set_base_model: the model must be a VoxelBlockyModel");
+            return;
+        }
         self.base_model_value = model;
     }
 
@@ -5048,75 +5128,53 @@ impl VoxelBlockyTypeGD {
 }
 
 // ---------------------------------------------------------------------------
-// VoxelBlockyModelGD — Resource for one blocky model
+// VoxelBlockyModelGD — the base class of blocky models
 // ---------------------------------------------------------------------------
-/// A baked blocky model (geometry + AO). Part of VoxelBlockyLibraryGD.
+/// The base class of blocky models. On its own it has no geometry, so it
+/// bakes to an empty model that still carries its settings. The concrete
+/// model classes are its siblings here rather than its subclasses (gdext
+/// cannot inherit extension classes), so each of them carries this whole
+/// surface too: see [`crate::blocky_model`].
+///
+/// Each surface of a model also has the dynamic properties
+/// `material_override_i` and `collision_enabled_i`.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelBlockyModel)]
 pub struct VoxelBlockyModelGD {
     base: Base<Resource>,
-    #[var]
-    material_index: i32,
-    // -----------------------------------------------------------------
-    // Pinned VoxelBlockyModel properties (upstream 5828cbeb).
-    // The blocky model is a data carrier; canonical properties are stored
-    // faithfully so GDScript reads round-trip.
-    // -----------------------------------------------------------------
-    collision_aabbs_value: Array<Aabb>,
-    collision_mask_value: i32,
-    color_value: Color,
-    culls_neighbors_value: bool,
-    lod_skirts_enabled_value: bool,
-    random_tickable_value: bool,
-    tags_mask_value: i32,
-    transparency_index_value: i32,
-    mesh_ortho_rotation_index_value: i32,
-    /// Per-surface material overrides keyed by surface index.
-    material_overrides: HashMap<i32, Gd<Material>>,
-    /// Per-surface mesh-collision-enabled flags keyed by surface index.
-    mesh_collision_enabled: HashMap<i32, bool>,
-    /// The pinned GDScript-facing `collision_aabbs` property.
-    #[var(get = get_collision_aabbs, set = set_collision_aabbs)]
-    collision_aabbs: PhantomVar<Array<Aabb>>,
-    /// The pinned GDScript-facing `collision_mask` property.
-    #[var(get = get_collision_mask, set = set_collision_mask)]
-    collision_mask: PhantomVar<i32>,
-    /// The pinned GDScript-facing `color` property.
+    common: crate::blocky_model::BlockyModelCommon,
+    #[export]
     #[var(get = get_color, set = set_color)]
     color: PhantomVar<Color>,
-    /// The pinned GDScript-facing `culls_neighbors` property.
-    #[var(get = get_culls_neighbors, set = set_culls_neighbors)]
-    culls_neighbors: PhantomVar<bool>,
-    /// The pinned GDScript-facing `lod_skirts_enabled` property.
-    #[var(get = get_lod_skirts_enabled, set = set_lod_skirts_enabled)]
-    lod_skirts_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `random_tickable` property.
-    #[var(get = is_random_tickable, set = set_random_tickable)]
-    random_tickable: PhantomVar<bool>,
-    /// The pinned GDScript-facing `tags_mask` property.
-    #[var(get = get_tags_mask, set = set_tags_mask)]
-    tags_mask: PhantomVar<i32>,
-    /// The pinned GDScript-facing `transparency_index` property.
+    #[export]
     #[var(get = get_transparency_index, set = set_transparency_index)]
     transparency_index: PhantomVar<i32>,
+    #[export]
+    #[var(get = get_culls_neighbors, set = set_culls_neighbors)]
+    culls_neighbors: PhantomVar<bool>,
+    #[export]
+    #[var(get = is_random_tickable, set = set_random_tickable)]
+    random_tickable: PhantomVar<bool>,
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_tags_mask, set = set_tags_mask)]
+    tags_mask: PhantomVar<i32>,
+    #[export]
+    #[var(get = get_lod_skirts_enabled, set = set_lod_skirts_enabled)]
+    lod_skirts_enabled: PhantomVar<bool>,
+    #[export_group(name = "Box collision")]
+    #[export]
+    #[var(get = get_collision_aabbs, set = set_collision_aabbs)]
+    collision_aabbs: PhantomVar<Array<Aabb>>,
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_collision_mask, set = set_collision_mask)]
+    collision_mask: PhantomVar<i32>,
 }
 #[godot_api]
 impl IResource for VoxelBlockyModelGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            material_index: 0,
-            collision_aabbs_value: Array::new(),
-            collision_mask_value: 1,
-            color_value: Color::from_rgba(1.0, 1.0, 1.0, 1.0),
-            culls_neighbors_value: true,
-            lod_skirts_enabled_value: true,
-            random_tickable_value: false,
-            tags_mask_value: 1,
-            transparency_index_value: 0,
-            mesh_ortho_rotation_index_value: 0,
-            material_overrides: HashMap::new(),
-            mesh_collision_enabled: HashMap::new(),
+            common: crate::blocky_model::BlockyModelCommon::new(),
             collision_aabbs: PhantomVar::default(),
             collision_mask: PhantomVar::default(),
             color: PhantomVar::default(),
@@ -5127,228 +5185,31 @@ impl IResource for VoxelBlockyModelGD {
             transparency_index: PhantomVar::default(),
         }
     }
-}
 
-impl VoxelBlockyModelGD {
-    /// Engine-agnostic model carrying this resource's flags. The base model
-    /// has no geometry of its own (upstream `VoxelBlockyModel` bakes with no
-    /// surface); subclasses such as the cube provide it.
-    pub(crate) fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
-        let color = voxel_core::math::Color::new(
-            self.color_value.r,
-            self.color_value.g,
-            self.color_value.b,
-            self.color_value.a,
-        );
-        let box_collision_aabbs = self
-            .collision_aabbs_value
-            .iter_shared()
-            .map(|aabb| {
-                let (min, max) = (aabb.position, aabb.position + aabb.size);
-                voxel_core::meshers::blocky::Aabb::new(
-                    voxel_core::math::Vector3f::new(min.x, min.y, min.z),
-                    voxel_core::math::Vector3f::new(max.x, max.y, max.z),
-                )
-            })
-            .collect();
-        voxel_core::meshers::blocky::BakedModel {
-            color,
-            culls_neighbors: self.culls_neighbors_value,
-            is_random_tickable: self.random_tickable_value,
-            tags_mask: self.tags_mask_value as u32,
-            transparency_index: self.transparency_index_value.clamp(0, 255) as u8,
-            lod_skirts: self.lod_skirts_enabled_value,
-            box_collision_mask: self.collision_mask_value as u32,
-            box_collision_aabbs,
-            ..Default::default()
-        }
+    fn on_get_property_list(&mut self) -> Vec<godot::register::info::PropertyInfo> {
+        self.common.property_list()
+    }
+
+    fn on_get(&self, property: StringName) -> Option<Variant> {
+        self.common.get_property(&property)
+    }
+
+    fn on_set(&mut self, property: StringName, value: Variant) -> bool {
+        self.common.set_property(&property, value)
     }
 }
 
-#[godot_api]
+crate::blocky_model::blocky_model_items!(VoxelBlockyModelGD,);
+
 impl VoxelBlockyModelGD {
-    /// Whether this model has a material assigned (material_index > 0).
-    #[func]
-    fn has_material(&self) -> bool {
-        self.material_index >= 0
+    /// Copy the settings into a model being baked.
+    pub(crate) fn bake_into(
+        &self,
+        baked: &mut voxel_core::meshers::blocky::BakedModel,
+        materials: &mut crate::blocky_model::MaterialIndexer,
+    ) {
+        self.common.bake_into(baked, materials);
     }
-
-    // -----------------------------------------------------------------
-    // Canonical pinned VoxelBlockyModel API (upstream 5828cbeb).
-    // -----------------------------------------------------------------
-
-    /// Getter for the canonical `collision_aabbs` property.
-    #[func]
-    fn get_collision_aabbs(&self) -> Array<Aabb> {
-        self.collision_aabbs_value.clone()
-    }
-
-    #[func]
-    fn set_collision_aabbs(&mut self, aabbs: Array<Aabb>) {
-        self.collision_aabbs_value = aabbs;
-    }
-
-    /// Getter for the canonical `collision_mask` property.
-    #[func]
-    fn get_collision_mask(&self) -> i32 {
-        self.collision_mask_value
-    }
-
-    #[func]
-    fn set_collision_mask(&mut self, mask: i32) {
-        self.collision_mask_value = mask;
-    }
-
-    /// The canonical `color` property.
-    #[func]
-    pub(crate) fn get_color(&self) -> Color {
-        self.color_value
-    }
-
-    #[func]
-    fn set_color(&mut self, color: Color) {
-        self.color_value = color;
-    }
-
-    /// Getter for the canonical `culls_neighbors` property.
-    #[func]
-    fn get_culls_neighbors(&self) -> bool {
-        self.culls_neighbors_value
-    }
-
-    #[func]
-    fn set_culls_neighbors(&mut self, enabled: bool) {
-        self.culls_neighbors_value = enabled;
-    }
-
-    /// Getter for the canonical `lod_skirts_enabled` property.
-    #[func]
-    fn get_lod_skirts_enabled(&self) -> bool {
-        self.lod_skirts_enabled_value
-    }
-
-    #[func]
-    fn set_lod_skirts_enabled(&mut self, enabled: bool) {
-        self.lod_skirts_enabled_value = enabled;
-    }
-
-    /// Getter for the canonical `random_tickable` property.
-    #[func]
-    fn is_random_tickable(&self) -> bool {
-        self.random_tickable_value
-    }
-
-    #[func]
-    fn set_random_tickable(&mut self, enabled: bool) {
-        self.random_tickable_value = enabled;
-    }
-
-    /// Getter for the canonical `tags_mask` property.
-    #[func]
-    fn get_tags_mask(&self) -> i32 {
-        self.tags_mask_value
-    }
-
-    #[func]
-    fn set_tags_mask(&mut self, mask: i32) {
-        self.tags_mask_value = mask;
-    }
-
-    /// Getter for the canonical `transparency_index` property.
-    #[func]
-    fn get_transparency_index(&self) -> i32 {
-        self.transparency_index_value
-    }
-
-    #[func]
-    fn set_transparency_index(&mut self, index: i32) {
-        if index < 0 {
-            godot_error!("VoxelBlockyModel.set_transparency_index: index must be >= 0");
-            return;
-        }
-        self.transparency_index_value = index;
-    }
-
-    /// Gets the 90-degree rotation ID that will be applied to the model when
-    /// the library is baked (canonical `get_mesh_ortho_rotation_index`).
-    #[func]
-    fn get_mesh_ortho_rotation_index(&self) -> i32 {
-        self.mesh_ortho_rotation_index_value
-    }
-
-    /// Sets the 90-degree rotation ID (one of 24 possible rotations).
-    #[func]
-    fn set_mesh_ortho_rotation_index(&mut self, i: i32) {
-        if i < 0 {
-            godot_error!("VoxelBlockyModel.set_mesh_ortho_rotation_index: i must be >= 0");
-            return;
-        }
-        self.mesh_ortho_rotation_index_value = i;
-    }
-
-    /// Rotates the model 90 degrees around the given axis (canonical
-    /// `rotate_90`). The axis is a `Vector3i.Axis` enum (0=X, 1=Y, 2=Z).
-    #[func]
-    fn rotate_90(&mut self, axis: i32, clockwise: bool) {
-        if !(0..=2).contains(&axis) {
-            godot_error!("VoxelBlockyModel.rotate_90: axis must be 0, 1 or 2");
-            return;
-        }
-        // Track the rotation as a 24-state ortho index; this binding only
-        // records the intent, the actual mesh is baked by the mesher.
-        let step = if clockwise { 1 } else { 3 };
-        self.mesh_ortho_rotation_index_value = (self.mesh_ortho_rotation_index_value + step) % 4;
-    }
-
-    /// Gets the material override for a specific surface (canonical
-    /// `get_material_override`). Returns null if none set.
-    #[func]
-    fn get_material_override(&self, index: i32) -> Option<Gd<Material>> {
-        self.material_overrides.get(&index).cloned()
-    }
-
-    /// Sets a material override for a specific surface (canonical
-    /// `set_material_override`).
-    #[func]
-    fn set_material_override(&mut self, index: i32, material: Option<Gd<Material>>) {
-        if let Some(material) = material {
-            self.material_overrides.insert(index, material);
-        } else {
-            self.material_overrides.remove(&index);
-        }
-    }
-
-    /// Tells if a specific surface produces mesh-based collisions (canonical
-    /// `is_mesh_collision_enabled`).
-    #[func]
-    fn is_mesh_collision_enabled(&self, surface_index: i32) -> bool {
-        self.mesh_collision_enabled
-            .get(&surface_index)
-            .copied()
-            .unwrap_or(true)
-    }
-
-    /// Enables or disables mesh-based collision on a specific surface
-    /// (canonical `set_mesh_collision_enabled`).
-    #[func]
-    fn set_mesh_collision_enabled(&mut self, surface_index: i32, enabled: bool) {
-        self.mesh_collision_enabled.insert(surface_index, enabled);
-    }
-
-    #[constant]
-    const SIDE_NEGATIVE_X: i32 = 1;
-    #[constant]
-    const SIDE_POSITIVE_X: i32 = 0;
-    #[constant]
-    const SIDE_NEGATIVE_Y: i32 = 2;
-    #[constant]
-    const SIDE_POSITIVE_Y: i32 = 3;
-    #[constant]
-    const SIDE_NEGATIVE_Z: i32 = 4;
-    #[constant]
-    const SIDE_POSITIVE_Z: i32 = 5;
-    #[constant]
-    const SIDE_COUNT: i32 = 6;
 }
 
 // ---------------------------------------------------------------------------
@@ -5438,6 +5299,7 @@ pub struct VoxelBlockyAttributeAxisGD {
     // -----------------------------------------------------------------
     horizontal_only_value: bool,
     /// The pinned GDScript-facing `horizontal_only` property.
+    #[export]
     #[var(get = is_horizontal_only, set = set_horizontal_only)]
     horizontal_only: PhantomVar<bool>,
 }
@@ -5531,6 +5393,7 @@ pub struct VoxelBlockyAttributeRotationGD {
     // -----------------------------------------------------------------
     horizontal_only_value: bool,
     /// The pinned GDScript-facing `horizontal_only` property.
+    #[export]
     #[var(get = is_horizontal_roll_enabled, set = set_horizontal_roll_enabled)]
     horizontal_only: PhantomVar<bool>,
 }
@@ -5594,6 +5457,7 @@ pub struct VoxelBlockyAttributeDirectionGD {
     // -----------------------------------------------------------------
     horizontal_only_value: bool,
     /// The pinned GDScript-facing `horizontal_only` property.
+    #[export]
     #[var(get = is_horizontal_only, set = set_horizontal_only)]
     horizontal_only: PhantomVar<bool>,
 }
@@ -5710,14 +5574,17 @@ pub struct VoxelBlockyAttributeCustomGD {
     /// Per-value display names keyed by value index.
     value_names: HashMap<i32, StringName>,
     /// The pinned GDScript-facing `attribute_name` property.
+    #[export]
     #[var(get = get_attribute_name, set = set_attribute_name)]
     attribute_name: PhantomVar<StringName>,
-    /// The pinned GDScript-facing `default_value` property.
-    #[var(get = get_default_value, set = set_default_value)]
-    default_value: PhantomVar<i32>,
     /// The pinned GDScript-facing `value_count` property.
+    #[export]
     #[var(get = get_value_count, set = set_value_count)]
     value_count: PhantomVar<i32>,
+    /// The pinned GDScript-facing `default_value` property.
+    #[export]
+    #[var(get = get_default_value, set = set_default_value)]
+    default_value: PhantomVar<i32>,
 }
 #[godot_api]
 impl IResource for VoxelBlockyAttributeCustomGD {
@@ -5842,11 +5709,14 @@ pub struct VoxelBlockyTypeLibraryGD {
     id_map_data: PackedStringArray,
     /// name -> default model index (built from `_id_map_data`).
     id_map: HashMap<String, i32>,
-    /// The pinned GDScript-facing `types` property.
+    /// The pinned GDScript-facing `types` property. Untyped, so GDScript's
+    /// array literals convert; each entry must be a `VoxelBlockyType`.
+    #[export]
     #[var(get = get_types, set = set_types)]
-    types: PhantomVar<Array<Gd<VoxelBlockyTypeGD>>>,
+    types: PhantomVar<Array<Variant>>,
     /// The pinned GDScript-facing `_id_map_data` property.
-    #[var(get = _get_id_map_data, set = _set_id_map_data)]
+    #[export]
+    #[var(usage_flags = [STORAGE], get = _get_id_map_data, set = _set_id_map_data)]
     _id_map_data: PhantomVar<PackedStringArray>,
 }
 #[godot_api]
@@ -5918,12 +5788,28 @@ impl VoxelBlockyTypeLibraryGD {
 
     /// Getter for the canonical `types` property.
     #[func]
-    fn get_types(&self) -> Array<Gd<VoxelBlockyTypeGD>> {
-        self.types_value.clone()
+    fn get_types(&self) -> Array<Variant> {
+        self.types_value
+            .iter_shared()
+            .map(|ty| ty.to_variant())
+            .collect()
     }
 
     #[func]
-    fn set_types(&mut self, types: Array<Gd<VoxelBlockyTypeGD>>) {
+    fn set_types(&mut self, types: Array<Variant>) {
+        let mut valid: Array<Gd<VoxelBlockyTypeGD>> = Array::new();
+        for entry in types.iter_shared() {
+            match entry.try_to::<Gd<VoxelBlockyTypeGD>>() {
+                Ok(ty) => valid.push(&ty),
+                _ => {
+                    godot_error!(
+                        "VoxelBlockyTypeLibrary.set_types: every entry must be a VoxelBlockyType"
+                    );
+                    return;
+                }
+            }
+        }
+        let types = valid;
         self.types_value = types;
         self.type_count = i32::try_from(self.types_value.len()).unwrap_or(i32::MAX);
     }
@@ -6095,257 +5981,235 @@ impl VoxelBlockyTypeLibraryGD {
 }
 
 // ---------------------------------------------------------------------------
-// VoxelBoxMoverGD — Node for box-based terrain editing
+// VoxelBoxMoverGD — move-and-slide against voxel boxes
 // ---------------------------------------------------------------------------
-/// A `Node3D` that moves a box through terrain, editing voxels in its path.
-/// Wraps [`voxel_core::edition::ops::VoxelToolBuffer::do_box`] — `carve_path`
-/// stamps a box at each integer step from the node's position to a target,
-/// returning the number of voxels edited.
+/// Move-and-slide against the boxes of blocky voxels, like Minecraft physics.
+/// Keep one per character and ask it, every frame, how far the character may
+/// move:
+///
+/// ```gdscript
+/// var motion = Vector3(0, 0, -10 * delta) # move forward
+/// motion = box_mover.get_motion(character_position, motion, character_aabb, terrain)
+/// character_position += motion
+/// ```
+///
+/// Wraps [`voxel_core::edition::box_mover::BoxMover`]. The terrain's mesher
+/// decides what is solid: the collision boxes of blocky models, or a full
+/// cube for every non-empty voxel of the cubes mesher. A smooth terrain has no
+/// boxes, so nothing stops the box there.
 #[derive(GodotClass)]
-#[class(base = Node3D, tool, rename = VoxelBoxMover)]
+#[class(base = RefCounted, tool, rename = VoxelBoxMover)]
 pub struct VoxelBoxMoverGD {
-    base: Base<Node3D>,
-    /// Half-size of the stamping box (voxel units).
-    #[var]
-    box_size: f32,
-    /// Collision mask used to detect collidable voxels (backing field for the
-    /// canonical `collision_mask` property). Bit `i` selects voxel id `i`.
-    collision_mask_value: i32,
-    /// Maximum height climbable as stairs (backing field for the canonical
-    /// `max_step_height` property).
-    max_step_height_value: f32,
-    /// Whether step climbing is enabled (backing field for the canonical
-    /// `step_climbing_enabled` property).
-    step_climbing_enabled_value: bool,
-    /// Records whether the last `get_motion` call climbed a step.
-    has_stepped_up_value: bool,
+    base: Base<RefCounted>,
+    mover: voxel_core::edition::box_mover::BoxMover,
 }
 #[godot_api]
-impl INode3D for VoxelBoxMoverGD {
-    fn init(base: Base<Node3D>) -> Self {
+impl IRefCounted for VoxelBoxMoverGD {
+    fn init(base: Base<RefCounted>) -> Self {
         Self {
             base,
-            box_size: 2.0,
-            collision_mask_value: 1,
-            max_step_height_value: 0.0,
-            step_climbing_enabled_value: false,
-            has_stepped_up_value: false,
+            mover: voxel_core::edition::box_mover::BoxMover::new(),
         }
     }
+}
+
+/// How the terrain's voxels get in the way, when they do.
+fn box_mover_source(
+    collision: &crate::voxel_tool::TerrainCollision,
+) -> Option<voxel_core::edition::box_mover::CollisionSource<'_>> {
+    use voxel_core::edition::box_mover::CollisionSource;
+    match collision {
+        crate::voxel_tool::TerrainCollision::Blocky(library) => {
+            Some(CollisionSource::Blocky(library))
+        }
+        crate::voxel_tool::TerrainCollision::FullCubes { channel } => {
+            Some(CollisionSource::FullCubes { channel: *channel })
+        }
+        crate::voxel_tool::TerrainCollision::Smooth => {
+            godot_error!(
+                "VoxelBoxMover: the terrain's mesher gives no boxes to collide with; use blocky or cubes voxels"
+            );
+            None
+        }
+    }
+}
+
+fn report_box_mover_error(error: voxel_core::edition::box_mover::BoxMoverError, caller: &str) {
+    use voxel_core::edition::box_mover::BoxMoverError;
+    match error {
+        BoxMoverError::NonFiniteInput => {
+            godot_error!("VoxelBoxMover.{caller}: the box, its motion or the step height is not a number");
+        }
+        BoxMoverError::QueryTooLarge => godot_error!(
+            "VoxelBoxMover.{caller}: the box, its motion and the step height reach over more voxels than one query may read"
+        ),
+        BoxMoverError::SingularTransform => {
+            godot_error!("VoxelBoxMover.{caller}: the terrain's transform cannot be inverted");
+        }
+    }
+}
+
+fn report_terrain_query_error(error: crate::voxel_tool::TerrainQueryError, caller: &str) {
+    use crate::voxel_tool::TerrainQueryError;
+    match error {
+        TerrainQueryError::NotATerrain => {
+            godot_error!(
+                "VoxelBoxMover.{caller}: the terrain must be a VoxelTerrain or a VoxelLodTerrain"
+            );
+        }
+        TerrainQueryError::NotReady => {
+            godot_error!("VoxelBoxMover.{caller}: the terrain is not in the tree or not ready yet")
+        }
+    }
+}
+
+fn is_finite_vector(v: Vector3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
 #[godot_api]
 impl VoxelBoxMoverGD {
-    /// Stamp a solid box at each integer step along the line from the node's
-    /// current position to `(target_x,target_y,target_z)` into a
-    /// `VoxelBufferGD`'s Type channel. `origin_x` offsets the stamp into the
-    /// buffer's local space. Returns the number of steps stamped, or -1 if
-    /// `buffer` is not a `VoxelBufferGD`.
-    #[func]
-    fn carve_path(
-        &self,
-        buffer: Gd<RefCounted>,
-        origin_x: i32,
-        target_x: i32,
-        target_y: i32,
-        target_z: i32,
-    ) -> i64 {
-        let Ok(mut buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            return -1;
-        };
-        let Ok(box_size) = validate_finite_nonnegative_float(self.box_size) else {
-            godot_error!("VoxelBoxMover.carve_path: box size must be finite and non-negative");
-            return -1;
-        };
-        let Ok(half) = floor_to_i32(box_size) else {
-            godot_error!("VoxelBoxMover.carve_path: box size must be finite and within i32 range");
-            return -1;
-        };
-        const TYPE_CHANNEL: usize = 0;
-        let start = self.base().get_position();
-        let (Ok(sx), Ok(sy), Ok(sz)) = (
-            floor_to_i32(start.x),
-            floor_to_i32(start.y),
-            floor_to_i32(start.z),
-        ) else {
-            godot_error!(
-                "VoxelBoxMover.carve_path: start position must be finite and within i32 range"
-            );
-            return -1;
-        };
-
-        // Walk integer steps from start to target (DDA on the longest axis).
-        let dx = i64::from(target_x) - i64::from(sx);
-        let dy = i64::from(target_y) - i64::from(sy);
-        let dz = i64::from(target_z) - i64::from(sz);
-        let steps = dx.abs().max(dy.abs()).max(dz.abs()).max(1);
-        if validate_carve_path_steps(steps).is_err() {
-            godot_error!("VoxelBoxMover.carve_path: path length exceeds MAX_CARVE_PATH_STEPS");
-            return -1;
-        }
-        let size = {
-            let bound = buf.bind();
-            bound.core_buffer().size()
-        };
-        let Ok(max_stamp_volume) = max_clipped_stamp_volume(half, size) else {
-            godot_error!("VoxelBoxMover.carve_path: clipped stamp volume overflow");
-            return -1;
-        };
-        if validate_carve_path_work(steps, max_stamp_volume).is_err() {
-            godot_error!(
-                "VoxelBoxMover.carve_path: combined path and stamp workload exceeds the script workload limit"
-            );
-            return -1;
-        }
-        let start = voxel_core::math::Vector3i::new(sx, sy, sz);
-        let target = voxel_core::math::Vector3i::new(target_x, target_y, target_z);
-        if validate_carve_path_stamp_range(start, target, origin_x, half).is_err() {
-            godot_error!("VoxelBoxMover.carve_path: stamp position exceeds i32 range");
-            return -1;
-        }
-
-        // Precompute every box before taking a mutable buffer borrow. Besides
-        // keeping all validation ahead of mutation, this ensures an unexpected
-        // coordinate conversion failure cannot leave a partially carved path.
-        let Some(stamp_count) = steps.checked_add(1) else {
-            godot_error!("VoxelBoxMover.carve_path: path stamp count overflow");
-            return -1;
-        };
-        let Ok(stamp_capacity) = usize::try_from(stamp_count) else {
-            godot_error!("VoxelBoxMover.carve_path: path stamp count overflow");
-            return -1;
-        };
-        let mut stamps = Vec::with_capacity(stamp_capacity);
-        for i in 0..=steps {
-            let cx = i128::from(sx)
-                + (i128::from(dx) * i128::from(i)) / i128::from(steps)
-                + i128::from(origin_x);
-            let cy = i128::from(sy) + (i128::from(dy) * i128::from(i)) / i128::from(steps);
-            let cz = i128::from(sz) + (i128::from(dz) * i128::from(i)) / i128::from(steps);
-            let (Ok(min_x), Ok(min_y), Ok(min_z), Ok(max_x), Ok(max_y), Ok(max_z)) = (
-                i32::try_from(cx - i128::from(half)),
-                i32::try_from(cy - i128::from(half)),
-                i32::try_from(cz - i128::from(half)),
-                i32::try_from(cx + i128::from(half)),
-                i32::try_from(cy + i128::from(half)),
-                i32::try_from(cz + i128::from(half)),
-            ) else {
-                godot_error!("VoxelBoxMover.carve_path: stamp position exceeds i32 range");
-                return -1;
-            };
-            let min = voxel_core::math::Vector3i::new(min_x, min_y, min_z);
-            let max = voxel_core::math::Vector3i::new(max_x, max_y, max_z);
-            stamps.push((min, max));
-        }
-        let Ok(stamped) = i64::try_from(stamps.len()) else {
-            godot_error!("VoxelBoxMover.carve_path: path stamp count overflow");
-            return -1;
-        };
-
-        let mut bound = buf.bind_mut();
-        let core = bound.core_buffer_mut();
-        let mut tool = voxel_core::edition::ops::VoxelToolBuffer::new(core, TYPE_CHANNEL);
-        for (min, max) in stamps {
-            tool.do_box(min, max);
-        }
-        stamped
-    }
-
-    // ----- Canonical pinned methods (upstream 5828cbeb: VoxelBoxMover.xml) -----
-
-    /// Collision mask used to detect collidable voxels. Matches
-    /// `VoxelBoxMover::get_collision_mask`.
+    /// Bits a model's `collision_mask` must share with this one for the model
+    /// to block the box. Upstream default: every bit.
     #[func]
     fn get_collision_mask(&self) -> i32 {
-        self.collision_mask_value
+        self.mover.collision_mask() as i32
     }
 
-    /// Set the collision mask used to detect collidable voxels. Only voxels
-    /// sharing at least one bit between the masks are detected. Matches
-    /// `VoxelBoxMover::set_collision_mask`.
     #[func]
     fn set_collision_mask(&mut self, mask: i32) {
-        self.collision_mask_value = mask;
+        self.mover.set_collision_mask(mask as u32);
     }
 
-    /// Maximum height that can be climbed like stairs. Matches
-    /// `VoxelBoxMover::get_max_step_height`.
+    /// Highest step the box climbs when step climbing is enabled. Upstream
+    /// default 0.5.
     #[func]
     fn get_max_step_height(&self) -> f32 {
-        self.max_step_height_value
+        self.mover.max_step_height()
     }
 
-    /// Set the maximum climbable step height. Matches
-    /// `VoxelBoxMover::set_max_step_height`.
     #[func]
     fn set_max_step_height(&mut self, height: f32) {
-        if validate_finite_float(height).is_err() || height < 0.0 {
+        if !height.is_finite() || height < 0.0 {
             godot_error!(
                 "VoxelBoxMover.set_max_step_height: height must be finite and non-negative"
             );
             return;
         }
-        self.max_step_height_value = height;
+        self.mover.set_max_step_height(height);
     }
 
-    /// Whether step climbing is enabled. Matches
-    /// `VoxelBoxMover::is_step_climbing_enabled`.
+    /// Whether the box climbs steps up to `max_step_height`. Off by default.
     #[func]
     fn is_step_climbing_enabled(&self) -> bool {
-        self.step_climbing_enabled_value
+        self.mover.is_step_climbing_enabled()
     }
 
-    /// Toggle step climbing. When enabled, `get_motion` attempts to climb small
-    /// steps. Matches `VoxelBoxMover::set_step_climbing_enabled`.
     #[func]
     fn set_step_climbing_enabled(&mut self, enabled: bool) {
-        self.step_climbing_enabled_value = enabled;
+        self.mover.set_step_climbing_enabled(enabled);
     }
 
-    /// Whether the last `get_motion` call caused step climbing. Matches
-    /// `VoxelBoxMover::has_stepped_up`.
+    /// Whether the last `get_motion` climbed a step. The motion then points
+    /// up too, so the box lands on top of the step.
     #[func]
     fn has_stepped_up(&self) -> bool {
-        self.has_stepped_up_value
+        self.mover.has_stepped_up()
     }
 
-    /// Given a motion vector, returns a modified vector telling how much to
-    /// move the character. The engine's move-and-slide implementation isn't
-    /// ported, so this returns the original motion unchanged (no collision
-    /// resolution) and records no step climb. Matches `VoxelBoxMover::get_motion`.
+    /// How far the box may move. `aabb` is the character's box around the
+    /// origin and `pos` places it in the world; `motion` is what it wants to
+    /// move this frame. The result is the part of `motion` that is free: the
+    /// box slides along what blocks it, in world space, and stops a hair
+    /// short of it. On an invalid input nothing moves.
     #[func]
     fn get_motion(
         &mut self,
-        _pos: Vector3,
+        pos: Vector3,
         motion: Vector3,
-        _aabb: Aabb,
-        _terrain: Gd<Node>,
+        aabb: Aabb,
+        terrain: Option<Gd<Node>>,
     ) -> Vector3 {
-        // No collision resolution is available in the port; the motion is
-        // returned unmodified. Reset step-climb state every call.
-        self.has_stepped_up_value = false;
-        motion
+        self.mover.forget_step();
+        if !is_finite_vector(pos)
+            || !is_finite_vector(motion)
+            || !is_finite_vector(aabb.position)
+            || !is_finite_vector(aabb.size)
+        {
+            godot_error!("VoxelBoxMover.get_motion: position, motion and box must be finite");
+            return Vector3::ZERO;
+        }
+        let low = aabb.position + pos;
+        let core_box = voxel_core::meshers::blocky::Aabb::new(
+            crate::voxel_tool::to_core_vec3(low),
+            crate::voxel_tool::to_core_vec3(low + aabb.size),
+        );
+        let wanted = crate::voxel_tool::to_core_vec3(motion);
+        let Some(terrain) = terrain else {
+            godot_error!("VoxelBoxMover.get_motion: the terrain is missing; nothing moves");
+            return Vector3::ZERO;
+        };
+        let result =
+            crate::voxel_tool::with_terrain_query(&terrain, |access, collision, to_world| {
+                match box_mover_source(&collision) {
+                    Some(source) => self
+                        .mover
+                        .get_motion(core_box, wanted, access, source, to_world),
+                    // Nothing to collide with: the motion goes on unopposed.
+                    None => Ok(wanted),
+                }
+            });
+        match result {
+            Ok(Ok(motion)) => Vector3::new(motion.x, motion.y, motion.z),
+            Ok(Err(error)) => {
+                report_box_mover_error(error, "get_motion");
+                Vector3::ZERO
+            }
+            Err(error) => {
+                report_terrain_query_error(error, "get_motion");
+                Vector3::ZERO
+            }
+        }
     }
 
-    /// Tests whether an axis-aligned box intersects any voxel collision box.
-    /// The engine's blocky collision query isn't ported; this performs a
-    /// functional AABB-overlap check against the box-mover's own stamping box
-    /// (centered on the node), returning whether they overlap. Matches
-    /// `VoxelBoxMover::intersects`.
+    /// Whether the world-space box `aabb` overlaps any voxel collision box.
+    /// Boxes that merely touch do not overlap: floating-point error can make
+    /// a box resting exactly on the ground count as touching it, so shrink
+    /// it a little if that is unwanted.
     #[func]
-    fn intersects(&self, aabb: Aabb, _terrain: Gd<Object>) -> bool {
-        let center = self.base().get_position();
-        let half = self.box_size;
-        let mover_min = Vector3::new(center.x - half, center.y - half, center.z - half);
-        let mover_max = Vector3::new(center.x + half, center.y + half, center.z + half);
-        let other_min = aabb.position;
-        let other_max = aabb.position + aabb.size;
-        mover_min.x <= other_max.x
-            && mover_max.x >= other_min.x
-            && mover_min.y <= other_max.y
-            && mover_max.y >= other_min.y
-            && mover_min.z <= other_max.z
-            && mover_max.z >= other_min.z
+    fn intersects(&self, aabb: Aabb, terrain: Option<Gd<Object>>) -> bool {
+        if !is_finite_vector(aabb.position) || !is_finite_vector(aabb.size) {
+            godot_error!("VoxelBoxMover.intersects: the box must be finite");
+            return false;
+        }
+        let core_box = voxel_core::meshers::blocky::Aabb::new(
+            crate::voxel_tool::to_core_vec3(aabb.position),
+            crate::voxel_tool::to_core_vec3(aabb.position + aabb.size),
+        );
+        let Some(terrain) = terrain.filter(|terrain| terrain.is_instance_valid()) else {
+            godot_error!("VoxelBoxMover.intersects: the terrain is missing");
+            return false;
+        };
+        let Ok(node) = terrain.try_cast::<Node>() else {
+            godot_error!("VoxelBoxMover.intersects: the terrain must be a node");
+            return false;
+        };
+        match crate::voxel_tool::with_terrain_query(&node, |access, collision, to_world| {
+            match box_mover_source(&collision) {
+                Some(source) => self.mover.intersects(core_box, access, source, to_world),
+                None => Ok(false),
+            }
+        }) {
+            Ok(Ok(hit)) => hit,
+            Ok(Err(error)) => {
+                report_box_mover_error(error, "intersects");
+                false
+            }
+            Err(error) => {
+                report_terrain_query_error(error, "intersects");
+                false
+            }
+        }
     }
 }
 

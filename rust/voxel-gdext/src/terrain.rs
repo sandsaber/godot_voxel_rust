@@ -22,10 +22,10 @@ use voxel_core::math::{Box3i, Vector3i};
 use voxel_core::meshers::{
     MeshBlockKey, MeshBlockLocation, PayloadState, Surface, SurfaceArrays, TransvoxelMesher,
 };
-use voxel_core::storage::{ChannelDepth, ChannelId, VoxelData, VoxelDataBlock, VoxelFormat};
+use voxel_core::storage::{ChannelDepth, ChannelId, VoxelData, VoxelFormat};
 use voxel_core::terrain::{
     CoverageFeature, MeshDemand, SaveFlushError, TransitionMask, ViewerUpdate, VoxelTerrainCore,
-    VoxelTerrainDataView, VoxelTerrainEvent, VoxelTerrainRuntimeError,
+    VoxelTerrainEvent, VoxelTerrainRuntimeError,
 };
 
 /// Alias for the Godot-side `Vector3i` (`godot::builtin::Vector3i`). Used in
@@ -44,49 +44,6 @@ fn godot_vector3i_from_core(value: Vector3i) -> Vector3iGd {
 }
 
 pub(crate) const MAX_RAYCAST_STEPS: u32 = 65_536;
-
-/// Detached raycast snapshot cache. A unit-length march commonly samples the
-/// same data block up to 16 times; retaining one detached block keeps the
-/// public read surface non-reentrant without deep-copying it on every voxel.
-#[derive(Default)]
-struct RaycastBlockCache {
-    position: Option<Vector3i>,
-    block: Option<VoxelDataBlock>,
-    #[cfg(test)]
-    snapshot_fetch_count: usize,
-}
-
-impl RaycastBlockCache {
-    fn sample(
-        &mut self,
-        data: &VoxelTerrainDataView,
-        block_position: Vector3i,
-        voxel_position: Vector3i,
-        block_size: i32,
-        channel: usize,
-    ) -> u64 {
-        if self.position != Some(block_position) {
-            self.block = data.block_snapshot(block_position, 0);
-            self.position = Some(block_position);
-            #[cfg(test)]
-            {
-                self.snapshot_fetch_count += 1;
-            }
-        }
-        self.block
-            .as_ref()
-            .filter(|block| block.has_voxels())
-            .map(|block| {
-                block.voxels().get_voxel(
-                    voxel_position.x.rem_euclid(block_size),
-                    voxel_position.y.rem_euclid(block_size),
-                    voxel_position.z.rem_euclid(block_size),
-                    channel,
-                )
-            })
-            .unwrap_or(0)
-    }
-}
 
 /// Identity of one rendered terrain block. A block position alone is not
 /// sufficient because each LOD owns an independent render mesh.
@@ -1044,6 +1001,12 @@ pub struct VoxelTerrain {
     mesh_revision: u64,
     generator_resource: Option<Gd<Resource>>,
     mesher_resource: Option<Gd<Resource>>,
+    /// The material of each index the blocky models of the mesher's library
+    /// refer to, taken when the terrain became ready. Empty for any other
+    /// mesher, whose surfaces take the terrain's own material.
+    surface_materials: Vec<Option<Gd<Material>>>,
+    /// The assigned `format` resource, a `VoxelFormat`.
+    format_resource: Option<Gd<Resource>>,
     #[export]
     #[var(get = get_stream, set = set_stream)]
     stream: PhantomVar<Option<Gd<Resource>>>,
@@ -1055,12 +1018,16 @@ pub struct VoxelTerrain {
     lod_count: u8,
     /// Optional material override applied to all mesh blocks.
     material_override_value: Option<Gd<Material>>,
-    /// The pinned GDScript-facing `material_override` property.
-    #[var(get = get_material_override, set = set_material_override)]
-    material_override: PhantomVar<Option<Gd<Material>>>,
-    /// The pinned GDScript-facing `generate_collisions` property.
-    #[var(get = get_generate_collisions, set = set_generate_collisions)]
-    generate_collisions: PhantomVar<bool>,
+    /// The `VoxelNode` property upstream's terrains inherit: the generator
+    /// resource, resolved when the terrain becomes ready.
+    #[export]
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
+    /// The `VoxelNode` property upstream's terrains inherit: the mesher
+    /// resource, resolved when the terrain becomes ready.
+    #[export]
+    #[var(get = get_mesher, set = set_mesher)]
+    mesher: PhantomVar<Option<Gd<Resource>>>,
     /// Whether to generate collision shapes for mesh blocks.
     generate_collision: bool,
     // -----------------------------------------------------------------
@@ -1093,60 +1060,97 @@ pub struct VoxelTerrain {
     render_layers_mask_value: i32,
     gi_mode_value: i32,
     cast_shadow_value: i32,
-    /// The GDScript-facing `render_layers_mask` property.
-    #[var(get = get_render_layers_mask, set = set_render_layers_mask)]
-    render_layers_mask: PhantomVar<i32>,
+    /// The `VoxelNode` property upstream's terrains inherit: a `VoxelFormat`
+    /// giving the channel depths, resolved when the terrain becomes ready.
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "VoxelFormat", get = get_format, set = set_format)]
+    format: PhantomVar<Option<Gd<Resource>>>,
     /// The GDScript-facing `gi_mode` property.
-    #[var(get = get_gi_mode, set = set_gi_mode)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Disabled,Static (VoxelGI/SDFGI/LightmapGI),Dynamic (VoxelGI only)", get = get_gi_mode, set = set_gi_mode)]
     gi_mode: PhantomVar<i32>,
     /// The GDScript-facing `cast_shadow` property.
-    #[var(get = get_cast_shadow, set = set_cast_shadow)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Off,On,Double-Sided,Shadows Only", get = get_cast_shadow, set = set_cast_shadow)]
     cast_shadow: PhantomVar<i32>,
-    /// The pinned GDScript-facing `automatic_loading_enabled` property.
-    #[var(get = is_automatic_loading_enabled, set = set_automatic_loading_enabled)]
-    automatic_loading_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `max_view_distance` property.
-    #[var(get = get_max_view_distance, set = set_max_view_distance)]
-    max_view_distance: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_layer` property.
-    #[var(get = get_collision_layer, set = set_collision_layer)]
-    collision_layer: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_mask` property.
-    #[var(get = get_collision_mask, set = set_collision_mask)]
-    collision_mask: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_margin` property.
-    #[var(get = get_collision_margin, set = set_collision_margin)]
-    collision_margin: PhantomVar<f32>,
-    /// The pinned GDScript-facing read-only `mesh_block_size` property.
-    #[var(get = get_mesh_block_size, no_set)]
-    mesh_block_size: PhantomVar<i32>,
-    /// The pinned GDScript-facing `area_edit_notification_enabled_value` property.
-    #[var(get = get_area_edit_notification_enabled, set = set_area_edit_notification_enabled)]
-    area_edit_notification_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `block_enter_notification_enabled_value` property.
-    #[var(get = get_block_enter_notification_enabled, set = set_block_enter_notification_enabled)]
-    block_enter_notification_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_enabled_value` property.
-    #[var(get = get_debug_draw_enabled, set = set_debug_draw_enabled)]
-    debug_draw_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_shadow_occluders_value` property.
-    #[var(get = debug_get_draw_shadow_occluders, set = debug_set_draw_shadow_occluders)]
-    debug_draw_shadow_occluders: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_visual_and_collision_blocks_value` property.
-    #[var(get = get_debug_draw_visual_and_collision_blocks, set = set_debug_draw_visual_and_collision_blocks)]
-    debug_draw_visual_and_collision_blocks: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_volume_bounds_value` property.
-    #[var(get = get_debug_draw_volume_bounds, set = set_debug_draw_volume_bounds)]
-    debug_draw_volume_bounds: PhantomVar<bool>,
-    /// The pinned GDScript-facing `debug_draw_voxel_metadata_value` property.
-    #[var(get = get_debug_draw_voxel_metadata, set = set_debug_draw_voxel_metadata)]
-    debug_draw_voxel_metadata: PhantomVar<bool>,
+    /// The GDScript-facing `render_layers_mask` property.
+    #[export]
+    #[var(hint = LAYERS_3D_RENDER, get = get_render_layers_mask, set = set_render_layers_mask)]
+    render_layers_mask: PhantomVar<i32>,
     /// The pinned GDScript-facing `bounds` property.
+    #[export_group(name = "Bounds")]
+    #[export]
     #[var(get = get_bounds, set = set_bounds)]
     bounds: PhantomVar<Aabb>,
+    /// The pinned GDScript-facing `max_view_distance` property.
+    #[export]
+    #[var(get = get_max_view_distance, set = set_max_view_distance)]
+    max_view_distance: PhantomVar<i32>,
+    /// The pinned GDScript-facing `generate_collisions` property.
+    #[export_group(name = "Collisions")]
+    #[export]
+    #[var(get = get_generate_collisions, set = set_generate_collisions)]
+    generate_collisions: PhantomVar<bool>,
+    /// The pinned GDScript-facing `collision_layer` property.
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_collision_layer, set = set_collision_layer)]
+    collision_layer: PhantomVar<i32>,
+    /// The pinned GDScript-facing `collision_mask` property.
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_collision_mask, set = set_collision_mask)]
+    collision_mask: PhantomVar<i32>,
+    /// The pinned GDScript-facing `collision_margin` property.
+    #[export]
+    #[var(get = get_collision_margin, set = set_collision_margin)]
+    collision_margin: PhantomVar<f32>,
+    /// The pinned GDScript-facing `material_override` property.
+    #[export_group(name = "Materials")]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "BaseMaterial3D,ShaderMaterial", get = get_material_override, set = set_material_override)]
+    material_override: PhantomVar<Option<Gd<Material>>>,
+    /// The pinned GDScript-facing `block_enter_notification_enabled_value` property.
+    #[export_group(name = "Networking")]
+    #[export]
+    #[var(get = get_block_enter_notification_enabled, set = set_block_enter_notification_enabled)]
+    block_enter_notification_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `area_edit_notification_enabled_value` property.
+    #[export]
+    #[var(get = get_area_edit_notification_enabled, set = set_area_edit_notification_enabled)]
+    area_edit_notification_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `automatic_loading_enabled` property.
+    #[export]
+    #[var(get = is_automatic_loading_enabled, set = set_automatic_loading_enabled)]
+    automatic_loading_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing read-only `mesh_block_size` property.
+    #[export_group(name = "Advanced")]
+    #[export]
+    #[var(get = get_mesh_block_size, no_set)]
+    mesh_block_size: PhantomVar<i32>,
     /// The pinned GDScript-facing `use_gpu_generation` property.
+    #[export]
     #[var(get = get_generator_use_gpu, set = set_generator_use_gpu)]
     use_gpu_generation: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_enabled_value` property.
+    #[export_group(name = "Debug", prefix = "debug_")]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_enabled, set = set_debug_draw_enabled)]
+    debug_draw_enabled: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_volume_bounds_value` property.
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_volume_bounds, set = set_debug_draw_volume_bounds)]
+    debug_draw_volume_bounds: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_visual_and_collision_blocks_value` property.
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_visual_and_collision_blocks, set = set_debug_draw_visual_and_collision_blocks)]
+    debug_draw_visual_and_collision_blocks: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_voxel_metadata_value` property.
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_debug_draw_voxel_metadata, set = set_debug_draw_voxel_metadata)]
+    debug_draw_voxel_metadata: PhantomVar<bool>,
+    /// The pinned GDScript-facing `debug_draw_shadow_occluders_value` property.
+    #[export]
+    #[var(usage_flags = [EDITOR], get = debug_get_draw_shadow_occluders, set = debug_set_draw_shadow_occluders)]
+    debug_draw_shadow_occluders: PhantomVar<bool>,
 }
 
 #[godot_api]
@@ -1160,6 +1164,8 @@ impl INode3D for VoxelTerrain {
             render_state: RenderState::default(),
             generator_resource: None,
             mesher_resource: None,
+            surface_materials: Vec::new(),
+            format_resource: None,
             stream: Default::default(),
             stream_resource: None,
             bounds_min: Vector3i::splat(-512),
@@ -1204,6 +1210,9 @@ impl INode3D for VoxelTerrain {
             debug_draw_voxel_metadata: PhantomVar::default(),
             bounds: PhantomVar::default(),
             use_gpu_generation: PhantomVar::default(),
+            generator: PhantomVar::default(),
+            mesher: PhantomVar::default(),
+            format: PhantomVar::default(),
         }
     }
 
@@ -1212,6 +1221,7 @@ impl INode3D for VoxelTerrain {
             godot_print!("VoxelTerrain ready — reusing retained terrain core");
             return;
         }
+        self.surface_materials = resolve_surface_materials(self.mesher_resource.as_ref());
         let mut data = VoxelData::new();
         data.set_bounds(voxel_core::math::Box3i::new(
             self.bounds_min,
@@ -1219,9 +1229,7 @@ impl INode3D for VoxelTerrain {
         ));
         data.set_streaming_enabled(false);
         data.set_full_load_completed(true);
-        let mut format = VoxelFormat::new();
-        format.depths[ChannelId::Sdf.index()] = ChannelDepth::Bit32;
-        data.set_format(format);
+        data.set_format(resolve_core_format(self.format_resource.as_ref()));
 
         let generator = self.resolve_generator();
         data.set_generator(Some(generator));
@@ -1466,64 +1474,13 @@ mod stream_selection_tests {
     }
 
     #[test]
-    fn raycast_rejects_oversized_workloads_and_normalizes_large_finite_direction() {
-        assert!(validate_raycast(1.0, MAX_RAYCAST_STEPS as f32 + 1.0).is_err());
-        assert_eq!(
-            raycast_step_count(MAX_RAYCAST_STEPS as f32),
-            Ok(MAX_RAYCAST_STEPS)
-        );
-        assert!(raycast_step_count(MAX_RAYCAST_STEPS as f32 + 1.0).is_err());
+    fn raycast_normalizes_large_finite_direction() {
         assert!(normalize_direction(f32::MAX, f32::MAX, f32::MAX).is_ok());
     }
 
     #[test]
     fn world_to_voxel_uses_floor_for_negative_coordinates() {
         assert_eq!(world_to_voxel_coordinate(-0.1).unwrap(), -1);
-    }
-
-    #[test]
-    fn raycast_cache_fetches_one_detached_snapshot_per_block_transition() {
-        let core = VoxelTerrainCore::new(
-            VoxelData::new(),
-            Arc::new(MemoryStream::new()),
-            MeshingDependency::new(Arc::new(TransvoxelMesher::new()), None),
-        );
-        let data = core.data();
-        let block_size = i32::try_from(data.block_size()).unwrap();
-        let channel = ChannelId::Sdf.index();
-        let mut cache = RaycastBlockCache::default();
-
-        assert_eq!(
-            cache.sample(
-                &data,
-                Vector3i::zero(),
-                Vector3i::zero(),
-                block_size,
-                channel,
-            ),
-            0
-        );
-        assert_eq!(
-            cache.sample(
-                &data,
-                Vector3i::zero(),
-                Vector3i::new(1, 0, 0),
-                block_size,
-                channel,
-            ),
-            0
-        );
-        assert_eq!(cache.snapshot_fetch_count, 1);
-
-        let next_block = Vector3i::new(1, 0, 0);
-        let _ = cache.sample(
-            &data,
-            next_block,
-            Vector3i::new(block_size, 0, 0),
-            block_size,
-            channel,
-        );
-        assert_eq!(cache.snapshot_fetch_count, 2);
     }
 
     #[test]
@@ -2546,13 +2503,6 @@ fn validate_raycast(direction_component: f32, max_distance: f32) -> Result<(), &
     Ok(())
 }
 
-fn raycast_step_count(max_distance: f32) -> Result<u32, &'static str> {
-    if !max_distance.is_finite() || !(0.0..=MAX_RAYCAST_STEPS as f32).contains(&max_distance) {
-        return Err("ray maximum distance exceeds the script step limit");
-    }
-    Ok(max_distance.ceil() as u32)
-}
-
 fn normalize_direction(dx: f32, dy: f32, dz: f32) -> Result<[f32; 3], &'static str> {
     let length = (f64::from(dx).powi(2) + f64::from(dy).powi(2) + f64::from(dz).powi(2)).sqrt();
     if !length.is_finite() || length < 1e-6 {
@@ -2739,34 +2689,69 @@ impl VoxelTerrain {
         }
     }
 
-    /// The generator resource (VoxelGeneratorWaves or VoxelGeneratorFlat).
-    /// Set this in the inspector to choose the terrain shape.
+    /// The generator resource: a `VoxelGenerator` such as
+    /// `VoxelGeneratorWaves`, `Flat`, `Noise` or `Graph`. Assign it before the
+    /// terrain enters the tree; it is read when the terrain becomes ready.
+    /// Without one the terrain uses waves.
     #[func]
-    fn get_generator(&self) -> Variant {
-        match &self.generator_resource {
-            Some(g) => g.to_variant(),
-            None => Variant::nil(),
+    fn get_generator(&self) -> Option<Gd<Resource>> {
+        self.generator_resource.clone()
+    }
+
+    #[func]
+    fn set_generator(&mut self, value: Option<Gd<Resource>>) {
+        if self.core.is_some() {
+            godot_error!(
+                "VoxelTerrain.generator: the generator is resolved once in _ready; assign it before adding the terrain to the tree"
+            );
         }
+        self.generator_resource = value;
+    }
+
+    /// The mesher resource: `VoxelMesherTransvoxel`, `VoxelMesherCubes` or
+    /// `VoxelMesherBlocky`. Assign it before the terrain enters the tree; it
+    /// is read when the terrain becomes ready. Without one the terrain meshes
+    /// with transvoxel.
+    #[func]
+    fn get_mesher(&self) -> Option<Gd<Resource>> {
+        self.mesher_resource.clone()
     }
 
     #[func]
-    fn set_generator(&mut self, value: Gd<Resource>) {
-        self.generator_resource = Some(value);
-    }
-
-    /// Mesher resource (`VoxelMesherTransvoxel`, `VoxelMesherCubes` or
-    /// `VoxelMesherBlocky`). Defaults to transvoxel when unset.
-    #[func]
-    fn get_mesher(&self) -> Variant {
-        match &self.mesher_resource {
-            Some(mesher) => mesher.to_variant(),
-            None => Variant::nil(),
+    fn set_mesher(&mut self, value: Option<Gd<Resource>>) {
+        if self.core.is_some() {
+            godot_error!(
+                "VoxelTerrain.mesher: the mesher is resolved once in _ready; assign it before adding the terrain to the tree"
+            );
         }
+        self.mesher_resource = value;
+    }
+
+    /// A `VoxelFormat` giving the depth of each channel. Assign it before the
+    /// terrain enters the tree. Without one the terrain uses a 32-bit SDF.
+    #[func]
+    fn get_format(&self) -> Option<Gd<Resource>> {
+        self.format_resource.clone()
     }
 
     #[func]
-    fn set_mesher(&mut self, value: Gd<Resource>) {
-        self.mesher_resource = Some(value);
+    fn set_format(&mut self, value: Option<Gd<Resource>>) {
+        if let Some(resource) = &value {
+            if resource
+                .clone()
+                .try_cast::<crate::resources::VoxelFormatGD>()
+                .is_err()
+            {
+                godot_error!("VoxelTerrain.format must be a VoxelFormat");
+                return;
+            }
+        }
+        if self.core.is_some() {
+            godot_error!(
+                "VoxelTerrain.format: the format is resolved once in _ready; assign it before adding the terrain to the tree"
+            );
+        }
+        self.format_resource = value;
     }
 
     #[func]
@@ -3050,14 +3035,22 @@ impl VoxelTerrain {
         self.use_gpu_generation_value = enabled;
     }
 
-    /// SDF raycast: march along a ray from `origin` in `direction` (normalized)
-    /// up to `max_distance` voxels. Returns the hit position as
-    /// `[x, y, z, hit]` where `hit` is 1.0 if the ray hit terrain, 0.0 otherwise.
-    /// Uses a simple fixed-step SDF march (no spatial acceleration — MVP).
+    /// March a ray through the terrain: from `(origin_x, origin_y, origin_z)`
+    /// along `(dir_x, dir_y, dir_z)`, at most `max_distance` voxels. All of it
+    /// is in the terrain's own voxel space.
+    ///
+    /// Returns `[x, y, z, hit]`: the point where the ray meets the terrain and
+    /// `1.0`, or zeros when it does not. What counts as terrain follows the
+    /// mesher: the collision boxes of blocky models, full cubes, or the smooth
+    /// surface. An invalid ray is reported and gives an empty array.
+    ///
+    /// This signature is this port's own. The canonical raycast is the one of
+    /// the terrain's `VoxelTool`: it takes a world-space `Vector3` ray and
+    /// returns a `VoxelRaycastResult` with the normal of the face it hit.
     #[func]
     #[allow(clippy::too_many_arguments)]
     fn raycast(
-        &self,
+        &mut self,
         origin_x: f64,
         origin_y: f64,
         origin_z: f64,
@@ -3078,49 +3071,36 @@ impl VoxelTerrain {
             godot_error!("VoxelTerrain.raycast: inputs must be finite, f32-representable, and non-negative in distance");
             return PackedFloat32Array::new();
         };
-        let Some(core) = self.core.as_ref() else {
-            return PackedFloat32Array::new();
-        };
-        let data = core.data();
-        let channel = ChannelId::Sdf.index();
-        let settings = data.settings_snapshot();
-        let depth = settings.format.depths[channel];
-        let block_size_po2 = data.block_size_po2();
-        let Ok(block_size) = i32::try_from(data.block_size()) else {
-            godot_error!("VoxelTerrain.raycast: block size exceeds i32 range");
-            return PackedFloat32Array::new();
-        };
-
+        let missed = PackedFloat32Array::from(&[0.0, 0.0, 0.0, 0.0]);
         let Ok([ndx, ndy, ndz]) = normalize_direction(dx, dy, dz) else {
-            return PackedFloat32Array::from(&[0.0, 0.0, 0.0, 0.0]);
+            return missed;
         };
-
-        let Ok(step_count) = raycast_step_count(max_d) else {
-            godot_error!("VoxelTerrain.raycast: distance exceeds the script step limit");
-            return PackedFloat32Array::new();
-        };
-        let mut block_cache = RaycastBlockCache::default();
-        for step_index in 0..step_count {
-            let t = step_index as f32;
-            let px = ox + ndx * t;
-            let py = oy + ndy * t;
-            let pz = oz + ndz * t;
-            let Ok(vi) = world_to_voxel_position(Vector3::new(px, py, pz)) else {
-                godot_error!("VoxelTerrain.raycast: stepped position is outside i32 range");
-                return PackedFloat32Array::new();
-            };
-            let block_pos = voxel_core::storage::voxel_data_map::VoxelDataMap::voxel_to_block_b(
-                vi,
-                block_size_po2,
-            );
-            let raw = block_cache.sample(&data, block_pos, vi, block_size, channel);
-            let sdf = voxel_core::storage::voxel_buffer::raw_voxel_to_real(raw, depth);
-            // SDF < 0 means inside solid → hit.
-            if sdf < 0.0 {
-                return PackedFloat32Array::from(&[px, py, pz, 1.0]);
-            }
-        }
-        PackedFloat32Array::from(&[0.0, 0.0, 0.0, 0.0])
+        // The mesher decides what a ray hits.
+        let collision = self.collision();
+        let target = collision.raycast_target();
+        self.read_voxels(|access| {
+            voxel_core::edition::voxel_tool::raycast_generic(
+                access,
+                target,
+                voxel_core::math::Vector3f::new(ox, oy, oz),
+                voxel_core::math::Vector3f::new(ndx, ndy, ndz),
+                max_d,
+                u32::MAX,
+                8,
+                false,
+            )
+        })
+        .flatten()
+        .map_or(missed, |hit| {
+            // The point of the hit, as far along the ray as the terrain's
+            // surface is.
+            PackedFloat32Array::from(&[
+                ox + ndx * hit.distance,
+                oy + ndy * hit.distance,
+                oz + ndz * hit.distance,
+                1.0,
+            ])
+        })
     }
 
     // -----------------------------------------------------------------
@@ -3770,6 +3750,21 @@ impl VoxelTerrain {
         self.core.as_mut()
     }
 
+    /// What the voxels of this terrain collide as, which its mesher decides.
+    pub(crate) fn collision(&self) -> crate::voxel_tool::TerrainCollision {
+        crate::voxel_tool::TerrainCollision::of_mesher(self.mesher_resource.as_ref())
+    }
+
+    /// Run `query` with read access to the terrain's voxels, once it is ready.
+    pub(crate) fn read_voxels<R>(
+        &mut self,
+        query: impl FnOnce(&mut dyn voxel_core::edition::voxel_tool::VoxelToolAccess) -> R,
+    ) -> Option<R> {
+        let core = self.core_mut()?;
+        let mut access = voxel_core::edition::voxel_tool_terrain::VoxelTerrainToolAccess::new(core);
+        Some(query(&mut access))
+    }
+
     /// The baked model library of this node's `VoxelMesherBlocky`, if it uses
     /// one with a `VoxelBlockyLibrary`.
     pub(crate) fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
@@ -3780,6 +3775,26 @@ impl VoxelTerrain {
         let library = mesher.bind().blocky_library();
         library
     }
+}
+
+/// The channel depths of a terrain's `format` resource. Without one, and
+/// reported when the resource is no `VoxelFormat`, the terrain starts from a
+/// 32-bit SDF channel. Shared by `VoxelTerrain` and `VoxelLodTerrain`.
+pub(crate) fn resolve_core_format(resource: Option<&Gd<Resource>>) -> VoxelFormat {
+    if let Some(resource) = resource {
+        if let Ok(format) = resource
+            .clone()
+            .try_cast::<crate::resources::VoxelFormatGD>()
+        {
+            return format.bind().core_format();
+        }
+        godot_error!(
+            "VoxelTerrain.format must be a VoxelFormat; the default channel depths are used"
+        );
+    }
+    let mut format = VoxelFormat::new();
+    format.depths[ChannelId::Sdf.index()] = ChannelDepth::Bit32;
+    format
 }
 
 /// Resolve a Godot mesher resource into a voxel-core mesher. Defaults to
@@ -3822,6 +3837,7 @@ impl VoxelTerrain {
         let material_override = self.material_override_value.clone();
         let style = RenderBlockStyle {
             material_override: material_override.as_ref(),
+            surface_materials: &self.surface_materials,
             look: self.look(),
             collision: self.collision_policy(),
         };
@@ -4027,6 +4043,7 @@ pub(crate) fn apply_pending_render_op(
 ) {
     let RenderBlockStyle {
         material_override,
+        surface_materials,
         look,
         collision: collision_policy,
     } = style;
@@ -4075,6 +4092,9 @@ pub(crate) fn apply_pending_render_op(
             }
             if let Some(material) = material_override {
                 rendered.instance.set_material_override(material);
+            } else {
+                // Each surface keeps the material its blocky model asked for.
+                set_surface_materials(&mut rendered.instance, &surfaces, surface_materials);
             }
             apply_transition_mask(&mut rendered.instance, transition_mask);
             // A level without collision gets no body: shapes are expensive,
@@ -4280,8 +4300,46 @@ fn collider_update_is_due(last_update_msec: Option<u64>, delay_msec: u32) -> boo
 /// What a terrain gives a mesh block besides its geometry.
 pub(crate) struct RenderBlockStyle<'a> {
     pub(crate) material_override: Option<&'a Gd<Material>>,
+    /// The material of each index the blocky models refer to.
+    pub(crate) surface_materials: &'a [Option<Gd<Material>>],
     pub(crate) look: NodeLook,
     pub(crate) collision: CollisionPolicy,
+}
+
+/// The material of each index the models of `resource`'s library refer to,
+/// when it is a `VoxelMesherBlocky` with a library. Any other mesher gives no
+/// material, so its surfaces take the terrain's own.
+pub(crate) fn resolve_surface_materials(
+    resource: Option<&Gd<Resource>>,
+) -> Vec<Option<Gd<Material>>> {
+    use crate::resources::VoxelMesherBlockyGD;
+    resource
+        .and_then(|resource| resource.clone().try_cast::<VoxelMesherBlockyGD>().ok())
+        .and_then(|mesher| {
+            mesher
+                .bind()
+                .blocky_bake()
+                .map(|bake| bake.materials.clone())
+        })
+        .unwrap_or_default()
+}
+
+/// Give each mesh surface of `instance` the material its model refers to.
+/// Mesh surface `i` is the `i`-th surface with triangles.
+fn set_surface_materials(
+    instance: &mut Gd<MeshInstance3D>,
+    surfaces: &[PendingRenderSurface],
+    materials: &[Option<Gd<Material>>],
+) {
+    for (mesh_surface, surface) in surfaces
+        .iter()
+        .filter(|surface| !surface.indices.is_empty())
+        .enumerate()
+    {
+        if let Some(Some(material)) = materials.get(surface.material_index()) {
+            instance.set_surface_override_material(mesh_surface as i32, material);
+        }
+    }
 }
 
 pub(crate) fn apply_render_activity(
@@ -4536,24 +4594,31 @@ pub(crate) fn viewer_streams(editor_hint: bool, enabled_in_editor: bool) -> bool
 pub struct VoxelViewer {
     base: Base<Node3D>,
     /// View distance in voxels (horizontal and vertical).
+    #[export]
     #[var(get = get_view_distance, set = set_view_distance)]
     view_distance: i32,
     /// Ratio of vertical view distance to horizontal (default 1.0).
+    #[export]
     #[var(get = get_view_distance_vertical_ratio, set = set_view_distance_vertical_ratio)]
     view_distance_vertical_ratio: f32,
     /// Whether this viewer requests visual meshes around it.
+    #[export]
     #[var(get = is_requiring_visuals, set = set_requires_visuals)]
     requires_visuals: bool,
     /// Whether this viewer requests collision shapes around it.
+    #[export]
     #[var(get = is_requiring_collisions, set = set_requires_collisions)]
     requires_collisions: bool,
-    /// Whether this viewer is active in the editor.
-    #[var(get = is_enabled_in_editor, set = set_enabled_in_editor)]
-    enabled_in_editor: bool,
     /// Whether this viewer requests data block notifications.
+    #[export]
     #[var(get = is_requiring_data_block_notifications, set = set_requires_data_block_notifications)]
     requires_data_block_notifications: bool,
+    /// Whether this viewer is active in the editor.
+    #[export]
+    #[var(get = is_enabled_in_editor, set = set_enabled_in_editor)]
+    enabled_in_editor: bool,
     /// The network peer this viewer stands for: `0` when it is not networked.
+    #[export]
     #[var(get = get_network_peer_id, set = set_network_peer_id)]
     network_peer_id: i32,
 }
@@ -4696,7 +4761,7 @@ impl VoxelViewer {
 pub struct VoxelTerrainReplicatorGD {
     base: Base<Node>,
     /// 0 = server, 1 = client.
-    #[var]
+    #[export]
     role: u32,
     server: voxel_core::terrain::replication::ReplicationServer,
     client: voxel_core::terrain::replication::ReplicationClient,

@@ -20,7 +20,7 @@ use voxel_core::edition::voxel_tool::{
     u16_weights_to_color, vec4i_to_u16_indices, BufferToolAccess, ToolInputError, ToolMode,
     VoxelToolOps, VoxelToolState,
 };
-use voxel_core::edition::voxel_tool::{raycast_sdf, SdfRayHit};
+use voxel_core::edition::voxel_tool::{raycast_sdf, raycast_world, RaycastTarget, SdfRayHit};
 use voxel_core::edition::voxel_tool_terrain::{
     run_blocky_random_tick, ToolRandom, VoxelTerrainToolAccess,
 };
@@ -58,6 +58,92 @@ fn report_binding_error(error: ToolBindingError) {
             );
         }
     }
+}
+
+/// What the voxels of a terrain collide as, which its mesher decides.
+pub(crate) enum TerrainCollision {
+    /// Blocky models: the collision boxes each model lists.
+    Blocky(Arc<BakedLibrary>),
+    /// A full unit cube for every voxel whose channel is not zero.
+    FullCubes { channel: usize },
+    /// A smooth surface, which has no box to give: it moves freely and stops
+    /// rays at its surface.
+    Smooth,
+}
+
+impl TerrainCollision {
+    /// What the voxels of `resource`, the mesher a terrain uses, collide as.
+    pub(crate) fn of_mesher(resource: Option<&Gd<Resource>>) -> TerrainCollision {
+        use crate::resources::{VoxelMesherBlockyGD, VoxelMesherCubesGD};
+        if let Some(resource) = resource {
+            if let Ok(mesher) = resource.clone().try_cast::<VoxelMesherBlockyGD>() {
+                // Without a library nothing can be hit, as without a mesher.
+                return mesher
+                    .bind()
+                    .blocky_bake()
+                    .map_or(TerrainCollision::Smooth, |bake| {
+                        TerrainCollision::Blocky(bake.library.clone())
+                    });
+            }
+            if let Ok(mesher) = resource.clone().try_cast::<VoxelMesherCubesGD>() {
+                return TerrainCollision::FullCubes {
+                    channel: mesher.bind().color_channel(),
+                };
+            }
+        }
+        TerrainCollision::Smooth
+    }
+
+    pub(crate) fn raycast_target(&self) -> RaycastTarget<'_> {
+        match self {
+            TerrainCollision::Blocky(library) => RaycastTarget::Blocky(library),
+            TerrainCollision::FullCubes { channel } => {
+                RaycastTarget::FullCubes { channel: *channel }
+            }
+            TerrainCollision::Smooth => RaycastTarget::Smooth,
+        }
+    }
+}
+
+/// Why a query against a terrain node could not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerrainQueryError {
+    /// The node is neither a `VoxelTerrain` nor a `VoxelLodTerrain`.
+    NotATerrain,
+    /// The terrain is not in the tree yet, or has left it.
+    NotReady,
+}
+
+/// Run `query` against the terrain `node`: read access to its voxels, what
+/// they collide as, and the transform from its voxel space to the world.
+pub(crate) fn with_terrain_query<R>(
+    node: &Gd<Node>,
+    query: impl FnOnce(
+        &mut dyn voxel_core::edition::voxel_tool::VoxelToolAccess,
+        TerrainCollision,
+        &Transform3f,
+    ) -> R,
+) -> Result<R, TerrainQueryError> {
+    use crate::resources2::VoxelLodTerrainGD;
+    macro_rules! against {
+        ($terrain:expr) => {{
+            let mut terrain = $terrain;
+            let to_world =
+                to_core_transform(terrain.clone().upcast::<Node3D>().get_global_transform());
+            let mut node = terrain.bind_mut();
+            // The mesher decides what counts as a box.
+            let collision = node.collision();
+            node.read_voxels(|access| query(access, collision, &to_world))
+                .ok_or(TerrainQueryError::NotReady)
+        }};
+    }
+    if let Ok(terrain) = node.clone().try_cast::<VoxelTerrain>() {
+        return against!(terrain);
+    }
+    if let Ok(terrain) = node.clone().try_cast::<VoxelLodTerrainGD>() {
+        return against!(terrain);
+    }
+    Err(TerrainQueryError::NotATerrain)
 }
 
 /// The material of one floating chunk. The terrain's, unless its shader
@@ -179,7 +265,7 @@ fn to_core_vec3i(v: Vector3iGd) -> Vector3i {
     Vector3i::new(v.x, v.y, v.z)
 }
 
-fn to_core_vec3(v: Vector3) -> Vector3f {
+pub(crate) fn to_core_vec3(v: Vector3) -> Vector3f {
     Vector3f::new(v.x, v.y, v.z)
 }
 
@@ -194,13 +280,15 @@ trait ToolOpsHost {
         operation: impl FnOnce(&mut VoxelToolOps<'_>) -> R,
     ) -> Result<R, ToolBindingError>;
 
-    /// March a ray through the target's SDF channel. `origin` and `direction`
-    /// are in voxel space.
+    /// March a ray through the target. `origin` and `direction` are in voxel
+    /// space. A buffer has no mesher to choose from, so its ray always walks
+    /// the SDF channel.
     fn tool_raycast(
         &mut self,
         origin: Vector3f,
         direction: Vector3f,
         max_distance: f32,
+        _collision_mask: u32,
         binary_search_iterations: u8,
         normal_enabled: bool,
     ) -> Option<SdfRayHit> {
@@ -672,7 +760,6 @@ macro_rules! voxel_tool_funcs {
             #[opt(default = 10.0)] max_distance: f32,
             #[opt(default = 4294967295)] collision_mask: i64,
         ) -> Option<Gd<VoxelRaycastResultGD>> {
-            let _ = collision_mask;
             let (origin, direction) = (to_core_vec3(origin), to_core_vec3(direction));
             if !origin.x.is_finite()
                 || !origin.y.is_finite()
@@ -693,6 +780,8 @@ macro_rules! voxel_tool_funcs {
                 origin,
                 v3::normalized(direction),
                 max_distance,
+                // A negative int from a script means "every bit", as in C++.
+                collision_mask as u32,
                 self.binary_search_iterations(),
                 self.tool_state().raycast_normal_enabled,
             )?;
@@ -1071,7 +1160,7 @@ macro_rules! voxel_tool_api {
 }
 
 /// Convert a Godot transform to the engine-agnostic [`Transform3f`].
-fn to_core_transform(transform: Transform3DGd) -> Transform3f {
+pub(crate) fn to_core_transform(transform: Transform3DGd) -> Transform3f {
     let rows = transform.basis.rows;
     Transform3f {
         basis: Basis3f {
@@ -1108,22 +1197,31 @@ fn mask_channel_u8(channel: i32) -> Option<u8> {
 pub struct VoxelToolGD {
     base: Base<RefCounted>,
     state: VoxelToolState,
+    #[export]
     #[var(get = get_value, set = set_value)]
     value: PhantomVar<i64>,
-    #[var(get = get_channel, set = set_channel)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
     channel: PhantomVar<i32>,
+    #[export]
     #[var(get = get_eraser_value, set = set_eraser_value)]
     eraser_value: PhantomVar<i64>,
-    #[var(get = get_mode, set = set_mode)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Add,Remove,Set", get = get_mode, set = set_mode)]
     mode: PhantomVar<i32>,
+    #[export]
     #[var(get = get_sdf_scale, set = set_sdf_scale)]
     sdf_scale: PhantomVar<f32>,
+    #[export]
     #[var(get = get_sdf_strength, set = set_sdf_strength)]
     sdf_strength: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_index, set = set_texture_index)]
     texture_index: PhantomVar<i32>,
+    #[export]
     #[var(get = get_texture_opacity, set = set_texture_opacity)]
     texture_opacity: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_falloff, set = set_texture_falloff)]
     texture_falloff: PhantomVar<f32>,
 }
@@ -1175,22 +1273,31 @@ pub struct VoxelToolBufferGD {
     base: Base<RefCounted>,
     state: VoxelToolState,
     buffer: Option<Gd<VoxelBufferGD>>,
+    #[export]
     #[var(get = get_value, set = set_value)]
     value: PhantomVar<i64>,
-    #[var(get = get_channel, set = set_channel)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
     channel: PhantomVar<i32>,
+    #[export]
     #[var(get = get_eraser_value, set = set_eraser_value)]
     eraser_value: PhantomVar<i64>,
-    #[var(get = get_mode, set = set_mode)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Add,Remove,Set", get = get_mode, set = set_mode)]
     mode: PhantomVar<i32>,
+    #[export]
     #[var(get = get_sdf_scale, set = set_sdf_scale)]
     sdf_scale: PhantomVar<f32>,
+    #[export]
     #[var(get = get_sdf_strength, set = set_sdf_strength)]
     sdf_strength: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_index, set = set_texture_index)]
     texture_index: PhantomVar<i32>,
+    #[export]
     #[var(get = get_texture_opacity, set = set_texture_opacity)]
     texture_opacity: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_falloff, set = set_texture_falloff)]
     texture_falloff: PhantomVar<f32>,
 }
@@ -1270,22 +1377,31 @@ pub struct VoxelToolTerrainGD {
     base: Base<RefCounted>,
     state: VoxelToolState,
     terrain: Option<Gd<VoxelTerrain>>,
+    #[export]
     #[var(get = get_value, set = set_value)]
     value: PhantomVar<i64>,
-    #[var(get = get_channel, set = set_channel)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
     channel: PhantomVar<i32>,
+    #[export]
     #[var(get = get_eraser_value, set = set_eraser_value)]
     eraser_value: PhantomVar<i64>,
-    #[var(get = get_mode, set = set_mode)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Add,Remove,Set", get = get_mode, set = set_mode)]
     mode: PhantomVar<i32>,
+    #[export]
     #[var(get = get_sdf_scale, set = set_sdf_scale)]
     sdf_scale: PhantomVar<f32>,
+    #[export]
     #[var(get = get_sdf_strength, set = set_sdf_strength)]
     sdf_strength: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_index, set = set_texture_index)]
     texture_index: PhantomVar<i32>,
+    #[export]
     #[var(get = get_texture_opacity, set = set_texture_opacity)]
     texture_opacity: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_falloff, set = set_texture_falloff)]
     texture_falloff: PhantomVar<f32>,
 }
@@ -1383,33 +1499,32 @@ impl ToolOpsHost for VoxelToolTerrainGD {
         origin: Vector3f,
         direction: Vector3f,
         max_distance: f32,
+        collision_mask: u32,
         binary_search_iterations: u8,
         normal_enabled: bool,
     ) -> Option<SdfRayHit> {
         let mut terrain = self.bound_terrain()?;
-        let (origin, direction) = {
-            // Terrain tools take world-space rays.
-            let world_to_local = terrain
-                .clone()
-                .upcast::<Node3D>()
-                .get_global_transform()
-                .affine_inverse();
-            (
-                world_to_local * Vector3::new(origin.x, origin.y, origin.z),
-                world_to_local.basis * Vector3::new(direction.x, direction.y, direction.z),
-            )
-        };
+        // Terrain tools take world-space rays.
+        let to_world = to_core_transform(terrain.clone().upcast::<Node3D>().get_global_transform());
         let mut node = terrain.bind_mut();
-        let core = node.core_mut()?;
-        let mut access = VoxelTerrainToolAccess::new(core);
-        raycast_sdf(
-            &mut access,
-            to_core_vec3(origin),
-            to_core_vec3(direction),
-            max_distance,
-            binary_search_iterations,
-            normal_enabled,
-        )
+        // The mesher decides what a ray hits: the boxes of blocky models, full
+        // cubes, or the smooth surface.
+        let collision = node.collision();
+        let target = collision.raycast_target();
+        node.read_voxels(|access| {
+            raycast_world(
+                access,
+                target,
+                origin,
+                direction,
+                max_distance,
+                collision_mask,
+                binary_search_iterations,
+                normal_enabled,
+                &to_world,
+            )
+        })
+        .flatten()
     }
 }
 
@@ -1424,22 +1539,31 @@ pub struct VoxelToolLodTerrainGD {
     state: VoxelToolState,
     terrain: Option<Gd<VoxelLodTerrainGD>>,
     raycast_binary_search_iterations: i32,
+    #[export]
     #[var(get = get_value, set = set_value)]
     value: PhantomVar<i64>,
-    #[var(get = get_channel, set = set_channel)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Type,Sdf,Color,Indices,Weights,Data5,Data6,Data7", get = get_channel, set = set_channel)]
     channel: PhantomVar<i32>,
+    #[export]
     #[var(get = get_eraser_value, set = set_eraser_value)]
     eraser_value: PhantomVar<i64>,
-    #[var(get = get_mode, set = set_mode)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "Add,Remove,Set", get = get_mode, set = set_mode)]
     mode: PhantomVar<i32>,
+    #[export]
     #[var(get = get_sdf_scale, set = set_sdf_scale)]
     sdf_scale: PhantomVar<f32>,
+    #[export]
     #[var(get = get_sdf_strength, set = set_sdf_strength)]
     sdf_strength: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_index, set = set_texture_index)]
     texture_index: PhantomVar<i32>,
+    #[export]
     #[var(get = get_texture_opacity, set = set_texture_opacity)]
     texture_opacity: PhantomVar<f32>,
+    #[export]
     #[var(get = get_texture_falloff, set = set_texture_falloff)]
     texture_falloff: PhantomVar<f32>,
 }
@@ -1686,33 +1810,32 @@ impl ToolOpsHost for VoxelToolLodTerrainGD {
         origin: Vector3f,
         direction: Vector3f,
         max_distance: f32,
+        collision_mask: u32,
         binary_search_iterations: u8,
         normal_enabled: bool,
     ) -> Option<SdfRayHit> {
         let mut terrain = self.bound_terrain()?;
-        let (origin, direction) = {
-            // Terrain tools take world-space rays.
-            let world_to_local = terrain
-                .clone()
-                .upcast::<Node3D>()
-                .get_global_transform()
-                .affine_inverse();
-            (
-                world_to_local * Vector3::new(origin.x, origin.y, origin.z),
-                world_to_local.basis * Vector3::new(direction.x, direction.y, direction.z),
-            )
-        };
+        // Terrain tools take world-space rays.
+        let to_world = to_core_transform(terrain.clone().upcast::<Node3D>().get_global_transform());
         let mut node = terrain.bind_mut();
-        let core = node.core_mut()?;
-        let mut access = VoxelTerrainToolAccess::new(core);
-        raycast_sdf(
-            &mut access,
-            to_core_vec3(origin),
-            to_core_vec3(direction),
-            max_distance,
-            binary_search_iterations,
-            normal_enabled,
-        )
+        // The mesher decides what a ray hits: the boxes of blocky models, full
+        // cubes, or the smooth surface.
+        let collision = node.collision();
+        let target = collision.raycast_target();
+        node.read_voxels(|access| {
+            raycast_world(
+                access,
+                target,
+                origin,
+                direction,
+                max_distance,
+                collision_mask,
+                binary_search_iterations,
+                normal_enabled,
+                &to_world,
+            )
+        })
+        .flatten()
     }
 }
 

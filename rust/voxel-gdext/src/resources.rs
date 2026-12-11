@@ -1,14 +1,15 @@
-//! Additional Godot Resource classes for mesher/configuration types.
-//!
-//! These bring the class count closer to the DoD 75+ target by exposing
-//! mesher and library types as Godot Resources.
+//! Godot Resource classes of the blocky mesher's library and models, the
+//! meshers and the formats and palettes they read.
 
 use godot::classes::{ArrayMesh, Image, Material, Mesh};
 use godot::prelude::*;
 
-use crate::resources2::VoxelBlockyModelGD;
-use crate::resources3::{VoxelBlockyModelCubeGD, VoxelBlockyModelEmptyGD, VoxelBlockyModelMeshGD};
+use crate::blocky_model::{
+    bake_model_resource, BakedBlockyLibrary, FluidIndexer, MaterialIndexer, VoxelBlockyModelCubeGD,
+    VoxelBlockyModelEmptyGD,
+};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use voxel_core::math::Vector3i;
 
@@ -247,7 +248,7 @@ fn validate_palette_index(index: i32) -> Result<usize, &'static str> {
 pub struct VoxelMesherTransvoxelGD {
     base: Base<Resource>,
     /// SDF channel index (default: 1).
-    #[var]
+    #[export]
     sdf_channel: i32,
     /// Canonical backing fields (matching upstream 5828cbeb). PhantomVar
     /// members expose them through the Godot inspector via transactional
@@ -259,29 +260,39 @@ pub struct VoxelMesherTransvoxelGD {
     textures_ignore_air_voxels_value: bool,
     texturing_mode_value: i64,
     transitions_enabled_value: bool,
-    #[var(get = get_edge_clamp_margin, set = set_edge_clamp_margin)]
-    edge_clamp_margin: PhantomVar<f32>,
-    #[var(get = is_mesh_optimization_enabled, set = set_mesh_optimization_enabled)]
-    mesh_optimization_enabled: PhantomVar<bool>,
-    #[var(
-        get = get_mesh_optimization_error_threshold,
-        set = set_mesh_optimization_error_threshold
-    )]
-    mesh_optimization_error_threshold: PhantomVar<f32>,
-    #[var(
-        get = get_mesh_optimization_target_ratio,
-        set = set_mesh_optimization_target_ratio
-    )]
-    mesh_optimization_target_ratio: PhantomVar<f32>,
+    #[export_group(name = "Materials")]
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,Mixel4,Single", get = get_texturing_mode, set = set_texturing_mode)]
+    texturing_mode: PhantomVar<i64>,
+    #[export]
     #[var(
         get = get_textures_ignore_air_voxels,
         set = set_textures_ignore_air_voxels
     )]
     textures_ignore_air_voxels: PhantomVar<bool>,
-    #[var(get = get_texturing_mode, set = set_texturing_mode)]
-    texturing_mode: PhantomVar<i64>,
+    #[export_group(name = "Mesh optimization", prefix = "mesh_optimization_")]
+    #[export]
+    #[var(get = is_mesh_optimization_enabled, set = set_mesh_optimization_enabled)]
+    mesh_optimization_enabled: PhantomVar<bool>,
+    #[export]
+    #[var(
+        get = get_mesh_optimization_error_threshold,
+        set = set_mesh_optimization_error_threshold
+    )]
+    mesh_optimization_error_threshold: PhantomVar<f32>,
+    #[export]
+    #[var(
+        get = get_mesh_optimization_target_ratio,
+        set = set_mesh_optimization_target_ratio
+    )]
+    mesh_optimization_target_ratio: PhantomVar<f32>,
+    #[export_group(name = "Advanced")]
+    #[export]
     #[var(get = get_transitions_enabled, set = set_transitions_enabled)]
     transitions_enabled: PhantomVar<bool>,
+    #[export]
+    #[var(get = get_edge_clamp_margin, set = set_edge_clamp_margin)]
+    edge_clamp_margin: PhantomVar<f32>,
 }
 
 #[godot_api]
@@ -587,16 +598,17 @@ impl VoxelMesherTransvoxelGD {
 #[class(base = Resource, tool, rename = VoxelMesherBlocky)]
 pub struct VoxelMesherBlockyGD {
     base: Base<Resource>,
-    /// Whether ambient occlusion is baked.
-    #[var]
-    bake_occlusion: bool,
+    #[export]
+    #[var(get = get_library, set = set_library)]
+    library: PhantomVar<Option<Gd<Resource>>>,
+    #[export]
+    #[var(get = get_occlusion_enabled, set = set_occlusion_enabled)]
+    occlusion_enabled: PhantomVar<bool>,
     /// AO darkness factor (0..1). Exposed canonically via the
     /// `get_occlusion_darkness`/`set_occlusion_darkness` `#[func]`s below.
-    #[var(get = get_occlusion_darkness, set = set_occlusion_darkness)]
+    #[export]
+    #[var(hint = RANGE, hint_string = "0,1,0.01", get = get_occlusion_darkness, set = set_occlusion_darkness)]
     occlusion_darkness: f32,
-    /// Type channel index.
-    #[var]
-    type_channel: i32,
     /// Canonical backing fields (matching upstream 5828cbeb). PhantomVar
     /// members expose them through the Godot inspector via transactional
     /// getters/setters below. The legacy `bake_occlusion` field is kept for
@@ -607,24 +619,34 @@ pub struct VoxelMesherBlockyGD {
     occlusion_enabled_value: bool,
     shadow_occluder_sides_value: [bool; 6],
     tint_mode_value: i64,
-    #[var(get = get_library, set = set_library)]
-    library: PhantomVar<Option<Gd<Resource>>>,
-    #[var(get = get_occlusion_enabled, set = set_occlusion_enabled)]
-    occlusion_enabled: PhantomVar<bool>,
+    #[export]
+    #[var(hint = ENUM, hint_string = "None,RawColor", get = get_tint_mode, set = set_tint_mode)]
+    tint_mode: PhantomVar<i64>,
+    /// Whether ambient occlusion is baked.
+    #[export]
+    bake_occlusion: bool,
+    /// Type channel index.
+    #[export]
+    type_channel: i32,
+    #[export_group(name = "Shadow Occluders", prefix = "shadow_occluder_")]
+    #[export]
     #[var(get = get_shadow_occluder_negative_x, set = set_shadow_occluder_negative_x)]
     shadow_occluder_negative_x: PhantomVar<bool>,
+    #[export]
     #[var(get = get_shadow_occluder_positive_x, set = set_shadow_occluder_positive_x)]
     shadow_occluder_positive_x: PhantomVar<bool>,
+    #[export]
     #[var(get = get_shadow_occluder_negative_y, set = set_shadow_occluder_negative_y)]
     shadow_occluder_negative_y: PhantomVar<bool>,
+    #[export]
     #[var(get = get_shadow_occluder_positive_y, set = set_shadow_occluder_positive_y)]
     shadow_occluder_positive_y: PhantomVar<bool>,
+    #[export]
     #[var(get = get_shadow_occluder_negative_z, set = set_shadow_occluder_negative_z)]
     shadow_occluder_negative_z: PhantomVar<bool>,
+    #[export]
     #[var(get = get_shadow_occluder_positive_z, set = set_shadow_occluder_positive_z)]
     shadow_occluder_positive_z: PhantomVar<bool>,
-    #[var(get = get_tint_mode, set = set_tint_mode)]
-    tint_mode: PhantomVar<i64>,
 }
 
 #[godot_api]
@@ -912,17 +934,27 @@ impl VoxelMesherBlockyGD {
     /// The baked model library assigned through `library`, when that is a
     /// `VoxelBlockyLibrary` or a `VoxelBlockyTypeLibrary`.
     pub fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
+        Some(self.blocky_bake()?.library.clone())
+    }
+
+    /// The bake of the library assigned through `library`, when that is a
+    /// `VoxelBlockyLibrary` with its materials, or a `VoxelBlockyTypeLibrary`
+    /// without any.
+    /// The bake of the library assigned through `library`, when that is a
+    /// `VoxelBlockyLibrary` with its materials, or a `VoxelBlockyTypeLibrary`
+    /// without any.
+    pub fn blocky_bake(&self) -> Option<Rc<BakedBlockyLibrary>> {
         let resource = self.library_resource.clone()?;
-        if let Ok(library) = resource.clone().try_cast::<VoxelBlockyLibraryGD>() {
-            let baked = library.bind().baked_library();
-            return Some(baked);
+        if let Ok(mut library) = resource.clone().try_cast::<VoxelBlockyLibraryGD>() {
+            return library.bind_mut().baked();
         }
         if let Ok(types) = resource
             .clone()
             .try_cast::<crate::resources2::VoxelBlockyTypeLibraryGD>()
         {
-            let baked = Arc::new(types.bind().core_library().clone());
-            return Some(baked);
+            let library = Arc::new(types.bind().core_library().clone());
+            let materials = vec![None; library.indexed_materials_count as usize];
+            return Some(Rc::new(BakedBlockyLibrary { library, materials }));
         }
         None
     }
@@ -961,13 +993,12 @@ impl VoxelMesherBlockyGD {
 #[class(base = Resource, tool, rename = VoxelMesherCubes)]
 pub struct VoxelMesherCubesGD {
     base: Base<Resource>,
-    /// Whether to use greedy rectangle merging.
-    #[var]
-    greedy: bool,
-    /// Color channel index. Extension-only: upstream's mesher always reads
-    /// `VoxelBuffer.CHANNEL_COLOR`, which is also this default.
-    #[var]
-    color_channel: i32,
+    #[export]
+    #[var(get = is_greedy_meshing_enabled, set = set_greedy_meshing_enabled)]
+    greedy_meshing_enabled: PhantomVar<bool>,
+    #[export]
+    #[var(hint = ENUM, hint_string = "Raw,MesherPalette,ShaderPalette", get = get_color_mode, set = set_color_mode)]
+    color_mode: PhantomVar<i64>,
     /// Canonical backing fields (matching upstream 5828cbeb). PhantomVar
     /// members expose them through the Godot inspector via transactional
     /// getters/setters below. The legacy `greedy` field is kept for backwards
@@ -977,16 +1008,22 @@ pub struct VoxelMesherCubesGD {
     opaque_material_resource: Option<Gd<Material>>,
     palette_resource: Option<Gd<VoxelColorPaletteGD>>,
     transparent_material_resource: Option<Gd<Material>>,
-    #[var(get = get_color_mode, set = set_color_mode)]
-    color_mode: PhantomVar<i64>,
-    #[var(get = is_greedy_meshing_enabled, set = set_greedy_meshing_enabled)]
-    greedy_meshing_enabled: PhantomVar<bool>,
-    #[var(get = _get_opaque_material, set = _set_opaque_material)]
-    opaque_material: PhantomVar<Option<Gd<Material>>>,
-    #[var(get = get_palette, set = set_palette)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "VoxelColorPalette", get = get_palette, set = set_palette)]
     palette: PhantomVar<Option<Gd<VoxelColorPaletteGD>>>,
-    #[var(get = _get_transparent_material, set = _set_transparent_material)]
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "BaseMaterial3D,ShaderMaterial", get = _get_opaque_material, set = _set_opaque_material)]
+    opaque_material: PhantomVar<Option<Gd<Material>>>,
+    #[export]
+    #[var(hint = RESOURCE_TYPE, hint_string = "BaseMaterial3D,ShaderMaterial", get = _get_transparent_material, set = _set_transparent_material)]
     transparent_material: PhantomVar<Option<Gd<Material>>>,
+    /// Whether to use greedy rectangle merging.
+    #[export]
+    greedy: bool,
+    /// Color channel index. Extension-only: upstream's mesher always reads
+    /// `VoxelBuffer.CHANNEL_COLOR`, which is also this default.
+    #[export]
+    color_channel: i32,
 }
 
 #[godot_api]
@@ -1275,6 +1312,15 @@ impl VoxelMesherCubesGD {
 }
 
 impl VoxelMesherCubesGD {
+    /// The channel the mesher reads cube colors from.
+    pub(crate) fn color_channel(&self) -> usize {
+        mesher_channel(
+            self.color_channel,
+            voxel_core::storage::ChannelId::Color.index(),
+            "VoxelMesherCubes",
+        )
+    }
+
     /// A palette color mode is selected but no palette is assigned: upstream
     /// refuses to mesh then.
     pub fn palette_is_missing(&self) -> bool {
@@ -1329,10 +1375,12 @@ pub struct VoxelColorPaletteGD {
     base: Base<Resource>,
     palette: voxel_core::meshers::cubes::palette::ColorPalette,
     /// The pinned GDScript-facing `colors` property.
-    #[var(get = get_colors, set = set_colors)]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = get_colors, set = set_colors)]
     colors: PhantomVar<PackedColorArray>,
     /// The pinned GDScript-facing `data` property.
-    #[var(get = get_data, set = set_data)]
+    #[export]
+    #[var(usage_flags = [STORAGE], get = get_data, set = set_data)]
     data: PhantomVar<PackedInt32Array>,
 }
 
@@ -1454,52 +1502,34 @@ impl VoxelColorPaletteGD {
 // ---------------------------------------------------------------------------
 // VoxelBlockyLibraryGD — Resource for blocky model library
 // ---------------------------------------------------------------------------
+/// Most models a library can hold.
+const MAX_BLOCKY_MODELS: usize = voxel_core::meshers::blocky::MAX_MODELS;
 
-/// Bake one model resource into the engine-agnostic table entry. A cube
-/// gives a full unit cube, a mesh model its geometry, an empty model air,
-/// and the bare `VoxelBlockyModel` its flags without geometry. Unknown
-/// resources are reported and baked as air.
-fn bake_model_resource(model: &Gd<Resource>) -> voxel_core::meshers::blocky::BakedModel {
-    if let Ok(cube) = model.clone().try_cast::<VoxelBlockyModelCubeGD>() {
-        let baked = cube.bind().to_baked_model();
-        drop(cube);
-        return baked;
-    }
-    if let Ok(mesh) = model.clone().try_cast::<VoxelBlockyModelMeshGD>() {
-        return mesh.bind().to_baked_model();
-    }
-    if let Ok(fluid) = model
-        .clone()
-        .try_cast::<crate::resources3::VoxelBlockyModelFluidGD>()
-    {
-        return fluid.bind().to_baked_model();
-    }
-    if let Ok(empty) = model.clone().try_cast::<VoxelBlockyModelEmptyGD>() {
-        return empty.bind().to_baked_model();
-    }
-    if let Ok(base) = model.clone().try_cast::<VoxelBlockyModelGD>() {
-        return base.bind().to_baked_model();
-    }
-    godot_warn!(
-        "VoxelBlockyLibrary: models must be VoxelBlockyModel resources; the slot is baked as air"
-    );
-    voxel_core::meshers::blocky::BakedModel::default()
-}
-
-/// A library of blocky models. Holds model resources (the canonical `models`
-/// property) and bakes them into the engine-agnostic
-/// `BakedLibrary` the blocky mesher runs on. Baked index 0 is always air;
-/// model `i` of `models` bakes to index `i + 1`, the voxel value that places it.
+/// A library of blocky models. The index of each model in `models` is the
+/// value that places it in voxel data's TYPE channel, as upstream: the first
+/// model is conventionally the empty one, so a voxel of value 0 is air. A
+/// `null` entry is an empty model too, which keeps the ids of the others.
 ///
-/// The library re-bakes itself on first use and whenever `models` changes.
-/// After editing a model resource, call `bake()` so terrains pick it up.
+/// The library bakes itself on first use, when `models` changes and when a
+/// model emits `changed`. A terrain picks a new bake up when it next builds
+/// its meshes: call `bake()` to do that right away.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelBlockyLibrary)]
 pub struct VoxelBlockyLibraryGD {
     base: Base<Resource>,
-    model_resources: Vec<Gd<Resource>>,
-    /// The last bake; `None` while the model list has changed since.
-    baked: std::sync::Mutex<Option<Arc<voxel_core::meshers::blocky::BakedLibrary>>>,
+    /// The models, in voxel-id order.
+    model_resources: Vec<Option<Gd<Resource>>>,
+    /// The last bake; `None` while a model changed since.
+    /// The last bake with its materials. Only the main thread reads it; the
+    /// mesher takes the core library out, which is shareable.
+    baked: std::sync::Mutex<Option<Rc<BakedBlockyLibrary>>>,
+    /// Whether tangents are baked into the meshes (upstream `bake_tangents`,
+    /// default true).
+    bake_tangents_value: bool,
+    #[export]
+    #[var(get = get_bake_tangents, set = set_bake_tangents)]
+    bake_tangents: PhantomVar<bool>,
+    #[export]
     #[var(get = get_models, set = set_models)]
     models: PhantomVar<VarArray>,
 }
@@ -1511,159 +1541,275 @@ impl IResource for VoxelBlockyLibraryGD {
             base,
             model_resources: Vec::new(),
             baked: std::sync::Mutex::new(None),
+            bake_tangents_value: true,
             models: PhantomVar::default(),
+            bake_tangents: PhantomVar::default(),
         }
     }
 }
 
 impl VoxelBlockyLibraryGD {
-    /// Build the baked table from the current model resources and bake it.
-    fn build_baked_library(&self) -> voxel_core::meshers::blocky::BakedLibrary {
+    /// Build the model table from the current model resources and bake it.
+    fn build_baked_library(&self) -> BakedBlockyLibrary {
+        let mut materials = MaterialIndexer::default();
+        let mut fluids = FluidIndexer::default();
         let mut library = voxel_core::meshers::blocky::BakedLibrary {
-            models: Vec::with_capacity(self.model_resources.len() + 1),
+            models: Vec::with_capacity(self.model_resources.len()),
             ..Default::default()
         };
-        // Index 0 is the air model.
-        library
-            .models
-            .push(voxel_core::meshers::blocky::BakedModel::default());
         for model in &self.model_resources {
-            library.models.push(bake_model_resource(model));
+            library.models.push(bake_model_resource(
+                model.as_ref(),
+                &mut materials,
+                &mut fluids,
+            ));
         }
+        for fluid in fluids.fluids() {
+            library.fluids.push(fluid.bind().bake(&mut materials));
+        }
+        // The mesher assumes there is at least one material.
+        library.indexed_materials_count = (materials.len() as u32).max(1);
         voxel_core::meshers::blocky::bake_library(&mut library);
-        library
-    }
-
-    /// The baked model table meshers run on. Bakes first if the model list
-    /// changed since the last bake.
-    pub fn baked_library(&self) -> Arc<voxel_core::meshers::blocky::BakedLibrary> {
-        let mut baked = self
-            .baked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if baked.is_none() {
-            *baked = Some(Arc::new(self.build_baked_library()));
+        if !self.bake_tangents_value {
+            strip_tangents(&mut library);
         }
-        baked.as_ref().map(Arc::clone).unwrap_or_default()
+        BakedBlockyLibrary {
+            library: Arc::new(library),
+            materials: materials.into_list(),
+        }
     }
 
-    fn invalidate_bake(&mut self) {
-        *self
-            .baked
+    fn baked_lock(&mut self) -> std::sync::MutexGuard<'_, Option<Rc<BakedBlockyLibrary>>> {
+        self.baked
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The baked library, baking first if a model changed since the last
+    /// bake. Used by the mesher resource that holds this library.
+    pub fn baked(&mut self) -> Option<Rc<BakedBlockyLibrary>> {
+        if self.baked_lock().is_some() {
+            return self.baked_lock().clone();
+        }
+        // Built outside the lock: reading a model must not re-enter it.
+        let fresh = Rc::new(self.build_baked_library());
+        *self.baked_lock() = Some(fresh.clone());
+        Some(fresh)
+    }
+
+    /// Listen for the model's `changed` signal, which the models emit
+    /// whenever one of their settings is set.
+    fn watch(&mut self, model: &Gd<Resource>) {
+        let callable = self.to_gd().callable("_on_model_changed");
+        let mut object = model.clone();
+        if !object.is_connected("changed", &callable) {
+            // A model that cannot take the connection is still baked; it only
+            // fails to announce its later changes.
+            if object.connect("changed", &callable) != godot::global::Error::OK {
+                godot_warn!(
+                    "VoxelBlockyLibrary: the model could not report its changes; call bake() after editing it"
+                );
+            }
+        }
+    }
+
+    /// Take the models of `models`, keeping a `null` entry for each that is
+    /// not a blocky model so the others keep their ids.
+    fn take_models(&mut self, models: &VarArray) -> Vec<Option<Gd<Resource>>> {
+        let mut taken = Vec::with_capacity(models.len());
+        for item in models.iter_shared() {
+            if item.is_nil() {
+                taken.push(None);
+                continue;
+            }
+            match Gd::<Resource>::try_from_variant(&item) {
+                Ok(model) => {
+                    self.watch(&model);
+                    taken.push(Some(model));
+                }
+                Err(_) => {
+                    godot_error!(
+                        "VoxelBlockyLibrary: models must be VoxelBlockyModel resources; this slot stays empty"
+                    );
+                    taken.push(None);
+                }
+            }
+        }
+        taken
+    }
+}
+
+/// Empty every tangent array of `library`, for a library baked without
+/// tangents.
+fn strip_tangents(library: &mut voxel_core::meshers::blocky::BakedLibrary) {
+    for model in &mut library.models {
+        for surface in &mut model.model.surfaces {
+            surface.tangents.clear();
+        }
+        for side in &mut model.model.sides_surfaces {
+            for surface in side {
+                surface.tangents.clear();
+            }
+        }
+        for surfaces in model.cutout_side_surfaces.values_mut() {
+            for surface in surfaces {
+                surface.tangents.clear();
+            }
+        }
     }
 }
 
 #[godot_api]
 impl VoxelBlockyLibraryGD {
-    /// Re-bake every model. Call after changing a model resource; terrains
-    /// using the library pick the result up when they (re)build their mesher.
+    /// Bake every model now. Upstream asks for this after building a library
+    /// from code; here a bake also happens on first use and after any change,
+    /// so this only makes it happen right away.
     #[func]
     fn bake(&mut self) {
-        let library = self.build_baked_library();
-        *self
-            .baked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(library));
+        let fresh = Rc::new(self.build_baked_library());
+        *self.baked_lock() = Some(fresh);
     }
 
-    /// Append a cube model with `color` and return the voxel value placing it
-    /// (index 0 stays air). Convenience over creating a `VoxelBlockyModelCube`.
+    /// Forget the last bake. Connected to the `changed` signal of each model.
+    #[func]
+    fn _on_model_changed(&mut self) {
+        *self.baked_lock() = None;
+    }
+
+    /// Append a cube model with `color` and return the voxel value that
+    /// places it. This port's convenience: the first call puts the empty
+    /// model at index 0 first, so 0 stays air and the cube is 1.
     #[func]
     fn add_solid_model(&mut self, r: f32, g: f32, b: f32) -> i32 {
+        if self.model_resources.is_empty() {
+            let air: Gd<Resource> = Gd::from_init_fn(VoxelBlockyModelEmptyGD::init).upcast();
+            self.model_resources.push(Some(air));
+        }
         let cube: Gd<Resource> = Gd::from_init_fn(|base| {
             let mut model = VoxelBlockyModelCubeGD::init(base);
-            model.set_color(r, g, b, 1.0);
+            model.set_color_rgba(r, g, b, 1.0);
             model
         })
         .upcast();
         self.add_model(cube)
     }
 
-    /// Append a model resource and return the voxel value that places it
-    /// (index 0 stays air). Matches `VoxelBlockyLibrary::add_model`.
+    /// Append `model` and return its index, the voxel value that places it.
+    /// Returns -1 when the library is full. Matches
+    /// `VoxelBlockyLibrary::add_model`.
     #[func]
     fn add_model(&mut self, model: Gd<Resource>) -> i32 {
-        let index = i32::try_from(self.model_resources.len() + 1).unwrap_or(i32::MAX);
-        if (index as usize) < voxel_core::meshers::blocky::MAX_MODELS {
-            self.model_resources.push(model);
-            self.invalidate_bake();
-            index
-        } else {
-            godot_error!(
-                "VoxelBlockyLibrary: cannot hold more than {} models",
-                voxel_core::meshers::blocky::MAX_MODELS
-            );
-            -1
+        if self.model_resources.len() >= MAX_BLOCKY_MODELS {
+            godot_error!("VoxelBlockyLibrary: it cannot hold more than {MAX_BLOCKY_MODELS} models");
+            return -1;
         }
+        let index = i32::try_from(self.model_resources.len()).unwrap_or(-1);
+        self.watch(&model);
+        self.model_resources.push(Some(model));
+        *self.baked_lock() = None;
+        self.base_mut().emit_changed();
+        index
     }
 
-    /// The model baking to `index`, or `null` when `index` is out of range.
-    /// Index 0 is air and has no resource. Matches `VoxelBlockyLibrary::get_model`.
+    /// The model at `index`, or `None` when `index` is out of range or the
+    /// slot is empty. Matches `VoxelBlockyLibrary::get_model`.
     #[func]
     fn get_model(&self, index: i32) -> Option<Gd<Resource>> {
-        if index <= 0 {
-            return None;
-        }
-        usize::try_from(index - 1)
+        usize::try_from(index)
             .ok()
-            .and_then(|index| self.model_resources.get(index).cloned())
+            .and_then(|index| self.model_resources.get(index).cloned().flatten())
     }
 
-    /// Index of the first model whose resource name is `name`, or `-1`.
+    /// Index of the first model whose resource name is `name`, or -1.
     /// Matches `VoxelBlockyLibrary::get_model_index_from_resource_name`.
     #[func]
     fn get_model_index_from_resource_name(&self, name: GString) -> i32 {
         let found = self.model_resources.iter().position(|model| {
             model
-                .is_instance_valid()
-                .then(|| model.get_name())
-                .is_some_and(|candidate| candidate == name)
+                .as_ref()
+                .filter(|model| model.is_instance_valid())
+                .is_some_and(|model| model.get_name() == name)
         });
         match found {
-            Some(index) => i32::try_from(index + 1).unwrap_or(-1),
+            Some(index) => i32::try_from(index).unwrap_or(-1),
             None => -1,
         }
     }
 
-    /// Number of model resources (air is not counted).
+    /// Number of slots in `models`, empty ones included.
     #[func]
     fn get_model_count(&self) -> i32 {
         i32::try_from(self.model_resources.len()).unwrap_or(i32::MAX)
     }
 
-    /// Whether the library holds no model.
+    /// Whether `models` holds no model.
     #[func]
     fn is_empty(&self) -> bool {
-        self.model_resources.is_empty()
+        self.model_resources.iter().all(Option::is_none)
     }
 
-    /// The model resources, in index order (canonical `models` property).
-    /// Matches `VoxelBlockyLibrary::get_models`.
+    /// Remove every model.
+    #[func]
+    fn clear(&mut self) {
+        self.model_resources.clear();
+        *self.baked_lock() = None;
+    }
+
+    /// The models, in voxel-id order (canonical `models` property): a `null`
+    /// entry is an empty slot.
     #[func]
     fn get_models(&self) -> VarArray {
         let mut array = VarArray::new();
         for model in &self.model_resources {
-            array.push(&model.to_variant());
+            array.push(
+                &model
+                    .as_ref()
+                    .map_or_else(Variant::nil, |model| model.to_variant()),
+            );
         }
         array
     }
 
-    /// Replace the model resources (canonical `models` property). Each entry
-    /// must be a `VoxelBlockyModel`. Matches `VoxelBlockyLibrary::set_models`.
+    /// Replace the models (canonical `models` property). The index of each
+    /// entry is the voxel value that places it, so a model that is not a
+    /// blocky model leaves an empty slot rather than shifting the rest.
     #[func]
     fn set_models(&mut self, models: VarArray) {
-        self.model_resources.clear();
-        for item in models.iter_shared() {
-            match item.try_to::<Gd<Resource>>() {
-                Ok(model) => self.model_resources.push(model),
-                Err(_) => godot_warn!(
-                    "VoxelBlockyLibrary: models must be VoxelBlockyModel resources; entry skipped"
-                ),
+        let taken = self.take_models(&models);
+        self.model_resources = taken;
+        *self.baked_lock() = None;
+        self.base_mut().emit_changed();
+    }
+
+    /// The material of each index the models refer to, as the mesher groups
+    /// their surfaces. `null` is the default material, the terrain's own.
+    /// Matches `VoxelBlockyLibraryBase::get_materials` once baked.
+    #[func]
+    fn get_materials(&mut self) -> VarArray {
+        let mut array = VarArray::new();
+        if let Some(baked) = self.baked() {
+            for material in baked.materials.iter() {
+                array.push(
+                    &material
+                        .as_ref()
+                        .map_or_else(Variant::nil, |material| material.to_variant()),
+                );
             }
         }
-        self.invalidate_bake();
+        array
+    }
+
+    /// Whether tangents are baked into the meshes (upstream default true).
+    #[func]
+    fn get_bake_tangents(&self) -> bool {
+        self.bake_tangents_value
+    }
+
+    #[func]
+    fn set_bake_tangents(&mut self, enabled: bool) {
+        self.bake_tangents_value = enabled;
+        *self.baked_lock() = None;
+        self.base_mut().emit_changed();
     }
 }
 
@@ -1681,20 +1827,25 @@ pub struct VoxelFormatGD {
     /// The real engine-agnostic format.
     format: voxel_core::storage::VoxelFormat,
     /// The pinned GDScript-facing `_data` property.
-    #[var(get = _get_data, set = _set_data)]
+    #[export]
+    #[var(usage_flags = [STORAGE], get = _get_data, set = _set_data)]
     _data: PhantomVar<VarArray>,
-    /// The pinned GDScript-facing `color_depth` property.
-    #[var(get = get_color_depth, set = set_color_depth)]
-    color_depth: PhantomVar<i32>,
-    /// The pinned GDScript-facing `indices_depth` property.
-    #[var(get = get_indices_depth, set = set_indices_depth)]
-    indices_depth: PhantomVar<i32>,
-    /// The pinned GDScript-facing `sdf_depth` property.
-    #[var(get = get_sdf_depth, set = set_sdf_depth)]
-    sdf_depth: PhantomVar<i32>,
     /// The pinned GDScript-facing `type_depth` property.
-    #[var(get = get_type_depth, set = set_type_depth)]
+    #[export]
+    #[var(hint = ENUM, hint_string = "8bit,16bit,32bit", usage_flags = [EDITOR], get = get_type_depth, set = set_type_depth)]
     type_depth: PhantomVar<i32>,
+    /// The pinned GDScript-facing `sdf_depth` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "8bit,16bit,32bit", usage_flags = [EDITOR], get = get_sdf_depth, set = set_sdf_depth)]
+    sdf_depth: PhantomVar<i32>,
+    /// The pinned GDScript-facing `indices_depth` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "8bit,16bit,32bit", usage_flags = [EDITOR], get = get_indices_depth, set = set_indices_depth)]
+    indices_depth: PhantomVar<i32>,
+    /// The pinned GDScript-facing `color_depth` property.
+    #[export]
+    #[var(hint = ENUM, hint_string = "8bit,16bit,32bit", usage_flags = [EDITOR], get = get_color_depth, set = set_color_depth)]
+    color_depth: PhantomVar<i32>,
 }
 
 #[godot_api]
@@ -1714,6 +1865,11 @@ impl IResource for VoxelFormatGD {
 
 #[godot_api]
 impl VoxelFormatGD {
+    /// The channel depths, for a terrain that uses this format.
+    pub(crate) fn core_format(&self) -> voxel_core::storage::VoxelFormat {
+        self.format
+    }
+
     /// Set the depth of channel `index` (0-7). `depth`: 0=Bit8, 1=Bit16,
     /// 2=Bit32, 3=Bit64. Invalid values are ignored.
     #[func]
@@ -2184,15 +2340,15 @@ impl VoxelSaveCompletionTrackerGD {
 #[class(base = RefCounted, tool, rename = VoxelDataBlockEnterInfo)]
 pub struct VoxelDataBlockEnterInfoGD {
     base: Base<RefCounted>,
-    #[var]
+    #[export]
     block_x: i32,
-    #[var]
+    #[export]
     block_y: i32,
-    #[var]
+    #[export]
     block_z: i32,
-    #[var]
+    #[export]
     lod: i32,
-    #[var]
+    #[export]
     original_position: bool,
     /// Network peer ID of the viewer that caused the block to be referenced
     /// (canonical `get_network_peer_id`).
@@ -2337,11 +2493,13 @@ pub struct VoxelInstanceLibraryGD {
     /// The items by their id, whichever kind they are.
     items: BTreeMap<i32, Gd<Resource>>,
     selected_item: Option<Gd<Resource>>,
-    /// The items as `[id, item]` pairs, the way scenes save them.
-    #[var(get = _get_data, set = _set_data)]
-    _data: PhantomVar<Array<Variant>>,
-    #[var(get = _get_selected_item, set = _set_selected_item)]
+    #[export]
+    #[var(usage_flags = [EDITOR], get = _get_selected_item, set = _set_selected_item)]
     _selected_item: PhantomVar<Option<Gd<Resource>>>,
+    /// The items as `[id, item]` pairs, the way scenes save them.
+    #[export]
+    #[var(usage_flags = [STORAGE], get = _get_data, set = _set_data)]
+    _data: PhantomVar<Array<Variant>>,
 }
 
 #[godot_api]
@@ -2717,39 +2875,50 @@ pub(crate) use instance_item_impl;
 pub struct VoxelInstanceLibraryItemGD {
     base: Base<Resource>,
     common: InstanceItemCommon,
+    /// Name of the item, by which the library finds it.
+    #[export]
+    #[var(get = get_item_name, set = set_item_name)]
+    name: PhantomVar<GString>,
+    /// LOD index of the terrain blocks the item spawns in.
+    #[export]
+    #[var(hint = RANGE, hint_string = "0,8,1", get = get_lod_index, set = set_lod_index)]
+    lod_index: PhantomVar<i32>,
+    /// Generator picking where the item spawns.
+    #[export]
+    #[var(get = get_generator, set = set_generator)]
+    generator: PhantomVar<Option<Gd<Resource>>>,
+    /// Whether the item is saved across sessions.
+    #[export]
+    #[var(get = is_persistent, set = set_persistent)]
+    persistent: PhantomVar<bool>,
     /// Placement density.
+    #[export]
     #[var(get = get_density, set = set_density)]
     density: PhantomVar<f32>,
     /// Minimum random scale.
+    #[export]
     #[var(get = get_min_scale, set = set_min_scale)]
     min_scale: PhantomVar<f32>,
     /// Maximum random scale.
+    #[export]
     #[var(get = get_max_scale, set = set_max_scale)]
     max_scale: PhantomVar<f32>,
     /// Whether instances follow the slope they stand on.
+    #[export]
     #[var(get = get_snap_to_normal, set = set_snap_to_normal)]
     snap_to_normal: PhantomVar<bool>,
+    /// Threshold above which the SDF counts as air for the floating check.
+    #[export_group(name = "Auto-removal detection")]
+    #[export]
+    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
+    floating_sdf_threshold: PhantomVar<f32>,
     /// Offset along the instance's upward axis for the floating check.
+    #[export]
     #[var(
         get = get_floating_sdf_offset_along_normal,
         set = set_floating_sdf_offset_along_normal
     )]
     floating_sdf_offset_along_normal: PhantomVar<f32>,
-    /// Threshold above which the SDF counts as air for the floating check.
-    #[var(get = get_floating_sdf_threshold, set = set_floating_sdf_threshold)]
-    floating_sdf_threshold: PhantomVar<f32>,
-    /// Generator picking where the item spawns.
-    #[var(get = get_generator, set = set_generator)]
-    generator: PhantomVar<Option<Gd<Resource>>>,
-    /// LOD index of the terrain blocks the item spawns in.
-    #[var(get = get_lod_index, set = set_lod_index)]
-    lod_index: PhantomVar<i32>,
-    /// Name of the item, by which the library finds it.
-    #[var(get = get_item_name, set = set_item_name)]
-    name: PhantomVar<GString>,
-    /// Whether the item is saved across sessions.
-    #[var(get = is_persistent, set = set_persistent)]
-    persistent: PhantomVar<bool>,
 }
 
 #[godot_api]

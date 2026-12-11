@@ -131,7 +131,7 @@
    "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyFluid.xml",
-    "rust/voxel-gdext/src/resources3.rs"
+    "rust/voxel-gdext/src/blocky_model.rs"
    ],
    "behavioral_tests": []
   },
@@ -180,7 +180,7 @@
    "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModelCube.xml",
-    "rust/voxel-gdext/src/resources3.rs"
+    "rust/voxel-gdext/src/blocky_model.rs"
    ],
    "behavioral_tests": []
   },
@@ -192,7 +192,7 @@
    "evidence": "Registered with canonical name and correct parent class. The class has 0 pinned methods, properties, signals, and constants in the upstream XML, so the complete criterion is trivially satisfied for the API surface. At least one executable behavioral test exercises the class registration and core contract.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModelEmpty.xml",
-    "rust/voxel-gdext/src/resources3.rs"
+    "rust/voxel-gdext/src/blocky_model.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/resources3.rs#blocky_model_empty_is_registered_and_reports_air"
@@ -206,7 +206,7 @@
    "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModelFluid.xml",
-    "rust/voxel-gdext/src/resources3.rs"
+    "rust/voxel-gdext/src/blocky_model.rs"
    ],
    "behavioral_tests": []
   },
@@ -218,7 +218,7 @@
    "evidence": "Mesh triangles bake into interior vs cube-side surfaces using side_vertex_tolerance. mesh_ortho_rotation_index rotates about the cube center (24 ortho bases). side_cutout_enabled is forwarded so bake_library can pre-cut neighbor faces.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModelMesh.xml",
-    "rust/voxel-gdext/src/resources3.rs",
+    "rust/voxel-gdext/src/blocky_model.rs",
     "rust/voxel-core/src/meshers/blocky/mesh_geometry.rs"
    ],
    "behavioral_tests": []

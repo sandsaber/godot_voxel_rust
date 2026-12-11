@@ -1093,12 +1093,16 @@ func _exercise_blocky_terrain() -> void:
 	tickable.set("tags_mask", 1)
 	library.add_model(tickable)
 	library.bake()
+	# A model's index is the voxel value that places it: this port's
+	# `add_solid_model` puts an empty model at 0 first, for air.
 	_ok(
-		int(library.get_model_count()) == 2
-		and library.get_model(0) == null
+		int(library.get_model_count()) == 3
+		and library.get_model(0) != null
+		and library.get_model(0).get_class() == "VoxelBlockyModelEmpty"
 		and library.get_model(1) != null
+		and library.get_model(2) == tickable
 		and int(library.get_model_index_from_resource_name("missing")) == -1,
-		"VoxelBlockyLibrary keeps model 0 as air and bakes its models"
+		"VoxelBlockyLibrary keeps index 0 for air and bakes its models"
 	)
 
 	var mesher: Resource = ClassDB.instantiate("VoxelMesherBlocky")

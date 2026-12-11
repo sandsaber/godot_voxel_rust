@@ -233,6 +233,8 @@ func _ready() -> void:
 	# 12. VoxelBlockSerializer round-trips a VoxelBuffer through an
 	#     LZ4-compressed PackedByteArray (R9 smoke coverage: pinned static API).
 	block_serializer_round_trips_bytes()
+	properties_reach_the_inspector_or_a_file()
+
 
 	# 13. A property declares the setter and getter Godot calls for it. A
 	#     script written against upstream calls them by name, so they must be
@@ -304,3 +306,68 @@ func block_serializer_round_trips_bytes() -> void:
 	var value = restored.get_voxel(2, 3, 4, 0)
 	_ok(int(value) == 5,
 		"deserialize_from_byte_array restores the voxel (got %d)" % int(value))
+
+
+## A property the extension declares reaches the inspector, a file, or
+## both. A gdext `#[var]` alone has usage NONE: it does neither, which once
+## hid every setting of every class from the editor and from saved scenes.
+## Upstream's deliberate exceptions (saved-only data, editor-only debug
+## switches) and its hints hold here too.
+func properties_reach_the_inspector_or_a_file() -> void:
+	var hidden := []
+	var checked := 0
+	var types: PackedStringArray = ClassDB.get_class_list()
+	for type in types:
+		if int(ClassDB.class_get_api_type(type)) != ClassDB.API_EXTENSION:
+			continue
+		for p in ClassDB.class_get_property_list(type, true):
+			var usage := int(p.usage)
+			if (usage & PROPERTY_USAGE_GROUP) != 0:
+				continue # a heading, not a property
+			checked += 1
+			if (usage & (PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_STORAGE)) == 0:
+				hidden.append("%s.%s" % [type, p.name])
+	_ok(hidden.is_empty(), "%d declared properties are shown in the inspector or saved (%s)" % [checked, hidden])
+	_ok(checked > 400, "every class takes part (%d properties)" % checked)
+
+	var viewer := ClassDB.class_get_property_list("VoxelViewer", true)
+	_ok(_has_usage(viewer, "view_distance", PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_STORAGE), "a viewer's view distance is both shown and saved")
+	var terrain := ClassDB.class_get_property_list("VoxelTerrain", true)
+	_ok(_hint(terrain, "collision_layer") == [PROPERTY_HINT_LAYERS_3D_PHYSICS, ""], "a terrain's collision layer is a 3D physics layers field")
+	_ok(_hint(terrain, "gi_mode") == [PROPERTY_HINT_ENUM, "Disabled,Static (VoxelGI/SDFGI/LightmapGI),Dynamic (VoxelGI only)"], "its GI mode a dropdown with upstream's items")
+	_ok(_hint(terrain, "generator") == [PROPERTY_HINT_RESOURCE_TYPE, "Resource"], "and its generator a resource field")
+	_ok(_has_usage(terrain, "debug_draw_enabled", PROPERTY_USAGE_EDITOR), "debug drawing is shown but not saved, as upstream")
+	_ok(not _has_usage(terrain, "debug_draw_enabled", PROPERTY_USAGE_STORAGE), "and stays out of scenes")
+	var format := ClassDB.class_get_property_list("VoxelFormat", true)
+	_ok(_has_usage(format, "_data", PROPERTY_USAGE_STORAGE), "a format is saved through its data")
+	_ok(not _has_usage(format, "_data", PROPERTY_USAGE_EDITOR), "which the inspector leaves alone")
+	_ok(_hint(format, "type_depth") == [PROPERTY_HINT_ENUM, "8bit,16bit,32bit"], "while its channel depths are dropdowns")
+	# The headings sit where upstream puts its groups, ahead of the properties.
+	var names := []
+	for p in terrain:
+		names.append(p.name)
+	_ok(names.find("Bounds") != -1 and names.find("Bounds") < names.find("bounds") and names.find("Collisions") < names.find("generate_collisions"), "a terrain's properties are grouped as upstream groups them")
+	# Dynamic properties are listed by the instance only.
+	var cube: Resource = ClassDB.instantiate("VoxelBlockyModelCube")
+	_ok(_is_saved(cube, "tile_top") and _is_saved(cube, "material_override_0"), "a cube's dynamic `tile_top` and `material_override_0` are saved with it")
+
+
+func _has_usage(properties: Array, name: String, flag: int) -> bool:
+	for p in properties:
+		if p.name == name:
+			return (int(p.usage) & flag) == flag
+	return false
+
+
+func _hint(properties: Array, name: String) -> Array:
+	for p in properties:
+		if p.name == name:
+			return [int(p.hint), String(p.hint_string)]
+	return []
+
+
+func _is_saved(object: Object, name: String) -> bool:
+	for p in object.get_property_list():
+		if p.name == name:
+			return (int(p.usage) & PROPERTY_USAGE_STORAGE) != 0
+	return false
