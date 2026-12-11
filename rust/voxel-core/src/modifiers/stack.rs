@@ -368,6 +368,11 @@ impl SharedModifierStack {
         self.read().is_empty()
     }
 
+    /// The box of every modifier (voxels, exclusive end), in stack order.
+    pub fn aabbs(&self) -> Vec<(Vector3f, Vector3f)> {
+        self.read().modifiers.iter().map(|m| m.aabb()).collect()
+    }
+
     /// Boxes of every modifier that intersects `area` (voxels, exclusive
     /// end), as a caller needs to know which blocks to regenerate.
     pub fn intersecting_aabbs(&self, area: (Vector3f, Vector3f)) -> Vec<(Vector3f, Vector3f)> {

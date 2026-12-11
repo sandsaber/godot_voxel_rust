@@ -30,6 +30,7 @@ use crate::storage::voxel_buffer::ALL_CHANNELS_MASK;
 use crate::storage::VoxelBuffer;
 use std::collections::HashMap;
 use std::sync::{
+    atomic::{AtomicBool, Ordering},
     PoisonError, RwLock as StdRwLock, RwLockReadGuard as StdRwLockReadGuard,
     RwLockWriteGuard as StdRwLockWriteGuard,
 };
@@ -45,12 +46,18 @@ use std::sync::{
 #[derive(Debug, Default)]
 pub struct MemoryStream {
     blocks: StdRwLock<HashMap<(Vector3i, u8), VoxelBuffer>>,
+    save_generator_output: AtomicBool,
 }
 
 impl MemoryStream {
     /// Empty stream. Matches a default-constructed `VoxelStreamMemory`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Make the terrain save into this stream the blocks a generator fills.
+    pub fn set_save_generator_output(&self, enabled: bool) {
+        self.save_generator_output.store(enabled, Ordering::Relaxed);
     }
 
     /// Number of blocks currently stored. The C++ class has no exact
@@ -160,6 +167,10 @@ impl VoxelStream for MemoryStream {
 
     fn get_supported_save_mode(&self) -> SaveMode {
         SaveMode::Memory
+    }
+
+    fn get_save_generator_output(&self) -> bool {
+        self.save_generator_output.load(Ordering::Relaxed)
     }
 }
 

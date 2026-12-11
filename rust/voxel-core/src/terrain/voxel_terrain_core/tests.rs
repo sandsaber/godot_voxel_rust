@@ -4639,6 +4639,47 @@ fn paged_generated_blocks_are_not_edited_but_streamed_ones_are() {
 }
 
 #[test]
+fn a_stream_saving_generator_output_keeps_what_the_generator_fills() {
+    let stream = Arc::new(MemoryStream::new());
+    stream.set_save_generator_output(true);
+    let mut core = build_core_with_stream(stream.clone());
+    let bs = core.data_block_size();
+    let viewers = vec![ViewerUpdate {
+        id: 1,
+        world_position_voxels: Vector3i::new(32, 0, 0),
+        horizontal_view_distance_voxels: bs,
+        vertical_view_distance_voxels: bs,
+        demand: MeshDemand {
+            visuals: true,
+            collisions: false,
+        },
+    }];
+    process_until(&mut core, &viewers, |core, events| {
+        events
+            .iter()
+            .any(|e| matches!(e, VoxelTerrainEvent::MeshBlockEntered(_)))
+            && core
+                .mesh_blocks()
+                .get(&Vector3i::new(2, 0, 0))
+                .is_some_and(|e| e.is_loaded)
+    });
+    let positions: Vec<_> = core.data().block_positions(0);
+    assert!(!positions.is_empty());
+    for position in &positions {
+        let block = core
+            .data()
+            .block_snapshot(*position, 0)
+            .expect("a resident block");
+        assert!(block.is_edited(), "{position:?} is the stream's block now");
+        assert!(
+            !block.is_modified(),
+            "{position:?} was saved as it was filled"
+        );
+    }
+    assert_eq!(stream.len(), positions.len(), "the stream holds each one");
+}
+
+#[test]
 fn paging_unloads_blocks_when_viewer_moves_away() {
     let mut core = build_core();
     let bs = core.data_block_size();

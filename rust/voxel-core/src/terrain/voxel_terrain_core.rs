@@ -17667,10 +17667,28 @@ impl ThreadedTask for LoadBlockForTerrainTask {
                     if self.request_is_cancelled() {
                         return crate::tasks::TaskRunStatus::Postponed;
                     }
-                    // Not the stream's block: it is not an edit, and keeps
-                    // following the generator.
+                    // A stream that keeps generator output takes the block
+                    // now, and it is its block from then on: loaded, as
+                    // upstream reports it, since nothing tells that a block
+                    // was saved once it is in the stream.
+                    let saved = self.stream.get_save_generator_output()
+                        && self
+                            .stream
+                            .save_voxel_block(crate::streams::VoxelSaveQuery::new(
+                                &voxels,
+                                self.position,
+                                lod,
+                            ))
+                            .is_ok();
+                    // A block the stream did not take keeps following the
+                    // generator: it is not an edit.
+                    let block = if saved {
+                        BlockDataOutput::loaded(self.position, lod, voxels, false)
+                    } else {
+                        BlockDataOutput::needs_generation(self.position, lod, voxels)
+                    };
                     self.output = Some(TerrainLoadOutput::new_optional(
-                        BlockDataOutput::needs_generation(self.position, lod, voxels),
+                        block,
                         generation,
                         self.request_tag,
                     ));

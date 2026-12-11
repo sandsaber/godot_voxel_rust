@@ -174,6 +174,14 @@ pub trait VoxelStream: Send + Sync {
     fn flush(&self) -> StreamResult<()> {
         Ok(())
     }
+
+    /// Whether a block a generator filled is saved into the stream when it is
+    /// loaded, so that it is loaded, not generated again, the next time. The
+    /// `save_generator_output` of upstream `VoxelStream`. Off unless a stream
+    /// says otherwise.
+    fn get_save_generator_output(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

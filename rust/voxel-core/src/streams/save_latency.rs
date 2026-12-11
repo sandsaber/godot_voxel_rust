@@ -81,6 +81,10 @@ impl<S: VoxelStream> VoxelStream for SaveLatencyStream<S> {
     fn flush(&self) -> StreamResult<()> {
         self.stream.flush()
     }
+
+    fn get_save_generator_output(&self) -> bool {
+        self.stream.get_save_generator_output()
+    }
 }
 
 #[cfg(test)]

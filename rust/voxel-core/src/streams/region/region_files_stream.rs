@@ -12,7 +12,10 @@ use crate::streams::{
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+};
 
 const REGION_SIZE: i32 = 32;
 
@@ -140,6 +143,7 @@ pub struct RegionFilesStream {
     /// Compression written into saved blocks.
     compression: Compression,
     meta: Mutex<MetaState>,
+    save_generator_output: AtomicBool,
     regions: Mutex<HashMap<RegionKey, Arc<SharedRegionFile>>>,
 }
 
@@ -177,8 +181,14 @@ impl RegionFilesStream {
                 saved: false,
                 meta: RegionForestMeta::from_settings(block_size_po2, region_size, sector_size),
             }),
+            save_generator_output: AtomicBool::new(false),
             regions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Make the terrain save into these files the blocks a generator fills.
+    pub fn set_save_generator_output(&self, enabled: bool) {
+        self.save_generator_output.store(enabled, Ordering::Relaxed);
     }
 
     /// Choose the compression written into saved blocks. Blocks are read
@@ -541,6 +551,10 @@ impl VoxelStream for RegionFilesStream {
                 .with_file(RegionFile::flush)
                 .map_err(|error| map_region_error(error, &region.path))
         })
+    }
+
+    fn get_save_generator_output(&self) -> bool {
+        self.save_generator_output.load(Ordering::Relaxed)
     }
 }
 
