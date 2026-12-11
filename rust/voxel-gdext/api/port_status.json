@@ -578,6 +578,7 @@
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/instancer_streaming.gd#_check_smooth_terrain",
     "rust/voxel-gdext/smoke_test/instancer_streaming.gd#_check_flat_boundary",
+    "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_scatter_settings",
     "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_library_items",
     "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_mesh_levels",
     "rust/voxel-gdext/smoke_test/instancer_library.gd#_check_removals",

@@ -93,6 +93,7 @@ func _ready() -> void:
 	library.add_item(9, scene_item)
 
 	await _check_library_items()
+	await _check_scatter_settings()
 	await _check_mesh_levels()
 	await _check_removals()
 	await _check_edits()
@@ -139,6 +140,38 @@ func _check_library_items() -> void:
 	_ok(
 		int(after[4]) < int(counts[4]) and int(after[4]) > 0,
 		"a change of density in the library scatters again (%d -> %d)" % [int(counts[4]), int(after[4])])
+
+
+## The density multiplier and the seed of the node decide every scatter: a
+## change of either scatters again at once, not when a block reloads.
+func _check_scatter_settings() -> void:
+	mesh_item.density = 1.0
+	await settle()
+	var full: int = instancer.get_streamed_instance_count()
+	var first_block: Array = instancer.debug_get_block_infos(Vector3(8, 40, 8), 4)["instances"]
+	instancer.density_multiplier = 0.5
+	await settle()
+	var halved: int = instancer.get_streamed_instance_count()
+	# About half, give or take what the draws decide.
+	_ok(
+		halved * 10 > full * 4 and halved * 10 < full * 6,
+		"a density multiplier of 0.5 scatters about half again (%d -> %d)" % [full, halved])
+	instancer.set_seed(77)
+	await settle()
+	var reseeded: Array = instancer.debug_get_block_infos(Vector3(8, 40, 8), 4)["instances"]
+	var same := 0
+	for transform in reseeded:
+		if first_block.has(transform):
+			same += 1
+	_ok(
+		reseeded.size() != first_block.size() or same < reseeded.size() / 2,
+		"a new seed scatters again, with other draws (%d of %d as before)" % [same, reseeded.size()])
+	instancer.density_multiplier = 1.0
+	instancer.set_seed(0)
+	await settle(60)
+	_ok(
+		instancer.get_streamed_instance_count() == full,
+		"back at 1.0 with the first seed, every point has its instance again")
 
 
 ## Levels of detail follow the distance from the viewer to a block: the
