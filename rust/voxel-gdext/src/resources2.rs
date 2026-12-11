@@ -1265,6 +1265,17 @@ pub struct VoxelLodTerrainGD {
     debug_draw_voxel_metadata: PhantomVar<bool>,
 }
 impl VoxelLodTerrainGD {
+    /// The mesher resource, as `separate_floating_chunks` builds the meshes
+    /// of the chunks with it.
+    pub(crate) fn mesher_resource(&self) -> Option<Gd<Resource>> {
+        self.mesher_resource.clone()
+    }
+
+    /// The material of the terrain's surface.
+    pub(crate) fn material_override(&self) -> Option<Gd<Material>> {
+        self.material_override.clone()
+    }
+
     /// The modifiers of the child nodes, applied to every block the terrain
     /// generates.
     pub(crate) fn modifier_stack(&self) -> SharedModifierStack {

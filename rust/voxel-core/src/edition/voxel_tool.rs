@@ -1233,6 +1233,18 @@ impl<'a> VoxelToolOps<'a> {
         Ok(())
     }
 
+    /// Take the islands of solid voxels out of `area`, whole, and return
+    /// each with its surroundings, as
+    /// [`separate_floating_chunks`](super::floating_chunks::separate_floating_chunks)
+    /// does. Reads and edits the SDF channel whatever the tool's channel is,
+    /// as upstream does. Matches `separate_floating_chunks`.
+    pub fn separate_floating_chunks(
+        &mut self,
+        area: &Box3i,
+    ) -> Result<Vec<super::floating_chunks::FloatingChunk>, ToolInputError> {
+        super::floating_chunks::separate_floating_chunks(self.access, area)
+    }
+
     /// Apply the brush within the box spanning `begin` to `end`, inclusive.
     pub fn do_box(&mut self, mut begin: Vector3i, mut end: Vector3i) -> Result<(), ToolInputError> {
         Vector3i::sort_min_max(&mut begin, &mut end);

@@ -3570,6 +3570,44 @@ pub(crate) fn array_mesh_from_surfaces(surfaces: &[PendingRenderSurface]) -> Gd<
     array_mesh
 }
 
+/// Mesh `voxels` with `mesher` the way upstream's `VoxelMesher.build_mesh`
+/// does: one mesh surface per material slot, taking its material from
+/// `material_at` by material index. Returns the mesh and the positions of its
+/// vertices, or `None` when nothing is triangulated.
+pub(crate) fn build_mesh_from_voxels(
+    mesher: &dyn voxel_core::meshers::VoxelMesher,
+    voxels: &voxel_core::storage::VoxelBuffer,
+    origin_in_voxels: Vector3i,
+    material_at: impl Fn(usize) -> Option<Gd<Material>>,
+) -> Option<(Gd<ArrayMesh>, Vec<Vector3>)> {
+    let input = voxel_core::meshers::MesherInput::new(voxels, origin_in_voxels, 0);
+    let mut output = voxel_core::meshers::MesherOutput::default();
+    mesher.build(&mut output, &input);
+    let surfaces: Vec<PendingRenderSurface> = output
+        .surfaces
+        .iter()
+        .map(PendingRenderSurface::from_surface)
+        .collect();
+    let mut array_mesh = array_mesh_from_surfaces(&surfaces);
+    if array_mesh.get_surface_count() == 0 {
+        return None;
+    }
+    for (mesh_surface, surface) in surfaces
+        .iter()
+        .filter(|surface| !surface.is_empty())
+        .enumerate()
+    {
+        if let Some(material) = material_at(surface.material_index()) {
+            array_mesh.surface_set_material(mesh_surface as i32, &material);
+        }
+    }
+    let vertices = surfaces
+        .iter()
+        .flat_map(|surface| surface.vertices.iter().copied())
+        .collect();
+    Some((array_mesh, vertices))
+}
+
 /// The mesh of `surfaces`, or `None` when none carries a triangle.
 fn build_array_mesh(surfaces: &[PendingRenderSurface]) -> Option<Gd<ArrayMesh>> {
     let mesh = array_mesh_from_surfaces(surfaces);

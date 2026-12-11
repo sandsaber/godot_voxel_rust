@@ -120,6 +120,33 @@ tool.mode = tool.MODE_ADD
 tool.do_graph(graph, Transform3D(Basis().scaled(Vector3(4, 4, 4)), Vector3(100, 40, 100)), Vector3(2, 2, 2))
 ```
 
+## Floating chunks: `separate_floating_chunks`
+
+Only on `VoxelToolLodTerrain`. It turns the floating pieces of terrain inside
+a box into objects of their own:
+
+```gdscript
+# The box is in the terrain's own coordinates.
+var bodies: Array = tool.separate_floating_chunks(AABB(Vector3(94, 34, 94), Vector3(12, 12, 12)), self)
+```
+
+Every group of solid voxels inside the box that touches none of its borders is
+taken out of the terrain, and comes back as a `RigidBody3D` child of
+`parent_node`, where the island was: with the mesh the terrain's mesher
+builds, a convex collision shape and the terrain's material. A group reaching
+a border stays in the terrain, as it may hang on to land outside the box. The
+bodies start frozen, so they do not catch on the colliders the terrain is
+still updating, and turn rigid 0.2 seconds later.
+
+The terrain must have the box loaded, and it is meant for small ones: one
+covering more than 64³ voxels is refused. The SDF channel is read and edited
+whatever `channel` is. A refused box, or one without a floating island, gives
+an empty array and changes nothing.
+
+When the terrain's material is a `ShaderMaterial` whose shader declares
+`u_block_local_transform`, each chunk gets its own copy of it, with the
+parameter set to the position of the chunk in the terrain.
+
 ## SDF modifier nodes
 
 A modifier blends a shape into the SDF terrain. Add one as a child of a

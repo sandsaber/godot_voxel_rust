@@ -12,7 +12,7 @@ use godot::builtin::{
     Aabb, Color as ColorGd, Transform3D as Transform3DGd, Vector3i as Vector3iGd,
     Vector4i as Vector4iGd,
 };
-use godot::classes::RefCounted;
+use godot::classes::{Material, RefCounted, ShaderMaterial};
 use godot::prelude::*;
 use std::sync::Arc;
 use voxel_core::edition::voxel_tool::{
@@ -58,6 +58,48 @@ fn report_binding_error(error: ToolBindingError) {
             );
         }
     }
+}
+
+/// The material of one floating chunk. The terrain's, unless its shader
+/// takes the position of the voxels (`u_block_local_transform`): each chunk
+/// then needs its own copy, placed where the chunk was.
+fn chunk_material(
+    material: Option<&Gd<Material>>,
+    chunk_position: Vector3i,
+) -> Option<Gd<Material>> {
+    let material = material?;
+    let Ok(shader_material) = material.clone().try_cast::<ShaderMaterial>() else {
+        return Some(material.clone());
+    };
+    let takes_position = shader_material.get_shader().is_some_and(|shader| {
+        shader
+            .get_shader_uniform_list()
+            .iter_shared()
+            .any(|uniform| {
+                uniform
+                    .try_to::<VarDictionary>()
+                    .ok()
+                    .and_then(|uniform| uniform.get("name"))
+                    == Some("u_block_local_transform".to_variant())
+            })
+    });
+    if !takes_position {
+        return Some(material.clone());
+    }
+    let mut own = shader_material.duplicate_resource();
+    own.set_shader_parameter(
+        "u_block_local_transform",
+        &Transform3D::new(
+            Basis::IDENTITY,
+            Vector3::new(
+                chunk_position.x as f32,
+                chunk_position.y as f32,
+                chunk_position.z as f32,
+            ),
+        )
+        .to_variant(),
+    );
+    Some(own.upcast())
 }
 
 fn report_input_error(error: ToolInputError) {
@@ -950,6 +992,27 @@ macro_rules! finish_lod_with {
                 self.run_tool_checked(|ops| ops.do_sphere_async(center, radius));
             }
 
+            /// Turn floating voxels into rigid bodies. Inside `box`, in the
+            /// terrain's own coordinates, every group of solid voxels that
+            /// touches no border of the box is taken as a chunk: it is removed
+            /// from the terrain and returned as a `RigidBody3D` child of
+            /// `parent_node`, with the mesh of its voxels and a convex
+            /// collision shape. A group reaching a border stays: it may hang
+            /// on to land outside the box. The bodies start frozen, and turn
+            /// rigid a moment later, once the terrain has updated its
+            /// colliders. Works on the SDF channel, whatever `channel` is.
+            /// The scan is meant for small boxes: one covering more than
+            /// 64³ voxels is refused, and so is one the terrain has not
+            /// fully loaded. Returns the bodies, also when there are none.
+            #[func]
+            fn separate_floating_chunks(
+                &mut self,
+                box_: Aabb,
+                parent_node: Option<Gd<Node>>,
+            ) -> VarArray {
+                self.take_floating_chunks(box_, parent_node)
+            }
+
             /// Use a `VoxelGeneratorGraph` as a brush, which lets a brush be
             /// programmed. The graph reads the terrain's signed distance at
             /// each voxel through its `InputSDF` node, and what its `SDF`
@@ -1410,6 +1473,154 @@ impl VoxelToolLodTerrainGD {
             texture_opacity: PhantomVar::default(),
             texture_falloff: PhantomVar::default(),
         }
+    }
+
+    /// `separate_floating_chunks`: the core takes the islands out of the
+    /// terrain, and this gives each a body: a frozen `RigidBody3D` holding
+    /// the mesh of its voxels and a convex collision shape, centered on them.
+    /// The bodies are children of `parent_node`, placed where the islands
+    /// were.
+    fn take_floating_chunks(&mut self, box_: Aabb, parent_node: Option<Gd<Node>>) -> VarArray {
+        use godot::classes::rigid_body_3d::FreezeMode;
+        use godot::classes::{
+            CollisionShape3D, ConvexPolygonShape3D, MeshInstance3D, RigidBody3D, Timer,
+        };
+
+        let mut nodes = VarArray::new();
+        let Some(terrain) = self.bound_terrain() else {
+            godot_error!("VoxelToolLodTerrain.separate_floating_chunks: the terrain is gone");
+            return nodes;
+        };
+        let Some(mut parent_node) = parent_node.filter(|node| node.is_instance_valid()) else {
+            godot_error!(
+                "VoxelToolLodTerrain.separate_floating_chunks: parent_node must be a valid Node"
+            );
+            return nodes;
+        };
+        // The mesher of the terrain, its default when none is set.
+        let mesher_resource = terrain.bind().mesher_resource();
+        let mesher = crate::terrain::resolve_core_mesher(mesher_resource.as_ref());
+        let material = terrain.bind().material_override();
+        let terrain_transform = terrain.bind().base().get_global_transform();
+
+        // The box is in the terrain's own coordinates: its corner rounded
+        // down, its size rounded up.
+        let (corner, extent) = (box_.position, box_.size);
+        if ![corner.x, corner.y, corner.z, extent.x, extent.y, extent.z]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            godot_error!("VoxelToolLodTerrain.separate_floating_chunks: the box must be finite");
+            return nodes;
+        }
+        // Beyond this a box is not made of voxels anymore. The two corners
+        // of the box must also fit an `i32` each.
+        let limit = 2.0_f32.powi(29);
+        let clamp = |value: f32| value.clamp(-limit, limit);
+        let area = Box3i::new(
+            Vector3i::new(
+                clamp(corner.x).floor() as i32,
+                clamp(corner.y).floor() as i32,
+                clamp(corner.z).floor() as i32,
+            ),
+            Vector3i::new(
+                clamp(extent.x).ceil() as i32,
+                clamp(extent.y).ceil() as i32,
+                clamp(extent.z).ceil() as i32,
+            ),
+        );
+        let chunks = match self.with_tool_ops(|ops| ops.separate_floating_chunks(&area)) {
+            Ok(Ok(chunks)) => chunks,
+            Ok(Err(error)) => {
+                report_input_error(error);
+                return nodes;
+            }
+            Err(error) => {
+                report_binding_error(error);
+                return nodes;
+            }
+        };
+
+        // The bodies are placed where the islands were, in the world: the
+        // parent's own placement is taken out.
+        let mut world_to_parent = Transform3DGd::IDENTITY;
+        if let Ok(parent) = parent_node.clone().try_cast::<Node3D>() {
+            world_to_parent = parent.get_global_transform().affine_inverse();
+        }
+        let to_parent = world_to_parent * terrain_transform;
+
+        // The mesher counts its own padding out of the positions it returns:
+        // the first voxel of a buffer is that many voxels before position
+        // zero of the mesh.
+        let shift = Vector3i::splat(i32::try_from(mesher.minimum_padding()).unwrap_or(0));
+
+        for (index, chunk) in chunks.iter().enumerate() {
+            // The mesh of the island, built by the terrain's own mesher.
+            let materials = [chunk_material(material.as_ref(), chunk.position + shift)];
+            let Some((mesh, vertices)) = crate::terrain::build_mesh_from_voxels(
+                mesher.as_ref(),
+                &chunk.voxels,
+                Vector3i::zero(),
+                |material_index| materials.get(material_index).cloned().flatten(),
+            ) else {
+                // Nothing to show or collide with: the island is thinner
+                // than the mesher can triangulate.
+                continue;
+            };
+
+            // One convex hull around the whole island.
+            let points = PackedVector3Array::from(vertices.as_slice());
+            let mut shape = ConvexPolygonShape3D::new_gd();
+            shape.set_points(&points);
+
+            // The body's origin is the center of the chunk's voxels, so the
+            // engine takes it for the center of mass. The mesh and the shape
+            // hang from there.
+            let size = chunk.voxels.size();
+            let size = Vector3::new(size.x as f32, size.y as f32, size.z as f32);
+            let offset = -size * 0.5;
+            let center = Vector3::new(
+                (chunk.position.x + shift.x) as f32,
+                (chunk.position.y + shift.y) as f32,
+                (chunk.position.z + shift.z) as f32,
+            ) + size * 0.5;
+
+            let mut collision_shape = CollisionShape3D::new_alloc();
+            collision_shape.set_shape(&shape);
+            collision_shape.set_position(offset);
+
+            let mut body = RigidBody3D::new_alloc();
+            body.set_name(&format!("voxel_chunk_{index}"));
+            body.set_transform(to_parent * Transform3DGd::new(Basis::IDENTITY, center));
+            body.add_child(&collision_shape);
+            // Frozen as a kinematic body for a moment: the terrain updates
+            // its colliders after the removal, and a rigid body would catch
+            // on them.
+            body.set_freeze_mode(FreezeMode::KINEMATIC);
+            body.set_freeze_enabled(true);
+            let mut timer = Timer::new_alloc();
+            timer.set_wait_time(0.2);
+            timer.set_one_shot(true);
+            timer.set_autostart(true);
+            let unfreeze = Callable::from_object_method(&body, "set_freeze_enabled")
+                .bind(&[false.to_variant()]);
+            let error = timer.signals().timeout().to_untyped().connect(&unfreeze);
+            if error != godot::global::Error::OK {
+                godot_error!(
+                    "VoxelToolLodTerrain.separate_floating_chunks: could not schedule the release of a chunk"
+                );
+            }
+            body.add_child(&timer);
+
+            let mut mesh_instance = MeshInstance3D::new_alloc();
+            mesh_instance.set_mesh(&mesh);
+            mesh_instance.set_position(offset);
+            body.add_child(&mesh_instance);
+
+            parent_node.add_child(&body);
+            nodes.push(&body.to_variant());
+        }
+        nodes
     }
 
     /// Build a tool editing `terrain`.

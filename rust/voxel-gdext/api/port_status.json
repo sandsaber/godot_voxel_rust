@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 21,
-  "partial": 42,
+  "complete": 22,
+  "partial": 41,
   "deferred": 10
  },
  "classes": [
@@ -882,15 +882,16 @@
   },
   {
    "name": "VoxelToolLodTerrain",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelToolLodTerrain",
-   "evidence": "Registered under its canonical name and returned by `VoxelLodTerrain.get_voxel_tool()`. It edits the node's Variable-LOD terrain core: edits cascade to the parent LOD and remesh, rays are cast in world space and refined with `set_raycast_binary_search_iterations` (0..16), and `get_voxel_f_interpolated` samples the edited channel trilinearly. Implements the VoxelTool surface plus `do_hemisphere`, `do_mesh`, `do_graph` (the graph reads the terrain's signed distance through its `InputSDF` node and its SDF output replaces it; positions reach the graph in the space of `area_size` under the transform, and the area covers the shape however it is turned), the deprecated `stamp_sdf` and `run_blocky_random_tick`. `do_sphere_async` returns after a first share and spreads the edit over the terrain's following updates, rows of at most 8 blocks per share inside a time budget; upstream runs it on a thread instead. Missing: `separate_floating_chunks`, and Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
+   "evidence": "Registered under its canonical name and returned by `VoxelLodTerrain.get_voxel_tool()`. It edits the node's Variable-LOD terrain core: edits cascade to the parent LOD and remesh, rays are cast in world space and refined with `set_raycast_binary_search_iterations` (0..16), and `get_voxel_f_interpolated` samples the edited channel trilinearly. Implements the VoxelTool surface plus `do_hemisphere`, `do_mesh`, `do_graph` (the graph reads the terrain's signed distance through its `InputSDF` node and its SDF output replaces it; positions reach the graph in the space of `area_size` under the transform, and the area covers the shape however it is turned), the deprecated `stamp_sdf`, `run_blocky_random_tick` and `separate_floating_chunks`. `separate_floating_chunks`: every island of solid voxels wholly inside the box (terrain-local, rounded outward; refused unless the terrain has it fully loaded, or when it covers more than 64³ voxels) is taken out of the SDF channel whatever `channel` is, and returned as a frozen kinematic `RigidBody3D` child of the parent node, placed where the island was, with the mesh the terrain's mesher builds, a convex collision shape, the terrain's material (one placed copy per chunk for a shader declaring `u_block_local_transform`) and a timer that turns it rigid 0.2 s later. `do_sphere_async` returns after a first share and spreads the edit over the terrain's following updates, rows of at most 8 blocks per share inside a time budget; upstream runs it on a thread instead. Deviation: Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
    "source_paths": [
     "upstream:doc/classes/VoxelToolLodTerrain.xml",
     "rust/voxel-gdext/src/voxel_tool.rs",
     "rust/voxel-core/src/edition/voxel_tool_terrain.rs",
-    "rust/voxel-core/src/edition/mesh_sdf.rs"
+    "rust/voxel-core/src/edition/mesh_sdf.rs",
+    "rust/voxel-core/src/edition/floating_chunks.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_lod_terrain_cascades_edits_and_refines_rays",

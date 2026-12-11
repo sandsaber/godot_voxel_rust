@@ -10,7 +10,9 @@ extends Node3D
 ##  - `VoxelTerrain.get_voxel_tool()`: a sphere edit on loaded terrain remeshes
 ##    its block, area editability, world-space raycasts;
 ##  - `VoxelLodTerrain.get_voxel_tool()`: edits on a variable-LOD volume,
-##    binary-search raycast refinement and interpolated reads;
+##    binary-search raycast refinement and interpolated reads, brushes that
+##    spread over frames (`do_sphere_async`, `do_graph`) and floating islands
+##    turned into rigid bodies (`separate_floating_chunks`);
 ##  - blocky terrain: a `VoxelMesherBlocky` with a `VoxelBlockyLibrary` renders
 ##    blocks placed through the type channel, and random ticks visit only
 ##    tickable models.
@@ -839,6 +841,117 @@ func _exercise_terrain_tool(lod: bool) -> void:
 			float(tool.get_voxel_f(plain_probe)) == plain_before,
 			"do_graph is refused for a graph without an SDF output"
 		)
+
+		# A floating island becomes a rigid body where it was: mesh, convex
+		# shape and frozen start included. Whatever the tool's channel is.
+		var float_probe := _air_above_ground(tool)
+		var float_center := float_probe + Vector3i(0, 12, 0)
+		tool.mode = tool.MODE_ADD
+		tool.do_sphere(Vector3(float_center), 4.0)
+		var float_box := AABB(Vector3(float_center) - Vector3(6, 6, 6), Vector3(12, 12, 12))
+		# Not at the origin: the bodies must still land where the islands were.
+		var chunks_parent := Node3D.new()
+		chunks_parent.position = Vector3(100, 0, 0)
+		add_child(chunks_parent)
+		tool.channel = int(VoxelBuffer.CHANNEL_TYPE)
+		var bodies: Array = tool.separate_floating_chunks(float_box, chunks_parent)
+		var channel_kept: int = tool.get_channel()
+		tool.channel = int(VoxelBuffer.CHANNEL_SDF)
+		var body: RigidBody3D = bodies[0] if bodies.size() == 1 and bodies[0] is RigidBody3D else null
+		_ok(
+			body != null and body.get_parent() == chunks_parent and channel_kept == int(VoxelBuffer.CHANNEL_TYPE),
+			"VoxelToolLodTerrain.separate_floating_chunks turns a floating island into one RigidBody3D"
+		)
+		_ok(
+			bodies.size() == 1
+			and float(tool.get_voxel_f(float_center)) > 0.0
+			and float(tool.get_voxel_f(float_probe - Vector3i(0, 1, 0))) < 0.0,
+			"the island leaves the terrain and the ground under it stays"
+		)
+		if body != null:
+			_ok(
+				body.freeze and body.freeze_mode == RigidBody3D.FREEZE_MODE_KINEMATIC,
+				"the body starts frozen as kinematic"
+			)
+			var chunk_mesh: MeshInstance3D = null
+			var chunk_shape: CollisionShape3D = null
+			for child in body.get_children():
+				if child is MeshInstance3D:
+					chunk_mesh = child
+				elif child is CollisionShape3D:
+					chunk_shape = child
+			if chunk_mesh != null and chunk_mesh.mesh != null:
+				var world_aabb: AABB = chunk_mesh.global_transform * chunk_mesh.mesh.get_aabb()
+				_ok(
+					world_aabb.get_center().distance_to(Vector3(float_center)) < 0.01
+					and world_aabb.size.distance_to(Vector3(8, 8, 8)) < 1.0,
+					"the mesh of the chunk sits where the island was (%s)" % str(world_aabb)
+				)
+			else:
+				_ok(false, "the body shows the mesh of the island")
+			_ok(
+				chunk_shape != null
+				and chunk_shape.shape is ConvexPolygonShape3D
+				and (chunk_shape.shape as ConvexPolygonShape3D).get_points().size() >= 12,
+				"the body collides through a convex shape"
+			)
+
+		# An island reaching the border of the box may hang on to land
+		# outside it: it stays.
+		var attached := float_center + Vector3i(0, 20, 0)
+		tool.mode = tool.MODE_ADD
+		tool.do_sphere(Vector3(attached), 4.0)
+		var partial_box := AABB(Vector3(attached) - Vector3(6, 6, 6), Vector3(9, 12, 12))
+		_ok(
+			tool.separate_floating_chunks(partial_box, chunks_parent).size() == 0
+			and float(tool.get_voxel_f(attached)) < 0.0
+			and chunks_parent.get_child_count() == 1,
+			"an island reaching the border of the box stays in the terrain"
+		)
+		_ok(
+			tool.separate_floating_chunks(float_box, chunks_parent).size() == 0,
+			"a box without floating island gives no body"
+		)
+
+		# The terrain's material goes with the chunks. A shader that takes
+		# the position of the voxels gets one copy per chunk, placed on it.
+		var chunk_shader := Shader.new()
+		chunk_shader.code = "shader_type spatial; uniform mat4 u_block_local_transform; void fragment() { ALBEDO = vec3(1.0); }"
+		var terrain_material := ShaderMaterial.new()
+		terrain_material.shader = chunk_shader
+		terrain.set("material", terrain_material)
+		# The engine parses a shader at the start of a frame.
+		for i in 3:
+			await get_tree().process_frame
+		var placed := float_center + Vector3i(0, 40, 0)
+		tool.mode = tool.MODE_ADD
+		tool.do_sphere(Vector3(placed), 4.0)
+		var placed_box := AABB(Vector3(placed) - Vector3(6, 6, 6), Vector3(12, 12, 12))
+		var placed_bodies: Array = tool.separate_floating_chunks(placed_box, chunks_parent)
+		var placed_material: ShaderMaterial = null
+		if placed_bodies.size() == 1:
+			for child in placed_bodies[0].get_children():
+				if child is MeshInstance3D and child.mesh != null:
+					placed_material = child.mesh.surface_get_material(0) as ShaderMaterial
+		_ok(
+			placed_material != null
+			and placed_material.shader == chunk_shader
+			and placed_material.get_shader_parameter("u_block_local_transform").is_equal_approx(
+				Transform3D(Basis(), Vector3(placed) + Vector3(-5, -5, -5))
+			),
+			"a shader taking the block transform gets one placed copy per chunk"
+		)
+		# A box the terrain has not fully loaded is refused as a whole.
+		_ok(
+			tool.separate_floating_chunks(AABB(Vector3(4096, 0, -4096), Vector3(8, 8, 8)), chunks_parent).size() == 0,
+			"a box outside the loaded area is refused"
+		)
+		if body != null:
+			var unfreeze_deadline := Time.get_ticks_msec() + 2000
+			while body.freeze and Time.get_ticks_msec() < unfreeze_deadline:
+				await get_tree().process_frame
+			_ok(not body.freeze, "the body turns rigid a moment later")
+		chunks_parent.queue_free()
 
 	# Edits outside the paged area are refused, not applied.
 	var far := Vector3i(4096, 0, -4096)

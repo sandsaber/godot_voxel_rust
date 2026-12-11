@@ -81,31 +81,15 @@ fn build_mesh_with(
         .map_or_else(Vector3i::zero, |position| {
             Vector3i::new(position.x, position.y, position.z)
         });
-    let input = voxel_core::meshers::MesherInput::new(bound.core_buffer(), origin, 0);
-    let mut output = voxel_core::meshers::MesherOutput::default();
-    mesher.build(&mut output, &input);
+    let (array_mesh, _) = crate::terrain::build_mesh_from_voxels(
+        mesher,
+        bound.core_buffer(),
+        origin,
+        |material_index| {
+            material_at(materials, material_index).or_else(|| own_material(material_index))
+        },
+    )?;
     drop(bound);
-    let surfaces: Vec<crate::terrain::PendingRenderSurface> = output
-        .surfaces
-        .iter()
-        .map(crate::terrain::PendingRenderSurface::from_surface)
-        .collect();
-    let mut array_mesh = crate::terrain::array_mesh_from_surfaces(&surfaces);
-    if array_mesh.get_surface_count() == 0 {
-        return None;
-    }
-    for (mesh_surface, surface) in surfaces
-        .iter()
-        .filter(|surface| !surface.is_empty())
-        .enumerate()
-    {
-        let material_index = surface.material_index();
-        let material =
-            material_at(materials, material_index).or_else(|| own_material(material_index));
-        if let Some(material) = material {
-            array_mesh.surface_set_material(mesh_surface as i32, &material);
-        }
-    }
     Some(array_mesh.upcast::<Mesh>())
 }
 
