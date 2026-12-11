@@ -2,7 +2,7 @@
  "schema_version": 1,
  "upstream": {
   "repository": "https://github.com/Zylann/godot_voxel",
-  "commit": "5828cbeba19050033f550485abc5f8c3586b1bf5",
+  "commit": "44ef4bf1e9914fed7c02b5577c494ff11342d2d2",
   "class_list_source": "doc/classes/*.xml",
   "public_class_count": 73
  },

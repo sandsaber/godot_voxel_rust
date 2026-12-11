@@ -4,7 +4,7 @@ use std::process::Command;
 
 use serde_json::{Map, Value};
 
-const PINNED_UPSTREAM_COMMIT: &str = "5828cbeba19050033f550485abc5f8c3586b1bf5";
+const PINNED_UPSTREAM_COMMIT: &str = "44ef4bf1e9914fed7c02b5577c494ff11342d2d2";
 const TOP_LEVEL_KEYS: [&str; 6] = [
     "schema_version",
     "upstream",

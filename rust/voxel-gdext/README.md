@@ -9,13 +9,16 @@ in [`voxel-core`](../voxel-core); this crate wraps it into Godot classes.
 
 The **fixed-LOD and Variable LOD runtimes are functional**: the extension loads
 in Godot 4.7+ and the paging/generation/meshing, editing, remeshing, RegionFiles
-persistence, transition masks, topology events, and collision_surface paths run
-end-to-end. All 73 canonical upstream classes have their pinned API surface
-(methods, properties, constants, signals) implemented (stub or delegated);
-canonical API compatibility is still partial because behavioral completeness per
-class is ongoing.
+persistence, transition masks, topology events, collision_surface paths and
+instancing run end-to-end. Canonical API compatibility is still partial: of the
+73 documented classes, 23 are complete, 40 are partial and 10 are deferred, and
+`api/compare_upstream.py` finds 68 methods, 46 properties, 3 signals and 22
+constants missing against the pinned commit. Sixteen declarations differ in
+the type of an argument or property: gdext cannot register an abstract base or
+make one extension class inherit another, so the binding takes or gives the
+base `Resource` there.
 
-At upstream commit `5828cbeba19050033f550485abc5f8c3586b1bf5`, the documented
+At upstream commit `44ef4bf1e9914fed7c02b5577c494ff11342d2d2`, the documented
 API contains 73 public classes. The machine-readable
 [`api/port_status.json`](api/port_status.json) manifest, enforced by
 [`tests/port_status.rs`](tests/port_status.rs), tracks each class's status.
