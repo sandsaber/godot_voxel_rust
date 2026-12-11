@@ -2799,6 +2799,22 @@ impl VoxelLodTerrainGD {
         );
     }
 
+    /// Whether the surface of this terrain is made of distances rather than
+    /// block models.
+    pub(crate) fn surface_is_smooth(&self) -> bool {
+        crate::terrain::surface_is_smooth(self.mesher_resource.as_ref())
+    }
+
+    /// Whether the LOD0 block at `position` holds voxel data.
+    pub(crate) fn block_has_models(&self, position: voxel_core::math::Vector3i) -> bool {
+        self.core.as_ref().is_some_and(|core| {
+            crate::terrain::block_has_models(
+                core,
+                voxel_core::math::Vector3i::new(position.x, position.y, position.z),
+            )
+        })
+    }
+
     pub(crate) fn surface_points_for_block(
         &self,
         position: voxel_core::math::Vector3i,
@@ -2810,7 +2826,12 @@ impl VoxelLodTerrainGD {
         let Some(core) = self.core.as_ref() else {
             return (Vec::new(), Vec::new());
         };
-        crate::terrain::surface_points_from_core(core, position, block_size)
+        crate::terrain::surface_points_from_core(
+            core,
+            position,
+            block_size,
+            crate::terrain::surface_is_smooth(self.mesher_resource.as_ref()),
+        )
     }
 
     fn refresh_collision_bodies(&mut self) {

@@ -3,7 +3,7 @@
 //! `VoxelBufferGD` exposes a VoxelBuffer as a Godot RefCounted.
 //! `VoxelInstancerGD` is a Node3D for scatter-based instance placement.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use godot::classes::image::Format as ImageFormat;
@@ -13,8 +13,9 @@ use godot::prelude::*;
 use voxel_core::edition::voxel_tool::SdfRayHit;
 use voxel_core::instancing::scatter::{InstanceGenerator, RandomScatterGenerator};
 use voxel_core::instancing::{BlockInstanceData, InstanceLibrary, InstanceMeshType, ScatterConfig};
+use voxel_core::math::vector3::math as v3;
 use voxel_core::math::{Box3i, Vector3f, Vector3i};
-use voxel_core::storage::{MetadataValue, VoxelBuffer, VoxelFormat};
+use voxel_core::storage::{ChannelDepth, ChannelId, MetadataValue, VoxelBuffer, VoxelFormat};
 
 pub(crate) const MAX_SCRIPT_ITEMS: usize = 65_536;
 pub(crate) const MAX_SCRIPT_VOXELS: u64 = 2_097_152;
@@ -1586,10 +1587,32 @@ pub struct VoxelInstancerGD {
 
 /// A node spawned for one streamed instance block: one `MultiMeshInstance3D`
 /// per MultiMesh-typed item, or one `Node3D` per instance for scene-typed
-/// items.
+/// items. The item is the one the instancer scatters with, by index.
 enum StreamedInstanceNode {
-    MultiMesh(Gd<MultiMeshInstance3D>),
-    Scene(Gd<Node3D>),
+    MultiMesh {
+        item_index: usize,
+        instance: Gd<MultiMeshInstance3D>,
+    },
+    Scene {
+        item_index: usize,
+        root: Gd<Node3D>,
+    },
+}
+
+impl StreamedInstanceNode {
+    fn item_index(&self) -> usize {
+        match self {
+            Self::MultiMesh { item_index, .. } | Self::Scene { item_index, .. } => *item_index,
+        }
+    }
+
+    /// The node itself, to take it out of the tree.
+    fn into_node(self) -> Gd<Node3D> {
+        match self {
+            Self::MultiMesh { instance, .. } => instance.upcast(),
+            Self::Scene { root, .. } => root,
+        }
+    }
 }
 
 #[godot_api]
@@ -1789,11 +1812,12 @@ impl VoxelInstancerGD {
         // Try to cast to VoxelBufferGD for direct field access.
         if let Ok(buf_gd) = buffer.clone().try_cast::<VoxelBufferGD>() {
             let bound = buf_gd.bind();
-            let (positions, normals) = voxel_core::instancing::extract_surface_points(
-                bound.core_buffer(),
-                Vector3f::zero(),
-                0,
-            );
+            // A buffer holding distances is a smooth one: the surface
+            // follows them. Otherwise it is blocky.
+            let holds_distances =
+                bound.core_buffer().channel_depth(ChannelId::Sdf.index()) != ChannelDepth::Bit8;
+            let (positions, normals) =
+                crate::terrain::surface_points_of(bound.core_buffer(), holds_distances);
             drop(bound);
             drop(buf_gd);
 
@@ -1932,6 +1956,143 @@ impl VoxelInstancerGD {
     fn get_streamed_instance_count(&self) -> i32 {
         i32::try_from(self.instance_blocks.instance_count()).unwrap_or(i32::MAX)
     }
+
+    /// Number of instance blocks the instancer holds.
+    #[func]
+    fn debug_get_block_count(&self) -> i64 {
+        self.instance_blocks.len() as i64
+    }
+
+    /// How many instances each item has over the blocks the instancer holds:
+    /// `{item index: count}`.
+    #[func]
+    fn debug_get_instance_counts(&self) -> VarDictionary {
+        let mut counts: BTreeMap<u32, i64> = BTreeMap::new();
+        for (position, lod) in self.instance_blocks.keys() {
+            let Some(block) = self.instance_blocks.get(position, lod) else {
+                continue;
+            };
+            for instance in &block.instances {
+                *counts.entry(instance.item_index).or_insert(0) += 1;
+            }
+        }
+        let mut dict = VarDictionary::new();
+        for (item, count) in counts {
+            dict.set(&item.to_variant(), &count.to_variant());
+        }
+        dict
+    }
+
+    /// What the instancer holds in the block under `world_position` for the
+    /// item `item_id`: `lod_index`, `aabb`, `grid_position` and `allocated`
+    /// always; then `mesh_lod`, the `instances` as transforms, the `bodies`
+    /// and the `scenes` when the block is allocated. The transforms come
+    /// from what the instancer generated, so they read the same with and
+    /// without a renderer.
+    #[func]
+    fn debug_get_block_infos(&self, world_position: Vector3, item_id: i64) -> VarDictionary {
+        let mut dict = VarDictionary::new();
+        let Ok(item_index) = usize::try_from(item_id) else {
+            godot_error!("VoxelInstancer.debug_get_block_infos: invalid item id {item_id}");
+            return dict;
+        };
+        if item_index >= self.library.len() {
+            godot_error!("VoxelInstancer.debug_get_block_infos: invalid item id {item_id}");
+            return dict;
+        }
+        let Ok(block_size) = u32::try_from(self.parent_block_size().max(1)) else {
+            return dict;
+        };
+        let shift = block_size.trailing_zeros();
+        let floored = |value: f32| value.floor() as i32;
+        let block_position = Vector3i::new(
+            floored(world_position.x),
+            floored(world_position.y),
+            floored(world_position.z),
+        ) >> shift;
+        let origin = block_position * block_size as i32;
+        dict.set("lod_index", &0_i64.to_variant());
+        dict.set(
+            "aabb",
+            &Aabb::new(
+                Vector3::new(origin.x as f32, origin.y as f32, origin.z as f32),
+                Vector3::splat(block_size as f32),
+            )
+            .to_variant(),
+        );
+        dict.set(
+            "grid_position",
+            &godot::builtin::Vector3i::new(block_position.x, block_position.y, block_position.z)
+                .to_variant(),
+        );
+        let allocated = self.instance_blocks.contains(block_position, 0);
+        dict.set("allocated", &allocated.to_variant());
+        if !allocated {
+            return dict;
+        }
+        dict.set("mesh_lod", &0_i64.to_variant());
+        let mut instances = VarArray::new();
+        if let Some(block) = self.instance_blocks.get(block_position, 0) {
+            for instance in block
+                .instances
+                .iter()
+                .filter(|instance| instance.item_index as usize == item_index)
+            {
+                instances.push(&instance_transform(instance).to_variant());
+            }
+        }
+        dict.set("instances", &instances);
+        let scenes: VarArray = self
+            .streamed_nodes
+            .get(&(block_position.x, block_position.y, block_position.z, 0))
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter(|node| {
+                        matches!(node, StreamedInstanceNode::Scene { .. })
+                            && node.item_index() == item_index
+                    })
+                    .filter_map(|node| match node {
+                        StreamedInstanceNode::Scene { root, .. } => Some(root.to_variant()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        dict.set("bodies", &VarArray::new());
+        dict.set("scenes", &scenes);
+        dict
+    }
+
+    /// Remove every instance whose origin is inside the sphere, and show the
+    /// blocks they were in without them. `center` is in the instancer's own
+    /// coordinates. The removal lasts while the blocks stay loaded.
+    #[func]
+    fn remove_instances_in_sphere(&mut self, center: Vector3, radius: f64) {
+        if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
+            godot_error!(
+                "VoxelInstancer.remove_instances_in_sphere: center and radius must be finite, and the radius not negative"
+            );
+            return;
+        }
+        let center = Vector3f::new(center.x, center.y, center.z);
+        let radius_squared = (radius * radius) as f32;
+        let changed = self.instance_blocks.retain_instances(|instance| {
+            v3::length_squared(instance.position - center) >= radius_squared
+        });
+        for (position, lod) in changed {
+            let key = (position.x, position.y, position.z, lod);
+            if let Some(nodes) = self.streamed_nodes.remove(&key) {
+                self.free_streamed_nodes(nodes);
+            }
+            let Some(block) = self.instance_blocks.get(position, lod) else {
+                continue;
+            };
+            let by_item = bucket_instances_by_item(&block.instances, self.library.len());
+            let nodes = self.upload_block_instances(position, lod, &by_item);
+            self.streamed_nodes.insert(key, nodes);
+        }
+    }
 }
 
 impl VoxelInstancerGD {
@@ -2014,6 +2175,35 @@ impl VoxelInstancerGD {
         None
     }
 
+    /// Whether the parent terrain's surface is made of distances rather than
+    /// block models. So is a terrain that is not there yet.
+    fn parent_is_smooth(&self) -> bool {
+        let Some(parent) = self.base().get_parent() else {
+            return true;
+        };
+        if let Ok(terrain) = parent.clone().try_cast::<crate::terrain::VoxelTerrain>() {
+            return terrain.bind().surface_is_smooth();
+        }
+        if let Ok(terrain) = parent.try_cast::<crate::resources2::VoxelLodTerrainGD>() {
+            return terrain.bind().surface_is_smooth();
+        }
+        true
+    }
+
+    /// Whether the parent terrain's block at `position` holds voxel data.
+    fn parent_block_has_models(&self, position: Vector3i) -> bool {
+        let Some(parent) = self.base().get_parent() else {
+            return false;
+        };
+        if let Ok(terrain) = parent.clone().try_cast::<crate::terrain::VoxelTerrain>() {
+            return terrain.bind().block_has_models(position);
+        }
+        if let Ok(terrain) = parent.try_cast::<crate::resources2::VoxelLodTerrainGD>() {
+            return terrain.bind().block_has_models(position);
+        }
+        false
+    }
+
     fn parent_mesh_revision(&self) -> i64 {
         let Some(parent) = self.base().get_parent() else {
             return 0;
@@ -2063,12 +2253,16 @@ impl VoxelInstancerGD {
 
     fn load_instance_block(&mut self, position: Vector3i, lod_index: u8, block_size: i32) {
         let (positions, normals) = self.parent_surface_points(position, block_size);
-        if positions.is_empty() && !self.warned_no_surface {
+        // A block of air has no points on any terrain. Only block models can
+        // be missed as a whole, when the terrain is not what the extractor
+        // expects.
+        let all_air = self.parent_is_smooth() || !self.parent_block_has_models(position);
+        if positions.is_empty() && !all_air && !self.warned_no_surface {
             self.warned_no_surface = true;
             godot_warn!(
-                "VoxelInstancer: a mesh block produced zero surface points. Surface extraction \
-                 reads the TYPE channel and looks for air cells resting on solid ground; \
-                 SDF-only terrain (nothing in the TYPE channel) yields no instances."
+                "VoxelInstancer: a mesh block holds voxels but no surface points. Blocky \
+                 terrain gives points on the tops of its models, where air rests on solid \
+                 ground; smooth terrain along its signed distances."
             );
         }
         let instances = voxel_core::instancing::scatter_block_instances(
@@ -2090,22 +2284,19 @@ impl VoxelInstancerGD {
 
     fn unload_instance_block(&mut self, position: Vector3i, lod_index: u8) {
         self.instance_blocks.remove(position, lod_index);
-        if let Some(nodes) = self
-            .streamed_nodes
-            .remove(&(position.x, position.y, position.z, lod_index))
-        {
-            for node in nodes {
-                match node {
-                    StreamedInstanceNode::MultiMesh(mut old) => {
-                        self.base_mut().remove_child(&old);
-                        old.queue_free();
-                    }
-                    StreamedInstanceNode::Scene(mut old) => {
-                        self.base_mut().remove_child(&old);
-                        old.queue_free();
-                    }
-                }
-            }
+        let key = (position.x, position.y, position.z, lod_index);
+        if let Some(nodes) = self.streamed_nodes.remove(&key) {
+            self.free_streamed_nodes(nodes);
+        }
+    }
+
+    /// Take `nodes` out of the tree and free them. Removing them first keeps
+    /// two generations of the same block from being siblings for a frame.
+    fn free_streamed_nodes(&mut self, nodes: Vec<StreamedInstanceNode>) {
+        for node in nodes {
+            let mut old = node.into_node();
+            self.base_mut().remove_child(&old);
+            old.queue_free();
         }
     }
 
@@ -2135,9 +2326,9 @@ impl VoxelInstancerGD {
                     "scene_lod{lod_index}_{}_{}_{}_{item_index}",
                     position.x, position.y, position.z
                 );
-                for node in instantiate_scene_nodes(&scene, &prefix, instances) {
-                    self.base_mut().add_child(&node);
-                    nodes.push(StreamedInstanceNode::Scene(node));
+                for root in instantiate_scene_nodes(&scene, &prefix, instances) {
+                    self.base_mut().add_child(&root);
+                    nodes.push(StreamedInstanceNode::Scene { item_index, root });
                 }
                 continue;
             }
@@ -2166,7 +2357,10 @@ impl VoxelInstancerGD {
                 position.x, position.y, position.z
             ));
             self.base_mut().add_child(&node);
-            nodes.push(StreamedInstanceNode::MultiMesh(node));
+            nodes.push(StreamedInstanceNode::MultiMesh {
+                item_index,
+                instance: node,
+            });
         }
         nodes
     }

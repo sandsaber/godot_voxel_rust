@@ -2175,10 +2175,29 @@ pub(crate) fn pack_mesh_block_locations(
     packed
 }
 
+/// Whether the surface of a terrain using `mesher` is made of distances
+/// rather than block models: so is every mesher but the blocky one, the
+/// default included.
+pub(crate) fn surface_is_smooth(mesher: Option<&Gd<Resource>>) -> bool {
+    mesher.is_none_or(|mesher| !mesher.is_class("VoxelMesherBlocky"))
+}
+
+/// Whether the block at `position` holds voxel data at all: one without any
+/// is all air, or all solid.
+pub(crate) fn block_has_models(core: &VoxelTerrainCore, position: Vector3i) -> bool {
+    core.data()
+        .block_snapshot(position, 0)
+        .is_some_and(|block| block.has_voxels())
+}
+
+/// Where instances can stand on the block at `position`: a smooth terrain
+/// along its distances, wherever they are stored, a blocky one on the tops of
+/// its models.
 pub(crate) fn surface_points_from_core(
     core: &VoxelTerrainCore,
     position: Vector3i,
     block_size: i32,
+    smooth: bool,
 ) -> (
     Vec<voxel_core::math::Vector3f>,
     Vec<voxel_core::math::Vector3f>,
@@ -2186,19 +2205,78 @@ pub(crate) fn surface_points_from_core(
     let Some(block) = core.data().block_snapshot(position, 0) else {
         return (Vec::new(), Vec::new());
     };
-    if !block.has_voxels() {
-        return (Vec::new(), Vec::new());
-    }
     let origin = voxel_core::math::Vector3f::new(
         (position.x * block_size) as f32,
         (position.y * block_size) as f32,
         (position.z * block_size) as f32,
     );
-    voxel_core::instancing::extract_surface_points(
-        block.voxels(),
-        origin,
-        voxel_core::storage::ChannelId::Type.index(),
-    )
+    let sdf = ChannelId::Sdf.index();
+    if smooth && block.voxels().channel_depth(sdf) != ChannelDepth::Bit8 {
+        // A block of pure air holds no voxel data, and still meets the
+        // ground on its bottom boundary: its distances read all the same.
+        let row_below = row_of_the_block_below(core, position, sdf);
+        return voxel_core::instancing::extract_sdf_surface_points(
+            block.voxels(),
+            origin,
+            sdf,
+            row_below.as_deref(),
+        );
+    }
+    if !block.has_voxels() {
+        return (Vec::new(), Vec::new());
+    }
+    voxel_core::instancing::extract_surface_points(block.voxels(), origin, ChannelId::Type.index())
+}
+
+/// The distances of the top row of the LOD0 block under `position`, for the
+/// crossings that fall on the boundary between the two. `None` when that
+/// block is not loaded.
+fn row_of_the_block_below(
+    core: &VoxelTerrainCore,
+    position: Vector3i,
+    channel: usize,
+) -> Option<Vec<f32>> {
+    let below = core
+        .data()
+        .block_snapshot(position - Vector3i::new(0, 1, 0), 0)?;
+    let voxels = below.voxels();
+    let size = voxels.size();
+    let mut row = Vec::new();
+    row.try_reserve_exact((size.x as usize).checked_mul(size.z as usize)?)
+        .ok()?;
+    for z in 0..size.z {
+        for x in 0..size.x {
+            row.push(voxels.get_voxel_f(x, size.y - 1, z, channel));
+        }
+    }
+    Some(row)
+}
+
+/// Surface points of a lone buffer: along its distances when it holds some
+/// and `smooth` is set, else on the tops of its models. A lone buffer has no
+/// neighbor below.
+pub(crate) fn surface_points_of(
+    voxels: &voxel_core::storage::VoxelBuffer,
+    smooth: bool,
+) -> (
+    Vec<voxel_core::math::Vector3f>,
+    Vec<voxel_core::math::Vector3f>,
+) {
+    let sdf = ChannelId::Sdf.index();
+    if smooth && voxels.channel_depth(sdf) != ChannelDepth::Bit8 {
+        voxel_core::instancing::extract_sdf_surface_points(
+            voxels,
+            voxel_core::math::Vector3f::zero(),
+            sdf,
+            None,
+        )
+    } else {
+        voxel_core::instancing::extract_surface_points(
+            voxels,
+            voxel_core::math::Vector3f::zero(),
+            ChannelId::Type.index(),
+        )
+    }
 }
 
 /// Combine the terrain-wide collision toggle with the viewer's own demand
@@ -2350,6 +2428,19 @@ impl VoxelTerrain {
         pack_mesh_block_locations(self.mesh_instances.keys().copied())
     }
 
+    /// Whether the surface of this terrain is made of distances rather than
+    /// block models.
+    pub(crate) fn surface_is_smooth(&self) -> bool {
+        surface_is_smooth(self.mesher_resource.as_ref())
+    }
+
+    /// Whether the LOD0 block at `position` holds voxel data.
+    pub(crate) fn block_has_models(&self, position: Vector3i) -> bool {
+        self.core
+            .as_ref()
+            .is_some_and(|core| block_has_models(core, position))
+    }
+
     pub(crate) fn surface_points_for_block(
         &self,
         position: Vector3i,
@@ -2361,7 +2452,12 @@ impl VoxelTerrain {
         let Some(core) = self.core.as_ref() else {
             return (Vec::new(), Vec::new());
         };
-        surface_points_from_core(core, position, block_size)
+        surface_points_from_core(
+            core,
+            position,
+            block_size,
+            surface_is_smooth(self.mesher_resource.as_ref()),
+        )
     }
 
     /// Returns the voxel-core version string (diagnostic).

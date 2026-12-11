@@ -4,6 +4,7 @@
 
 use super::library::InstanceLibrary;
 use super::scatter::{BlockInstanceData, InstanceGenerator, RandomScatterGenerator, ScatterConfig};
+use crate::math::vector3::math as v3;
 use crate::math::{Vector3f, Vector3i};
 use crate::storage::{ChannelId, VoxelBuffer};
 use std::collections::HashMap;
@@ -84,6 +85,25 @@ impl InstanceBlockMap {
         self.blocks.contains_key(&block_key(position, lod_index))
     }
 
+    /// Keep only the instances for which `keep` returns true, and return
+    /// the blocks that lost some, in key order. A block that loses all of
+    /// them stays, empty: what was removed must not come back.
+    pub fn retain_instances(
+        &mut self,
+        mut keep: impl FnMut(&BlockInstanceData) -> bool,
+    ) -> Vec<(Vector3i, u8)> {
+        let mut changed = Vec::new();
+        for (&(x, y, z, lod), block) in self.blocks.iter_mut() {
+            let before = block.instances.len();
+            block.instances.retain(|instance| keep(instance));
+            if block.instances.len() != before {
+                changed.push((Vector3i::new(x, y, z), lod));
+            }
+        }
+        changed.sort_unstable_by_key(|(pos, lod)| (pos.x, pos.y, pos.z, *lod));
+        changed
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = (Vector3i, u8)> + '_ {
         self.blocks
             .keys()
@@ -135,6 +155,86 @@ pub fn extract_surface_points(
                     origin.z + z as f32 + 0.5,
                 ));
                 normals.push(Vector3f::new(0.0, 1.0, 0.0));
+            }
+        }
+    }
+    (positions, normals)
+}
+
+/// Surface points of a signed-distance volume, in world space. Along every
+/// column of cells, each place where the distance goes from below zero to
+/// zero or more between a voxel and the one above it gives a point on the
+/// crossing, with the normal from the gradient of the distance: slopes give
+/// tilted points. `row_below` may hold the distances of the voxels under the
+/// first row of the volume, as `z * size.x + x`: without them that first row
+/// is left to whoever has it, as a block leaves it to the block below. A wall
+/// facing sideways gives nothing, as the scan only looks up.
+pub fn extract_sdf_surface_points(
+    buffer: &VoxelBuffer,
+    origin: Vector3f,
+    channel: usize,
+    row_below: Option<&[f32]>,
+) -> (Vec<Vector3f>, Vec<Vector3f>) {
+    let size = buffer.size();
+    let (mut positions, mut normals) = (Vec::new(), Vec::new());
+    if size.y <= 1 {
+        return (positions, normals);
+    }
+    let distance = |x: i32, y: i32, z: i32| {
+        (x >= 0 && x < size.x && y >= 0 && y < size.y && z >= 0 && z < size.z)
+            .then(|| buffer.get_voxel_f(x, y, z, channel))
+    };
+    let columns = (size.x as usize).checked_mul(size.z as usize);
+    let row_below = row_below.filter(|row| columns == Some(row.len()));
+    let first = if row_below.is_some() { 0 } else { 1 };
+    for z in 0..size.z {
+        for x in 0..size.x {
+            let under = (z * size.x + x) as usize;
+            for y in first..size.y {
+                let below = match (y == 0, row_below) {
+                    (true, Some(row)) => Some(row[under]),
+                    _ => distance(x, y - 1, z),
+                };
+                let Some(below) = below else {
+                    continue;
+                };
+                let Some(above) = distance(x, y, z) else {
+                    continue;
+                };
+                if !(below < 0.0 && above >= 0.0) {
+                    continue;
+                }
+                // Distances are sampled on whole coordinates: the crossing
+                // is the place where they add up to zero between the two.
+                let reached = -below / (above - below);
+                positions.push(Vector3f::new(
+                    origin.x + x as f32,
+                    origin.y + (y - 1) as f32 + reached,
+                    origin.z + z as f32,
+                ));
+                // The distance grows away from the solid: its gradient is
+                // the outward normal. Neighbors out of the block give way
+                // to one-sided differences.
+                let difference =
+                    |front: Option<f32>, back: Option<f32>, center: f32| match (front, back) {
+                        (Some(front), Some(back)) => (front - back) * 0.5,
+                        (Some(front), None) => front - center,
+                        (None, Some(back)) => center - back,
+                        (None, None) => 0.0,
+                    };
+                let gradient = Vector3f::new(
+                    difference(distance(x + 1, y - 1, z), distance(x - 1, y - 1, z), below),
+                    difference(Some(above), distance(x, y - 2, z), below),
+                    difference(distance(x, y - 1, z + 1), distance(x, y - 1, z - 1), below),
+                );
+                // A distance without slope, or one that is not a number,
+                // leaves the point standing straight up.
+                let slope = v3::length(gradient);
+                normals.push(if slope > 1e-6 {
+                    gradient / slope
+                } else {
+                    Vector3f::new(0.0, 1.0, 0.0)
+                });
             }
         }
     }
@@ -200,6 +300,186 @@ mod tests {
             positions.iter().all(|p| p.y == 3.0),
             "points must sit on top of the floating pair, got {positions:?}"
         );
+    }
+
+    fn distance_buffer(size: Vector3i, distance: impl Fn(i32, i32, i32) -> f32) -> VoxelBuffer {
+        let mut buffer = VoxelBuffer::with_size(size);
+        let sdf = ChannelId::Sdf.index();
+        buffer.set_channel_depth(sdf, crate::storage::ChannelDepth::Bit32);
+        for z in 0..size.z {
+            for y in 0..size.y {
+                for x in 0..size.x {
+                    buffer.set_voxel_f(distance(x, y, z), x, y, z, sdf);
+                }
+            }
+        }
+        buffer
+    }
+
+    #[test]
+    fn sdf_surface_points_follow_flat_ground_and_slopes() {
+        // Ground whose surface is at y=4: one point per column, on it.
+        let flat = distance_buffer(Vector3i::new(3, 8, 2), |_, y, _| (y - 4) as f32);
+        let (positions, normals) = extract_sdf_surface_points(
+            &flat,
+            Vector3f::new(16.0, 32.0, -8.0),
+            ChannelId::Sdf.index(),
+            None,
+        );
+        assert_eq!(positions.len(), 6);
+        assert!(
+            positions.iter().all(|p| {
+                p.y == 36.0 && (16.0..=18.0).contains(&p.x) && (-8.0..=-7.0).contains(&p.z)
+            }),
+            "flat ground gives one point per column at height 4: {positions:?}"
+        );
+        assert!(
+            normals
+                .iter()
+                .all(|n| (n.y - 1.0).abs() < 1e-6 && n.x == 0.0),
+            "{normals:?}"
+        );
+
+        // A ramp rising towards +x: its points climb, and its normal leans
+        // away from the climb.
+        let ramp = distance_buffer(Vector3i::new(4, 8, 1), |x, y, _| (y - x - 2) as f32);
+        let (positions, normals) =
+            extract_sdf_surface_points(&ramp, Vector3f::zero(), ChannelId::Sdf.index(), None);
+        let mut by_x: Vec<(f32, f32)> = positions.iter().map(|p| (p.x, p.y)).collect();
+        by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(
+            by_x,
+            vec![(0.0, 2.0), (1.0, 3.0), (2.0, 4.0), (3.0, 5.0)],
+            "the surface is where the distance is zero"
+        );
+        let expected = v3::normalized(Vector3f::new(-1.0, 1.0, 0.0));
+        assert!(normals.iter().all(|n| {
+            (n.x - expected.x).abs() < 1e-5 && (n.y - expected.y).abs() < 1e-5 && n.z == 0.0
+        }));
+
+        // Halfway between two samples: the crossing is interpolated.
+        let coarse = distance_buffer(
+            Vector3i::new(1, 8, 1),
+            |_, y, _| {
+                if y <= 2 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            },
+        );
+        let (positions, _) =
+            extract_sdf_surface_points(&coarse, Vector3f::zero(), ChannelId::Sdf.index(), None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].y, 2.5, "{positions:?}");
+    }
+
+    #[test]
+    fn sdf_surface_points_take_the_row_under_the_block_from_its_neighbor() {
+        // Air all over the block, solid right below: the crossing is on the
+        // block's bottom boundary. It needs the last row of the block below.
+        let air = distance_buffer(Vector3i::new(2, 4, 2), |_, y, _| (y + 1) as f32);
+        let none = extract_sdf_surface_points(&air, Vector3f::zero(), ChannelId::Sdf.index(), None);
+        assert!(none.0.is_empty(), "{none:?}");
+        let solid_below = [-1.0_f32; 4];
+        let (positions, normals) = extract_sdf_surface_points(
+            &air,
+            Vector3f::zero(),
+            ChannelId::Sdf.index(),
+            Some(&solid_below),
+        );
+        assert_eq!(positions.len(), 4, "one per column: {positions:?}");
+        // Halfway between the last sample of the block below (world y=-1)
+        // and the first of this one.
+        assert!(positions.iter().all(|p| p.y == -0.5), "{positions:?}");
+        assert!(normals.iter().all(|n| n.y > 0.99), "{normals:?}");
+        // A row of the wrong size is not one for this block.
+        let short = [-1.0_f32; 3];
+        let (positions, _) = extract_sdf_surface_points(
+            &air,
+            Vector3f::zero(),
+            ChannelId::Sdf.index(),
+            Some(&short),
+        );
+        assert!(positions.is_empty());
+    }
+
+    #[test]
+    fn sdf_surface_points_take_the_tops_of_overhangs_and_skip_their_undersides() {
+        // A slab of solid samples at y=3..5, with air below and above. Only
+        // its top is a place where ground turns to air.
+        let slab = distance_buffer(Vector3i::new(2, 10, 2), |_, y, _| {
+            if (3..6).contains(&y) {
+                -1.0
+            } else {
+                1.0
+            }
+        });
+        let (positions, normals) =
+            extract_sdf_surface_points(&slab, Vector3f::zero(), ChannelId::Sdf.index(), None);
+        assert_eq!(positions.len(), 4, "one per column: {positions:?}");
+        assert!(
+            positions.iter().all(|p| p.y == 5.5),
+            "halfway between the last solid sample and the air above: {positions:?}"
+        );
+        assert!(normals.iter().all(|n| n.y > 0.99), "{normals:?}");
+
+        // Nothing solid, or distances that are not numbers: nothing to stand on.
+        let empty = distance_buffer(Vector3i::new(2, 4, 2), |_, _, _| 100.0);
+        assert!(
+            extract_sdf_surface_points(&empty, Vector3f::zero(), ChannelId::Sdf.index(), None)
+                .0
+                .is_empty()
+        );
+        let nan = distance_buffer(Vector3i::new(2, 4, 2), |_, _, _| f32::NAN);
+        assert!(
+            extract_sdf_surface_points(&nan, Vector3f::zero(), ChannelId::Sdf.index(), None)
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn retain_instances_reports_the_blocks_that_lost_some() {
+        let mut map = InstanceBlockMap::new();
+        let instance = |x: f32, item: u32| BlockInstanceData {
+            position: Vector3f::new(x, 0.0, 0.0),
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+            item_index: item,
+        };
+        let first = Vector3i::new(3, 0, 0);
+        let second = Vector3i::new(1, 0, 0);
+        map.upsert(InstanceBlock::new(
+            first,
+            0,
+            vec![instance(0.0, 0), instance(5.0, 1)],
+        ));
+        map.upsert(InstanceBlock::new(
+            second,
+            0,
+            vec![instance(0.0, 0), instance(9.0, 1)],
+        ));
+        // Each block loses the instance of the other item, in key order.
+        let changed = map.retain_instances(|instance| instance.item_index == 0);
+        assert_eq!(changed, vec![(second, 0), (first, 0)]);
+        assert_eq!(
+            map.get(first, 0).map(|block| block.instances.len()),
+            Some(1)
+        );
+        assert_eq!(
+            map.get(second, 0).map(|block| block.instances.len()),
+            Some(1)
+        );
+        // Nothing left to lose: no block changes.
+        assert!(map
+            .retain_instances(|instance| instance.item_index == 0)
+            .is_empty());
+        // A block that loses all of them stays, empty.
+        let changed = map.retain_instances(|_| false);
+        assert_eq!(changed, vec![(second, 0), (first, 0)]);
+        assert_eq!(map.len(), 2);
+        assert!(map.get(second, 0).is_some_and(|block| block.is_empty()));
     }
 
     #[test]

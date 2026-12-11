@@ -9,7 +9,7 @@ The instancer scatters items (trees, rocks, grass) over voxel surfaces.
     of `VoxelTerrain` / `VoxelLodTerrain`, the node also streams one instance
     block per paged LOD0 mesh block (`sync_stream`,
     `get_streamed_block_count`), spawning and freeing both node kinds in
-    lockstep with paging.
+    lockstep with paging. It works on smooth and on blocky terrain.
 
 ## VoxelInstancer
 
@@ -36,19 +36,25 @@ A `Node3D` with its own internal item library and scatter configuration.
 | `sync_stream()` | method | Diff parent terrain mesh blocks and load/unload instance blocks. Also runs from `_process`. |
 | `get_streamed_block_count()` | method | Resident streamed instance blocks. |
 | `get_streamed_instance_count()` | method | Instances across streamed blocks. |
+| `debug_get_block_count()` | method | Number of instance blocks the node holds. |
+| `debug_get_instance_counts()` | method | `{item index: count}` over the blocks the node holds. |
+| `debug_get_block_infos(world_position, item_id)` | method | What the node holds in the block under `world_position` for an item: `lod_index`, `aabb`, `grid_position`, `allocated`, then `mesh_lod`, `instances` (transforms), `bodies` and `scenes`. The transforms come from the node's data, so they read the same with and without a renderer. |
+| `remove_instances_in_sphere(center, radius)` | method | Removes every instance whose origin is inside the sphere. `center` is in the node's own coordinates. The removal lasts while the blocks stay loaded. |
 
-Surface extraction reads the buffer's Type channel: a surface point is an
-air cell (`== 0`) resting directly on solid ground (`!= 0` below it) — the
-point lands on the ground plane with a +Y normal. Cliffs yield no points and
-slopes under-sample by cos(theta); upstream samples mesh triangles instead.
-This also applies to the streaming path: **SDF-only terrain (the default
-Waves/Transvoxel setup) and flat-filled slabs produce zero instances** —
-there is no Type-channel geometry with air underneath. Use a generator that
-writes overhangs into the Type channel (e.g. noise) until an SDF-aware
-extractor lands; the instancer prints a one-time warning the first time a
-mesh block yields no points.
-The buffer must contain blocky-style type data — an SDF-only buffer produces
-no points.
+Surface extraction follows the kind of terrain. On smooth terrain (every
+mesher but the blocky one, the default included), a surface point is where
+the signed distance crosses zero between a voxel and the one above it, along
+each column of cells: the point sits on the crossing and its normal comes
+from the slope of the distance, so instances follow the shape of the ground
+and lean on slopes. Each block also gets the last row of the block below it,
+so a surface lying exactly on the boundary between two blocks leaves no gap.
+On blocky terrain, a surface point is an air cell (`== 0`) resting directly
+on solid ground (`!= 0` below it), on the ground plane with a +Y normal.
+In both cases a wall facing sideways gives no point, as the scan only looks
+up; upstream samples mesh triangles instead. `scatter_from_buffer` makes the
+same choice from the buffer itself: distances in its SDF channel make it a
+smooth one. The instancer prints a one-time warning when a block of models
+yields no point at all.
 
 ```gdscript
 var instancer := VoxelInstancer.new()
@@ -65,6 +71,10 @@ for x in 32:
 
 print(instancer.scatter_from_buffer(buffer))  # ~20% of 1024 surface points
 print(instancer.scatter_test(100))
+
+# Clear what stands within reach, for good while the blocks stay loaded.
+instancer.remove_instances_in_sphere(Vector3(8, 6, 8), 4.0)
+print(instancer.debug_get_instance_counts())  # { 0: <what is left> }
 ```
 
 ## VoxelInstanceLibrary
