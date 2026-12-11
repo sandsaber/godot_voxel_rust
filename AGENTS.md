@@ -210,9 +210,14 @@ driver runs.
 - **Script callbacks are a cargo feature.** `VoxelGeneratorScript` and
   `VoxelStreamScript` (in `src/script_callbacks.rs`) need
   `godot/experimental-threads` to call GDScript on the paging threads. The
-  default feature `script-callbacks` turns it on, at roughly 120 ns per
-  Godot→Rust call (measured on `VoxelBuffer`); `--no-default-features`
-  builds without the two classes, and the smoke driver then skips their check.
+  default feature `script-callbacks` turns it on. Its price is gdext's: every
+  call into the extension then goes through a mutex-guarded instance storage,
+  about 0.1 µs more per call. Measured in release, the smallest calls
+  (`VoxelBuffer.get_voxel`, `set_voxel`) go from 0.04 µs to about 0.15 µs and
+  a script filling a 16³ block voxel by voxel from 0.13 ms to 0.7 ms, while
+  the brushes and the array APIs, which do their work in Rust, stay within
+  15%. `--no-default-features` builds without the two classes and without
+  that price, and the smoke driver then skips their check.
 
 - **No `unsafe`** in `voxel-core` production code (`#![deny(unsafe_op_in_unsafe_fn)]`;
   the only `unsafe` is in test helpers and `voxel-gdext`'s required

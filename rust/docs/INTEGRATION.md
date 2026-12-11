@@ -228,10 +228,12 @@ and a load). Requires `godot` (4.7+) on `PATH`.
 
 `VoxelGeneratorScript` and `VoxelStreamScript` call GDScript from the paging
 threads, which needs the `godot` crate's `experimental-threads`: the default
-cargo feature `script-callbacks` of `voxel-gdext` turns it on, at roughly
-120 ns per Godot→Rust call. A build that does not need the two classes leaves
-them out with `cargo build -p voxel-gdext --no-default-features`; the smoke
-driver then skips their check.
+cargo feature `script-callbacks` of `voxel-gdext` turns it on. That feature
+makes every call from a script take about 0.1 µs more, so a script that sets
+voxels one by one is 2 to 5 times slower, while the brushes and the array
+APIs are not affected. A build that does not need the two classes leaves them
+out with `cargo build -p voxel-gdext --no-default-features`; the smoke driver
+then skips their check.
 
 Run cargo from `rust/`: from anywhere else it does not find
 `rust-toolchain.toml` and builds with another compiler than the pinned one.
