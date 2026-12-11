@@ -1961,7 +1961,7 @@ pub fn grow_sphere_buffer(
 // SDF raycast
 // ---------------------------------------------------------------------------
 
-/// Result of [`raycast_sdf`].
+/// Result of [`raycast_sdf`], [`raycast_blocky`] and [`raycast_nonzero`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SdfRayHit {
     /// First voxel the ray found solid.
@@ -2124,6 +2124,199 @@ pub fn raycast_sdf(
 const AXIS_X_F: Vector3f = Vector3f::new(1.0, 0.0, 0.0);
 const AXIS_Y_F: Vector3f = Vector3f::new(0.0, 1.0, 0.0);
 const AXIS_Z_F: Vector3f = Vector3f::new(0.0, 0.0, 1.0);
+
+// ---------------------------------------------------------------------------
+// Blocky and nonzero raycasts
+// ---------------------------------------------------------------------------
+
+/// March a ray through blocky terrain and hit the first model collision box
+/// it crosses. Matches upstream `raycast_blocky`.
+///
+/// A voxel DDA walks the cells the ray enters; in each, every collision box of
+/// the voxel's model is tested against the whole segment, so a shorter cube
+/// (or any custom box) is hit where the ray actually meets it. Only models
+/// whose `box_collision_mask` shares a bit with `collision_mask` count, and
+/// the hit's normal is that of the box face entered. `direction` must be
+/// normalized; positions the target cannot read are air.
+pub fn raycast_blocky(
+    access: &mut dyn VoxelToolAccess,
+    library: &crate::meshers::blocky::BakedLibrary,
+    origin: Vector3f,
+    direction: Vector3f,
+    max_distance: f32,
+    collision_mask: u32,
+) -> Option<SdfRayHit> {
+    let channel = ChannelId::Type.index();
+    let segment_end = origin + direction * max_distance;
+    let mut hit_point = Vector3f::zero();
+    let mut hit_normal = Vector3f::zero();
+    let hit = voxel_raycast(origin, direction, max_distance, |state| {
+        let value = u32::try_from(access.get_voxel(state.position, channel).unwrap_or(0))
+            .unwrap_or(u32::MAX);
+        if !library.has_model(value) {
+            return false;
+        }
+        let model = &library.models[value as usize];
+        if model.box_collision_mask & collision_mask == 0 {
+            return false;
+        }
+        for aabb in &model.box_collision_aabbs {
+            let offset = Vector3f::new(
+                state.position.x as f32,
+                state.position.y as f32,
+                state.position.z as f32,
+            );
+            if let Some((point, normal)) = aabb
+                .translated(offset)
+                .intersects_segment(origin, segment_end)
+            {
+                hit_point = point;
+                hit_normal = normal;
+                return true;
+            }
+        }
+        false
+    })?;
+    Some(SdfRayHit {
+        position: hit.position,
+        previous_position: hit.previous_position,
+        distance: v3::length(hit_point - origin),
+        normal: hit_normal,
+    })
+}
+
+/// March a ray and hit the first voxel whose `channel` is not zero. Matches
+/// upstream `raycast_nonzero`, used where every non-empty voxel is a full
+/// cube (the cubes mesher's color channel, or the type channel without a
+/// mesher). The hit's distance is where the ray enters the voxel and its
+/// normal the face stepped through. `direction` must be normalized.
+pub fn raycast_nonzero(
+    access: &mut dyn VoxelToolAccess,
+    origin: Vector3f,
+    direction: Vector3f,
+    max_distance: f32,
+    channel: usize,
+) -> Option<SdfRayHit> {
+    let hit = voxel_raycast(origin, direction, max_distance, |state| {
+        access.get_voxel(state.position, channel).unwrap_or(0) != 0
+    })?;
+    let normal = hit.position - hit.previous_position;
+    Some(SdfRayHit {
+        position: hit.position,
+        previous_position: hit.previous_position,
+        distance: hit.distance,
+        normal: Vector3f::new(normal.x as f32, normal.y as f32, normal.z as f32),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Generic raycast
+// ---------------------------------------------------------------------------
+
+/// How a target's voxels are hit by rays. Matches the choice upstream makes
+/// from the mesher in use.
+#[derive(Clone, Copy)]
+pub enum RaycastTarget<'a> {
+    /// Blocky models: their collision boxes, and only those matching the mask.
+    Blocky(&'a crate::meshers::blocky::BakedLibrary),
+    /// A full unit cube for every voxel whose `channel` is not zero.
+    FullCubes { channel: usize },
+    /// A signed distance field, refined onto its surface.
+    Smooth,
+}
+
+/// March a ray through the target, each kind of voxel its own way. Matches
+/// upstream `raycast_generic`. `direction` must be normalized.
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_generic(
+    access: &mut dyn VoxelToolAccess,
+    target: RaycastTarget<'_>,
+    origin: Vector3f,
+    direction: Vector3f,
+    max_distance: f32,
+    collision_mask: u32,
+    binary_search_iterations: u8,
+    normal_enabled: bool,
+) -> Option<SdfRayHit> {
+    match target {
+        RaycastTarget::Blocky(library) => raycast_blocky(
+            access,
+            library,
+            origin,
+            direction,
+            max_distance,
+            collision_mask,
+        ),
+        RaycastTarget::FullCubes { channel } => {
+            raycast_nonzero(access, origin, direction, max_distance, channel)
+        }
+        RaycastTarget::Smooth => raycast_sdf(
+            access,
+            origin,
+            direction,
+            max_distance,
+            binary_search_iterations,
+            normal_enabled,
+        ),
+    }
+}
+
+/// [`raycast_generic`] for a ray given in the space of `to_world`, the
+/// terrain's transform. Matches upstream `raycast_generic_world`: the ray is
+/// taken into the terrain's space, and the distance and normal of the hit
+/// come back in world space. A ray that has no length in the terrain's space,
+/// or a transform that cannot be inverted, hits nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_world(
+    access: &mut dyn VoxelToolAccess,
+    target: RaycastTarget<'_>,
+    origin: Vector3f,
+    direction: Vector3f,
+    max_distance: f32,
+    collision_mask: u32,
+    binary_search_iterations: u8,
+    normal_enabled: bool,
+    to_world: &Transform3f,
+) -> Option<SdfRayHit> {
+    let to_local = to_world.inverse()?;
+    let start = to_local.xform(origin);
+    let end = to_local.xform(origin + direction * max_distance);
+    let length = v3::length(end - start);
+    if length * length < 0.000001 {
+        return None;
+    }
+    let mut hit = raycast_generic(
+        access,
+        target,
+        start,
+        (end - start) * (1.0 / length),
+        length,
+        collision_mask,
+        binary_search_iterations,
+        normal_enabled,
+    )?;
+    hit.distance *= max_distance / length;
+    hit.normal = if normal_enabled {
+        // By the inverse-transpose of the basis, so the normal stays unit and
+        // perpendicular however the terrain is scaled or stretched.
+        let turned = match to_world.basis.inverse() {
+            Some(inverse) => {
+                inverse.get_column(0) * hit.normal.x
+                    + inverse.get_column(1) * hit.normal.y
+                    + inverse.get_column(2) * hit.normal.z
+            }
+            None => to_world.basis.xform(hit.normal),
+        };
+        if v3::length_squared(turned) > 1e-12 {
+            v3::normalized(turned)
+        } else {
+            Vector3f::zero()
+        }
+    } else {
+        Vector3f::zero()
+    };
+    Some(hit)
+}
 
 // ---------------------------------------------------------------------------
 // Encoding helpers
@@ -3392,6 +3585,297 @@ mod tests {
             100.0,
             8,
             true
+        )
+        .is_none());
+    }
+
+    /// One cube model in a library: `box` in voxel units, matching `mask`.
+    fn blocky_library(
+        box_min: Vector3f,
+        box_max: Vector3f,
+        mask: u32,
+    ) -> crate::meshers::blocky::BakedLibrary {
+        let mut library = crate::meshers::blocky::BakedLibrary::default();
+        let mut model = crate::meshers::blocky::make_cube_model(
+            Color::WHITE,
+            &[(0, 0); 6],
+            (1, 1),
+            (box_max.y - box_min.y).clamp(0.01, 1.0),
+        );
+        model.box_collision_mask = mask;
+        model.box_collision_aabbs = vec![crate::meshers::blocky::Aabb::new(box_min, box_max)];
+        library.models = vec![crate::meshers::blocky::BakedModel::default(), model];
+        library
+    }
+
+    /// A 32³ buffer whose voxels of type `1` fill `solid`.
+    fn blocky_ground(solid: Box3i) -> VoxelBuffer {
+        let channel = ChannelId::Type.index();
+        let mut buffer = VoxelBuffer::with_size(Vector3i::splat(32));
+        buffer.set_channel_depth(channel, ChannelDepth::Bit16);
+        buffer.clear_channel_f(channel, 0.0);
+        for z in solid.position.z..solid.position.z + solid.size.z {
+            for y in solid.position.y..solid.position.y + solid.size.y {
+                for x in solid.position.x..solid.position.x + solid.size.x {
+                    buffer.set_voxel(1, x, y, z, channel);
+                }
+            }
+        }
+        buffer
+    }
+
+    fn close_vector(a: Vector3f, b: Vector3f) -> bool {
+        (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4
+    }
+
+    #[test]
+    fn blocky_raycast_hits_the_top_face_of_the_ground() {
+        let mut buffer = blocky_ground(Box3i::new(Vector3i::zero(), Vector3i::new(32, 8, 32)));
+        let library = blocky_library(Vector3f::zero(), Vector3f::splat(1.0), 1);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        let hit = raycast_blocky(
+            &mut access,
+            &library,
+            Vector3f::new(4.25, 20.0, 9.25),
+            Vector3f::new(0.0, -1.0, 0.0),
+            100.0,
+            u32::MAX,
+        )
+        .unwrap();
+        assert_eq!(hit.position, Vector3i::new(4, 7, 9));
+        assert_eq!(hit.previous_position, Vector3i::new(4, 8, 9));
+        // Where the ray meets the cube, not where it enters the voxel.
+        assert!(
+            (hit.distance - 12.0).abs() < 1e-4,
+            "distance {}",
+            hit.distance
+        );
+        assert!(
+            close_vector(hit.normal, Vector3f::new(0.0, 1.0, 0.0)),
+            "{:?}",
+            hit.normal
+        );
+    }
+
+    #[test]
+    fn blocky_raycast_hits_the_side_face_of_a_wall() {
+        let mut buffer = blocky_ground(Box3i::new(Vector3i::zero(), Vector3i::new(32, 8, 32)));
+        for y in 8..12 {
+            for z in 0..32 {
+                buffer.set_voxel(1, 5, y, z, ChannelId::Type.index());
+            }
+        }
+        let library = blocky_library(Vector3f::zero(), Vector3f::splat(1.0), 1);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        let hit = raycast_blocky(
+            &mut access,
+            &library,
+            Vector3f::new(20.5, 9.5, 4.5),
+            Vector3f::new(-1.0, 0.0, 0.0),
+            100.0,
+            u32::MAX,
+        )
+        .unwrap();
+        assert_eq!(hit.position, Vector3i::new(5, 9, 4));
+        assert_eq!(hit.previous_position, Vector3i::new(6, 9, 4));
+        assert!(
+            (hit.distance - 14.5).abs() < 1e-4,
+            "distance {}",
+            hit.distance
+        );
+        assert!(
+            close_vector(hit.normal, Vector3f::new(1.0, 0.0, 0.0)),
+            "{:?}",
+            hit.normal
+        );
+    }
+
+    #[test]
+    fn blocky_raycast_follows_shorter_model_boxes() {
+        // Half-height cubes on the ground: their top is half a voxel up.
+        let mut buffer =
+            blocky_ground(Box3i::new(Vector3i::new(0, 8, 0), Vector3i::new(12, 1, 32)));
+        let library = blocky_library(Vector3f::zero(), Vector3f::new(1.0, 0.5, 1.0), 1);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        let hit = raycast_blocky(
+            &mut access,
+            &library,
+            Vector3f::new(4.25, 20.0, 9.25),
+            Vector3f::new(0.0, -1.0, 0.0),
+            100.0,
+            u32::MAX,
+        )
+        .unwrap();
+        assert_eq!(hit.position, Vector3i::new(4, 8, 9));
+        assert!(
+            (hit.distance - 11.5).abs() < 1e-4,
+            "distance {}",
+            hit.distance
+        );
+
+        // A level ray through the upper half passes over them.
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_blocky(
+            &mut access,
+            &library,
+            Vector3f::new(20.5, 8.75, 4.5),
+            Vector3f::new(-1.0, 0.0, 0.0),
+            100.0,
+            u32::MAX,
+        )
+        .is_none());
+        // One through the lower half is stopped at the side of the first.
+        let hit = raycast_blocky(
+            &mut access,
+            &library,
+            Vector3f::new(20.5, 8.25, 4.5),
+            Vector3f::new(-1.0, 0.0, 0.0),
+            100.0,
+            u32::MAX,
+        )
+        .unwrap();
+        assert_eq!(hit.position, Vector3i::new(11, 8, 4));
+        assert_eq!(hit.previous_position, Vector3i::new(12, 8, 4));
+        assert!(
+            (hit.distance - 8.5).abs() < 1e-4,
+            "distance {}",
+            hit.distance
+        );
+        assert!(
+            close_vector(hit.normal, Vector3f::new(1.0, 0.0, 0.0)),
+            "{:?}",
+            hit.normal
+        );
+    }
+
+    #[test]
+    fn blocky_raycast_honors_the_collision_mask() {
+        let mut buffer = blocky_ground(Box3i::new(Vector3i::zero(), Vector3i::new(32, 8, 32)));
+        // The model collides with bit 1 only.
+        let library = blocky_library(Vector3f::zero(), Vector3f::splat(1.0), 1);
+        let from = Vector3f::new(4.25, 20.0, 9.25);
+        let down = Vector3f::new(0.0, -1.0, 0.0);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_blocky(&mut access, &library, from, down, 100.0, 0).is_none());
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_blocky(&mut access, &library, from, down, 100.0, 2).is_none());
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_blocky(&mut access, &library, from, down, 100.0, 3).is_some());
+        // Unreadable voxels are air.
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_blocky(
+            &mut access,
+            &library,
+            Vector3f::new(200.25, 20.0, 9.25),
+            down,
+            100.0,
+            u32::MAX
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn world_raycast_follows_the_terrain_transform() {
+        use crate::math::{Basis3f, Transform3f};
+        // The terrain sits 100 units up and is twice as large: world distances
+        // are twice local ones.
+        let mut buffer = blocky_ground(Box3i::new(Vector3i::zero(), Vector3i::new(32, 8, 32)));
+        let library = blocky_library(Vector3f::zero(), Vector3f::splat(1.0), 1);
+        let to_world = Transform3f::new(
+            Basis3f::default().scaled(2.0),
+            Vector3f::new(0.0, 100.0, 0.0),
+        );
+        let origin = Vector3f::new(8.5, 240.0, 18.5);
+        let down = Vector3f::new(0.0, -1.0, 0.0);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        let hit = raycast_world(
+            &mut access,
+            RaycastTarget::Blocky(&library),
+            origin,
+            down,
+            200.0,
+            u32::MAX,
+            0,
+            true,
+            &to_world,
+        )
+        .unwrap();
+        // Local start (4.25, 70, 9.25) and ground top at y = 8: 62 locally.
+        assert_eq!(hit.position, Vector3i::new(4, 7, 9));
+        assert!(
+            (hit.distance - 124.0).abs() < 1e-3,
+            "distance {}",
+            hit.distance
+        );
+        assert!(
+            close_vector(hit.normal, Vector3f::new(0.0, 1.0, 0.0)),
+            "{:?}",
+            hit.normal
+        );
+
+        // A ray of no length in the terrain's space hits nothing.
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_world(
+            &mut access,
+            RaycastTarget::Blocky(&library),
+            origin,
+            down,
+            0.0,
+            u32::MAX,
+            0,
+            true,
+            &to_world
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn nonzero_raycast_hits_the_first_voxel_with_a_value() {
+        let mut buffer =
+            blocky_ground(Box3i::new(Vector3i::new(0, 0, 0), Vector3i::new(9, 32, 32)));
+        let channel = ChannelId::Type.index();
+        let mut access = BufferToolAccess::new(&mut buffer);
+        let hit = raycast_nonzero(
+            &mut access,
+            Vector3f::new(20.5, 4.5, 4.5),
+            Vector3f::new(-1.0, 0.0, 0.0),
+            100.0,
+            channel,
+        )
+        .unwrap();
+        assert_eq!(hit.position, Vector3i::new(8, 4, 4));
+        assert_eq!(hit.previous_position, Vector3i::new(9, 4, 4));
+        assert!(
+            (hit.distance - 11.5).abs() < 1e-4,
+            "distance {}",
+            hit.distance
+        );
+        assert!(
+            close_vector(hit.normal, Vector3f::new(-1.0, 0.0, 0.0)),
+            "{:?}",
+            hit.normal
+        );
+
+        // The short way round stops before the solid, and the channel is the
+        // caller's choice: the other channels are all empty here.
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_nonzero(
+            &mut access,
+            Vector3f::new(20.5, 4.5, 4.5),
+            Vector3f::new(-1.0, 0.0, 0.0),
+            10.0,
+            channel
+        )
+        .is_none());
+        let sdf = ChannelId::Sdf.index();
+        buffer.clear_channel_f(sdf, 0.0);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        assert!(raycast_nonzero(
+            &mut access,
+            Vector3f::new(4.5, 20.0, 4.5),
+            Vector3f::new(0.0, -1.0, 0.0),
+            100.0,
+            sdf
         )
         .is_none());
     }

@@ -39,6 +39,128 @@ impl Aabb {
     pub fn new(min: Vector3f, max: Vector3f) -> Self {
         Self { min, max }
     }
+
+    /// The box moved by `offset`.
+    pub fn translated(&self, offset: Vector3f) -> Self {
+        Self {
+            min: self.min + offset,
+            max: self.max + offset,
+        }
+    }
+
+    /// The smallest box holding both `self` and `point`.
+    pub fn merged_with_point(&self, point: Vector3f) -> Self {
+        Self::new(
+            Vector3f::new(
+                self.min.x.min(point.x),
+                self.min.y.min(point.y),
+                self.min.z.min(point.z),
+            ),
+            Vector3f::new(
+                self.max.x.max(point.x),
+                self.max.y.max(point.y),
+                self.max.z.max(point.z),
+            ),
+        )
+    }
+
+    /// The box turned by the 90° rotation `basis` describes, about the
+    /// center of the unit voxel it belongs to. Matches
+    /// `VoxelBlockyModel::rotate_collision_boxes_ortho`.
+    pub fn rotated_around_voxel_center(
+        &self,
+        basis: &crate::math::ortho_basis::OrthoBasis,
+    ) -> Aabb {
+        let center = Vector3f::splat(0.5);
+        let first = basis.xform_f(self.min - center);
+        let second = basis.xform_f(self.max - center);
+        let min = Vector3f::new(
+            first.x.min(second.x),
+            first.y.min(second.y),
+            first.z.min(second.z),
+        );
+        let max = Vector3f::new(
+            first.x.max(second.x),
+            first.y.max(second.y),
+            first.z.max(second.z),
+        );
+        Aabb::new(min + center, max + center)
+    }
+
+    /// Godot `AABB::intersects`: an overlap test open on every side, so two
+    /// boxes that merely touch do not intersect.
+    pub fn intersects(&self, other: &Aabb) -> bool {
+        if self.min.x >= other.max.x || self.max.x <= other.min.x {
+            return false;
+        }
+        if self.min.y >= other.max.y || self.max.y <= other.min.y {
+            return false;
+        }
+        if self.min.z >= other.max.z || self.max.z <= other.min.z {
+            return false;
+        }
+        true
+    }
+
+    /// Where the segment `from`–`to` enters the box, with the normal of the
+    /// face it enters, or `None` when it misses. The slab method of Godot
+    /// `AABB::intersects_segment` (behaviour checked against Godot 4.7): a
+    /// segment starting inside reports its start, one that runs within a
+    /// face's plane grazes that face, and its normal is zero when no face was
+    /// stepped through.
+    pub fn intersects_segment(&self, from: Vector3f, to: Vector3f) -> Option<(Vector3f, Vector3f)> {
+        let starts = [from.x, from.y, from.z];
+        let ends = [to.x, to.y, to.z];
+        let lows = [self.min.x, self.min.y, self.min.z];
+        let highs = [self.max.x, self.max.y, self.max.z];
+        let mut enter = 0.0f32;
+        let mut leave = 1.0f32;
+        let mut axis = 0usize;
+        let mut sign = 0.0f32;
+        for i in 0..3 {
+            if starts[i] == ends[i] {
+                // Parallel to this pair of faces: it only counts when the
+                // segment lies between them, edges included.
+                if starts[i] < lows[i] || starts[i] > highs[i] {
+                    return None;
+                }
+                continue;
+            }
+            let span = ends[i] - starts[i];
+            let (near, far, direction) = if starts[i] < ends[i] {
+                (
+                    (lows[i] - starts[i]) / span,
+                    (highs[i] - starts[i]) / span,
+                    -1.0,
+                )
+            } else {
+                (
+                    (highs[i] - starts[i]) / span,
+                    (lows[i] - starts[i]) / span,
+                    1.0,
+                )
+            };
+            if near > enter {
+                enter = near;
+                axis = i;
+                sign = direction;
+            }
+            if far < leave {
+                leave = far;
+            }
+            if enter > leave {
+                return None;
+            }
+        }
+        let point = from + (to - from) * enter;
+        let mut normal = Vector3f::zero();
+        match axis {
+            0 => normal.x = sign,
+            1 => normal.y = sign,
+            _ => normal.z = sign,
+        }
+        Some((point, normal))
+    }
 }
 
 /// A growable bitset. Stand-in for `DynamicBitset`; the blocky bake pass uses

@@ -28,7 +28,7 @@ pub mod mesh_geometry;
 pub mod mesher;
 pub mod shadow_occluders;
 
-pub use bake::bake_library;
+pub use bake::{bake_library, make_cube_model};
 pub use baked_library::{
     full_cube_side_surface, solid_cube_model, Aabb, BakedFluid, BakedLibrary, BakedModel,
     BakedModelMesh, DynamicBitset, FluidSurface, ModelSurface, SideSurface, AIR_ID,
@@ -37,7 +37,8 @@ pub use baked_library::{
 };
 pub use lod_skirts::append_skirts;
 pub use mesh_geometry::{
-    apply_ortho_rotation, bake_mesh_model, MeshGeometry, DEFAULT_SIDE_VERTEX_TOLERANCE,
+    apply_ortho_rotation, bake_mesh_model, bake_mesh_surfaces, rotate_model_ortho, MeshGeometry,
+    DEFAULT_SIDE_VERTEX_TOLERANCE,
 };
 pub use mesher::{generate_mesh, BlockyArrays};
 pub use shadow_occluders::{

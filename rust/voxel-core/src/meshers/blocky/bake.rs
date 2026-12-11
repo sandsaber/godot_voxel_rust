@@ -27,7 +27,8 @@
 )]
 
 use crate::constants::cube_tables::{
-    Side, CORNER_POSITION, OPPOSITE_SIDE, SIDE_CORNERS, SIDE_QUAD_TRIANGLES,
+    Side, CORNER_POSITION, OPPOSITE_SIDE, SIDE_CORNERS, SIDE_NORMALS, SIDE_QUAD_TRIANGLES,
+    SIDE_TANGENTS,
 };
 use crate::math::triangle::{get_triangle_barycentric_coordinates, is_point_in_triangle};
 use crate::math::{funcs, vector2::math as v2math, Box2f, Color, Vector2f, Vector3f};
@@ -804,19 +805,22 @@ pub fn bake_library(lib: &mut BakedLibrary) {
     generate_side_culling_matrix(lib);
 }
 
-/// Geometry of a full opaque unit cube: one surface holding its six faces, in
-/// `color`. This is the geometry half of upstream `VoxelBlockyModelCube`'
-/// bake; the caller sets the model flags it cares about and runs
-/// [`bake_library`] on the library holding the result.
-///
-/// `tiles[side]` is the `(column, row)` of the atlas cell the face maps onto,
-/// within an atlas of `atlas_size_in_tiles` cells (both at least 1). Pass
-/// `[(0, 0); 6]` with `(1, 1)` to map every face onto a whole texture.
+/// Geometry of a cube model as upstream `VoxelBlockyModelCube` bakes it:
+/// one surface holding its six faces, in `color`, `height` of a voxel tall.
+/// Each face shows the atlas cell `tiles[side]` names, a `(column, row)`
+/// within an atlas of `atlas_size_in_tiles` cells (both at least 1), with
+/// the bit of margin upstream keeps from the neighbouring cells. The caller
+/// sets the model flags it cares about and runs [`bake_library`] on the
+/// library holding the result. Pass `[(0, 0); 6]` with `(1, 1)` and height
+/// `1.0` to map every face of a full cube onto a whole texture.
 pub fn make_cube_model(
     color: Color,
     tiles: &[(i32, i32); Side::COUNT],
     atlas_size_in_tiles: (i32, i32),
+    height: f32,
 ) -> BakedModel {
+    // As upstream, a shorter cube still culls its neighbors: the model's
+    // `culls_neighbors` setting decides, not the height.
     let mut cube = BakedModel {
         color,
         empty: false,
@@ -829,24 +833,55 @@ pub fn make_cube_model(
 
     let atlas_x = atlas_size_in_tiles.0.max(1) as f32;
     let atlas_y = atlas_size_in_tiles.1.max(1) as f32;
+    // Godot's texture coordinates start at the top left, and a tile reads
+    // right side up when its last rows come last along V.
+    const MARGIN: f32 = 0.001;
+    let margin = MARGIN;
+    let far_edge = 1.0 - MARGIN;
+    // How far down the tile the top edge of a shorter cube samples.
+    let side_top = far_edge + (margin - far_edge) * height;
     for side in 0..Side::COUNT {
-        let positions: Vec<Vector3f> = SIDE_CORNERS[side]
+        let mut positions: Vec<Vector3f> = SIDE_CORNERS[side]
             .iter()
             .map(|&corner| CORNER_POSITION[corner])
             .collect();
+        for position in &mut positions {
+            if position.y > 0.9 {
+                position.y = height;
+            }
+        }
+        let top_or_bottom = SIDE_NORMALS[side].y != 0;
         let (column, row) = tiles[side];
-        let (u0, v0) = (column as f32 / atlas_x, row as f32 / atlas_y);
-        let (u1, v1) = ((column + 1) as f32 / atlas_x, (row + 1) as f32 / atlas_y);
+        let corners = if top_or_bottom {
+            [
+                (margin, far_edge),
+                (far_edge, far_edge),
+                (far_edge, margin),
+                (margin, margin),
+            ]
+        } else {
+            [
+                (margin, far_edge),
+                (far_edge, far_edge),
+                (far_edge, side_top),
+                (margin, side_top),
+            ]
+        };
+        let uvs: Vec<Vector2f> = corners
+            .iter()
+            .map(|(u, v)| {
+                Vector2f::new(
+                    (f64::from(column) + f64::from(*u)) as f32 / atlas_x,
+                    (f64::from(row) + f64::from(*v)) as f32 / atlas_y,
+                )
+            })
+            .collect();
         cube.model.sides_surfaces[side][0] = SideSurface {
             positions,
-            uvs: vec![
-                Vector2f::new(u0, v0),
-                Vector2f::new(u1, v0),
-                Vector2f::new(u1, v1),
-                Vector2f::new(u0, v1),
-            ],
+            uvs,
             indices: SIDE_QUAD_TRIANGLES[side].to_vec(),
-            tangents: Vec::new(),
+            // One tangent per corner, along U across the face.
+            tangents: SIDE_TANGENTS[side].repeat(4),
         };
     }
     cube
@@ -864,7 +899,7 @@ pub fn solid_cube_library(colors: &[Color]) -> BakedLibrary {
     for color in colors {
         library
             .models
-            .push(make_cube_model(*color, &[(0, 0); Side::COUNT], (1, 1)));
+            .push(make_cube_model(*color, &[(0, 0); Side::COUNT], (1, 1), 1.0));
     }
     bake_library(&mut library);
     library
@@ -877,9 +912,12 @@ pub fn solid_cube_library(colors: &[Color]) -> BakedLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::cube_tables::{CORNER_POSITION, SIDE_CORNERS, SIDE_QUAD_TRIANGLES};
+    use crate::constants::cube_tables::{
+        CORNER_POSITION, SIDE_CORNERS, SIDE_QUAD_TRIANGLES, SIDE_TANGENTS,
+    };
     use crate::math::{Vector2f, Vector3f, Vector3i};
-    use crate::meshers::blocky::baked_library::{BakedLibrary, BakedModel, SideSurface};
+    use crate::meshers::blocky::baked_library::{Aabb, BakedLibrary, BakedModel, SideSurface};
+    use crate::meshers::blocky::rotate_model_ortho;
 
     /// Build a full unit-cube side surface for `side`: 4 corners + 2 triangles,
     /// winding per `SIDE_QUAD_TRIANGLES`.
@@ -941,24 +979,129 @@ mod tests {
         assert_eq!(out[0].indices.len(), 36);
     }
 
+    /// Whether a texture coordinate is `x` along U and `y` along V, within
+    /// what `f32` keeps of them.
+    fn uv_is(uv: Vector2f, x: f32, y: f32) -> bool {
+        (uv.x - x).abs() < 1e-5 && (uv.y - y).abs() < 1e-5
+    }
+
     #[test]
     fn cube_model_tiles_map_each_face_onto_its_atlas_cell() {
         let mut tiles = [(0, 0); Side::COUNT];
         tiles[Side::Top as usize] = (2, 3);
-        let cube = make_cube_model(Color::WHITE, &tiles, (4, 8));
+        let cube = make_cube_model(Color::WHITE, &tiles, (4, 8), 1.0);
         let top = &cube.model.sides_surfaces[Side::Top as usize][0];
-        assert_eq!(
-            top.uvs,
-            vec![
-                Vector2f::new(0.5, 0.375),
-                Vector2f::new(0.75, 0.375),
-                Vector2f::new(0.75, 0.5),
-                Vector2f::new(0.5, 0.5),
-            ]
-        );
+        // The cell of the tile, read right side up: its last row is the high
+        // end of V, and a margin keeps clear of the cells around.
+        assert!(uv_is(top.uvs[0], 0.50025, 0.499875));
+        assert!(uv_is(top.uvs[1], 0.74975, 0.499875));
+        assert!(uv_is(top.uvs[2], 0.74975, 0.375125));
+        assert!(uv_is(top.uvs[3], 0.50025, 0.375125));
         let left = &cube.model.sides_surfaces[Side::Left as usize][0];
-        assert_eq!(left.uvs[1], Vector2f::new(0.25, 0.0));
+        assert!(uv_is(left.uvs[0], 0.00025, 0.124875));
+        assert!(uv_is(left.uvs[3], 0.00025, 0.000125));
         assert!(cube.model.surfaces[0].collision_enabled);
+    }
+
+    #[test]
+    fn a_shorter_cube_lowers_its_top_and_side_tiles() {
+        let cube = make_cube_model(Color::WHITE, &[(0, 0); Side::COUNT], (1, 1), 0.5);
+        // Culling is the model's setting: a shorter cube still culls, until
+        // `culls_neighbors` is turned off.
+        assert!(cube.culls_neighbors);
+        let top = &cube.model.sides_surfaces[Side::Top as usize][0];
+        assert!(top.positions.iter().all(|p| (p.y - 0.5).abs() < 1e-6));
+        let bottom = &cube.model.sides_surfaces[Side::Bottom as usize][0];
+        assert!(bottom.positions.iter().all(|p| p.y == 0.0));
+        // The side faces reach half down the tile.
+        let front = &cube.model.sides_surfaces[Side::Front as usize][0];
+        assert!(uv_is(front.uvs[0], 0.001, 0.999));
+        assert!(uv_is(front.uvs[3], 0.001, 0.5));
+    }
+
+    #[test]
+    fn cube_faces_carry_the_tangent_along_u() {
+        let cube = make_cube_model(Color::WHITE, &[(0, 0); Side::COUNT], (1, 1), 1.0);
+        for side in 0..Side::COUNT {
+            let tangents = &cube.model.sides_surfaces[side][0].tangents;
+            assert_eq!(tangents.len(), 16, "four corners of four floats");
+            for corner in 0..4 {
+                assert_eq!(
+                    &tangents[corner * 4..corner * 4 + 4],
+                    &SIDE_TANGENTS[side][..]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_cube_carries_its_tiles_with_its_faces() {
+        use crate::math::constants::Axis;
+        use crate::math::ortho_basis::{get_index_from_ortho_basis, get_ortho_basis_from_index};
+        // A different tile on every face tells where each face ended up.
+        let tiles = [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)];
+        let cube = make_cube_model(Color::WHITE, &tiles, (8, 1), 1.0);
+        for (axis, clockwise) in [(Axis::X, false), (Axis::Y, true), (Axis::Z, true)] {
+            let mut basis = get_ortho_basis_from_index(0);
+            basis.rotate_90(axis, clockwise);
+            let index = get_index_from_ortho_basis(&basis).unwrap();
+            let mut turned = cube.clone();
+            rotate_model_ortho(&mut turned.model, index);
+
+            for side in 0..Side::COUNT {
+                let destination = (0..Side::COUNT)
+                    .find(|&candidate| basis.xform(SIDE_NORMALS[side]) == SIDE_NORMALS[candidate])
+                    .unwrap();
+                let from = &cube.model.sides_surfaces[side][0];
+                let to = &turned.model.sides_surfaces[destination][0];
+                assert_eq!(to.uvs, from.uvs, "the tile follows its face");
+                assert_eq!(to.indices, from.indices);
+                for corner in 0..4 {
+                    // The face keeps its own texture orientation: it turns with the geometry.
+                    let turned_tangent = basis.xform_f(Vector3f::new(
+                        from.tangents[corner * 4],
+                        from.tangents[corner * 4 + 1],
+                        from.tangents[corner * 4 + 2],
+                    ));
+                    assert_eq!(
+                        &to.tangents[corner * 4..corner * 4 + 4],
+                        &[turned_tangent.x, turned_tangent.y, turned_tangent.z, 1.0]
+                    );
+                    // Still a corner of the same voxel.
+                    let position = to.positions[corner];
+                    for coordinate in [position.x, position.y, position.z] {
+                        assert!((0.0..=1.0).contains(&coordinate), "{position:?}");
+                    }
+                }
+            }
+            assert_eq!(
+                turned
+                    .model
+                    .sides_surfaces
+                    .iter()
+                    .flatten()
+                    .map(|s| s.positions.len())
+                    .sum::<usize>(),
+                24
+            );
+        }
+    }
+
+    #[test]
+    fn a_turned_collision_box_stays_in_its_voxel() {
+        use crate::math::ortho_basis::ORTHO_BASES;
+        let half = Aabb::new(Vector3f::zero(), Vector3f::splat(0.5));
+        for basis in ORTHO_BASES {
+            let turned = half.rotated_around_voxel_center(&basis);
+            assert!((turned.max.x - turned.min.x - 0.5).abs() < 1e-6);
+            assert!((turned.max.y - turned.min.y - 0.5).abs() < 1e-6);
+            assert!((turned.max.z - turned.min.z - 0.5).abs() < 1e-6);
+            for corner in [turned.min, turned.max] {
+                for coordinate in [corner.x, corner.y, corner.z] {
+                    assert!((0.0..=1.0).contains(&coordinate), "{corner:?}");
+                }
+            }
+        }
     }
 
     #[test]

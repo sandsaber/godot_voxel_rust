@@ -4,6 +4,7 @@
 //! target runs on (with single-buffer and terrain accesses); `raycast` is the
 //! DDA voxel traversal.
 
+pub mod box_mover;
 pub mod floating_chunks;
 pub mod mesh_sdf;
 pub mod ops;
