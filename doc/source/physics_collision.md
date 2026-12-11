@@ -10,25 +10,30 @@
 
 ## Generating collision shapes
 
-Enable collision on the terrain, and every mesh block gets a trimesh collision
-shape as it is uploaded: internally each block's `MeshInstance3D` has Godot's
-built-in `create_trimesh_collision()` called on it, which spawns a
-`StaticBody3D` with a concave polygon shape per block.
+Collision is on by default on both terrains (`generate_collisions`, as
+upstream): every mesh block gets a trimesh collision shape when its mesh is
+uploaded, as a `StaticBody3D` child of the block's `MeshInstance3D`, with a
+concave polygon shape built from the same surface the block renders. A viewer
+only gets colliders around it when it asks for them with `requires_collisions`,
+which it does by default.
 
 ```gdscript
 var terrain := VoxelTerrain.new()
-terrain.set_generate_collision(true)      # before the terrain loads blocks
+terrain.generate_collisions = false           # a terrain seen, not walked on
 terrain.set_generator(VoxelGeneratorFlat.new())
 add_child(terrain)
 ```
 
 Notes:
 
-- The flag is read **when a block is uploaded**. Enable it before the terrain
-  starts loading (e.g. before `add_child`); blocks uploaded earlier get no
-  collision until they are re-meshed or reloaded.
-- Collision is generated from the same transvoxel mesh that is rendered, so it
-  matches the visible surface.
+- `collision_layer`, `collision_mask` and `collision_margin` go to every
+  collider, and a change reaches the colliders already built.
+- Turning collision off disables the colliders shown at once. Turning it back
+  on enables them again; a block meshed while it was off gets its collider
+  when it is next meshed.
+- `VoxelLodTerrain` gives colliders to every level by default.
+  `collision_lod_count` limits them to the first levels, from level 0, and the
+  change reaches the blocks already shown.
 - `get_generate_collision()` reports the current flag.
 
 ## Raycasting against terrain

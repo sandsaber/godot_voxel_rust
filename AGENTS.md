@@ -120,7 +120,7 @@ checkout build it first via the driver:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 11 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 12 checks
 # (api_test, runtime paging, smoke scene, runtime correctness,
 #  3-LOD variable LOD, blocky terrain, voxel tools, instancer streaming,
 #  instancer library, mesher API, modifiers)
@@ -135,7 +135,9 @@ SDF), `mesher_api.tscn` (mesher build/material/palette behavior and
 its items from a `VoxelInstanceLibrary`: mesh levels of detail, removals,
 edits under the instances, its debug draw and scene dump) and
 `modifiers.tscn` (sphere and mesh modifiers
-changing a `VoxelLodTerrain`). Requires `godot` (4.7+) on `PATH`.
+changing a `VoxelLodTerrain`) and `lod_terrain_api.tscn` (the look of a
+`VoxelLodTerrain`, collision by level, its region extent, debug draw and
+scene dump). Requires `godot` (4.7+) on `PATH`.
 
 ## Conventions
 

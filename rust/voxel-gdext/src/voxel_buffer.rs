@@ -9,10 +9,8 @@ use std::sync::Arc;
 use crate::resources3::MAX_MESH_LODS;
 use godot::classes::image::Format as ImageFormat;
 use godot::classes::multi_mesh::TransformFormat;
-use godot::classes::resource_saver::SaverFlags;
 use godot::classes::{
     BoxMesh, Image, Material, Mesh, MeshInstance3D, MultiMesh, MultiMeshInstance3D, Node, Node3D,
-    PackedScene, Resource, ResourceSaver,
 };
 use godot::prelude::*;
 use voxel_core::edition::voxel_tool::SdfRayHit;
@@ -2498,28 +2496,13 @@ impl VoxelInstancerGD {
             return;
         }
         let root = self.dump_nodes();
-        let mut packed = PackedScene::new_gd();
-        let pack_error = packed.pack(&root);
-        if pack_error.ord() != 0 {
-            godot_error!(
-                "VoxelInstancer.debug_dump_as_scene: the scene could not be packed (error {})",
-                pack_error.ord()
-            );
-            root.free();
-            return;
-        }
-        let save_error = ResourceSaver::singleton()
-            .save_ex(&packed.upcast::<Resource>())
-            .path(&fpath)
-            .flags(SaverFlags::BUNDLE_RESOURCES)
-            .done();
-        if save_error.ord() != 0 {
+        let error = crate::debug_draw::save_scene_tree(root.upcast::<Node>(), &fpath);
+        if error.ord() != 0 {
             godot_error!(
                 "VoxelInstancer.debug_dump_as_scene: the scene could not be saved (error {})",
-                save_error.ord()
+                error.ord()
             );
         }
-        root.free();
     }
 
     /// Remove every instance whose origin is inside the sphere. `center` is
@@ -3184,8 +3167,9 @@ impl VoxelInstancerGD {
     }
 
     /// The instances of the node as a tree of nodes, for
-    /// `debug_dump_as_scene`. The nodes belong to the caller.
-    fn dump_nodes(&self) -> Gd<Node3D> {
+    /// `debug_dump_as_scene` and the dump of a parent terrain. The nodes
+    /// belong to the caller.
+    pub(crate) fn dump_nodes(&self) -> Gd<Node3D> {
         let mut root = Node3D::new_alloc();
         root.set_name("VoxelInstancerRoot");
         root.set_transform(self.base().get_transform());
@@ -3227,14 +3211,6 @@ impl VoxelInstancerGD {
                 root.add_child(&layer);
             } else {
                 layer.free();
-            }
-        }
-        // A scene saves the root's descendants, and only those it owns.
-        for child in root.get_children().iter_shared() {
-            let mut child = child.clone();
-            child.set_owner(&root.clone().upcast::<Node>());
-            for mut grandchild in child.get_children().iter_shared() {
-                grandchild.set_owner(&root.clone().upcast::<Node>());
             }
         }
         root
@@ -3984,7 +3960,11 @@ impl VoxelNodeGD {
     /// yet build the snapshot tree, so `None` is returned.
     #[func]
     fn convert_to_nodes(&self, _flags: i32) -> Option<Gd<godot::classes::Node3D>> {
-        // TODO(port): assemble the snapshot node tree from live terrain data.
+        // As upstream: the base node holds no meshes to convert. The terrains
+        // have the method of their own.
+        godot_error!(
+            "VoxelNode.convert_to_nodes: not implemented here, use VoxelTerrain.convert_to_nodes or VoxelLodTerrain.convert_to_nodes"
+        );
         None
     }
 

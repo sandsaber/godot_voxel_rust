@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 23,
-  "partial": 40,
+  "complete": 24,
+  "partial": 39,
   "deferred": 10
  },
  "classes": [
@@ -293,12 +293,14 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelDataBlockEnterInfo",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "What `_on_data_block_entered` receives: the position and LOD of the block, whether its voxels were edited, the voxels, and the network peer of the viewer that asked for the notification (0 when the terrain asks for every block). A block a generator filled does not count as edited.",
    "source_paths": [
     "upstream:doc/classes/VoxelDataBlockEnterInfo.xml",
     "rust/voxel-gdext/src/resources.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_viewer_notification_checks"
+   ]
   },
   {
    "name": "VoxelEngine",
@@ -604,7 +606,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelLodTerrain",
-   "evidence": "Registered and now a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner, consumes mesh lifecycle and RenderTopologyChanged events (u_transition_mask), uploads ArrayMeshes, and can emit regular-only collision surfaces when generate_collisions is on. Debug-draw flags rebuild a wireframe overlay (clipbox leaves, volume bounds, viewer clipboxes, edited/metadata boxes). 3-LOD paging is exercised by variable_lod_3. GPU/normalmap inspector fields remain stored stubs. Modifiers: child VoxelModifierSphere and VoxelModifierMesh nodes are applied to the blocks the terrain generates, and the loaded blocks they cover are regenerated when they change (modifiers smoke scene).",
+   "evidence": "Registered and a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner (clipbox streaming), consumes mesh lifecycle and RenderTopologyChanged events (u_transition_mask), uploads ArrayMeshes, and emits regular-only collision surfaces. `generate_collisions` is on by default and `collision_lod_count` picks the levels that get colliders, applied to the blocks already shown. The look upstream `VoxelNode` gives it (`render_layers_mask`, `gi_mode`, `cast_shadow`) reaches every mesh block. `get_data_block_region_extent` is the reach of the finest blocks around a viewer. The debug draw is a line overlay rebuilt from what the terrain holds, by its flags: resident blocks as octree nodes, volume bounds, the clipbox of each viewer per level, edited blocks, voxels with metadata, and loaded or active blocks in the colours upstream gives their uses. `convert_to_nodes` builds the terrain as plain nodes under its `NODE_CONVERSION_INCLUDE_*` flags, and `debug_dump_as_scene` saves them as a scene. `debug_print_sdf_top_down` slices the signed distance per level. Stored, not honored: `debug_draw_mesh_updates`, `debug_draw_edit_boxes`, `debug_draw_modifier_bounds`, `debug_draw_shadow_occluders`, `lod_fade_duration`, `collision_update_delay`, `cache_generated_blocks`, `full_load_mode_enabled`, `threaded_update_enabled`, `streaming_system` (the clipbox system is the only one ported), `process_callback` (it always processes on idle), the `normalmap_*` properties. `use_gpu_generation` is refused with an error. Modifiers: child VoxelModifierSphere and VoxelModifierMesh nodes are applied to the blocks the terrain generates, and the loaded blocks they cover are regenerated when they change (modifiers smoke scene).",
    "source_paths": [
     "upstream:doc/classes/VoxelLodTerrain.xml",
     "rust/voxel-gdext/src/resources2.rs",
@@ -615,7 +617,8 @@
     "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_process",
     "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[variable_lod_3] building 3-LOD VoxelLodTerrain",
     "rust/voxel-gdext/smoke_test/modifiers.gd#sphere_modifiers",
-    "rust/voxel-gdext/smoke_test/modifiers.gd#large_modifier_spreads_over_frames"
+    "rust/voxel-gdext/smoke_test/modifiers.gd#large_modifier_spreads_over_frames",
+    "rust/voxel-gdext/smoke_test/lod_terrain_api.gd#_ready"
    ]
   },
   {
@@ -749,7 +752,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelNode",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Registered as the base upstream gives its terrain nodes, with its methods and properties. gdext classes cannot inherit each other, so `VoxelTerrain` and `VoxelLodTerrain` are its siblings and each carries these members itself, where they work: generator, mesher, stream, `render_layers_mask`, `gi_mode` and `cast_shadow`. On a `VoxelNode` of its own they are kept only, `format` included.",
    "source_paths": [
     "upstream:doc/classes/VoxelNode.xml",
     "rust/voxel-gdext/src/voxel_buffer.rs"
@@ -801,12 +804,15 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelStreamMemory",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Keeps blocks in memory by position and LOD, across instances sharing it. `artificial_save_latency_usec` makes every save take that long, to fake a slow drive (voxel-core `SaveLatencyStream`); loads and the rest go straight through. Inherited from upstream `VoxelStream`, `save_generator_output` and `compression_mode` are registered but not honored by this stream.",
    "source_paths": [
     "upstream:doc/classes/VoxelStreamMemory.xml",
     "rust/voxel-gdext/src/streams.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_stream_block_checks",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_node_checks"
+   ]
   },
   {
    "name": "VoxelStreamRegionFiles",
@@ -850,14 +856,17 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelTerrain",
-   "evidence": "Fixed-LOD paging, rendering, editing, remeshing and persistence are exercised. The four canonical signals (block_loaded, block_unloaded, mesh_block_entered, mesh_block_exited) are declared and emitted on lifecycle events. Most pinned methods, properties and the four DEBUG_DRAW constants remain unimplemented.",
+   "evidence": "Fixed-LOD paging, rendering, editing, remeshing and persistence are exercised, and the four canonical signals are emitted on lifecycle events. Every pinned method and property is registered under the names upstream binds. `generate_collisions` is on by default, as upstream: a block gets its collider when it is meshed, with `collision_layer`, `collision_mask` and `collision_margin`, and colliders turn off when the setting does. The look upstream `VoxelNode` gives the terrain (`render_layers_mask`, `gi_mode`, `cast_shadow`), which it cannot inherit here, reaches every mesh block as it is created and again when changed. The debug draw (`debug_draw_enabled`, `debug_draw_volume_bounds`, `debug_draw_visual_and_collision_blocks`, `debug_draw_voxel_metadata`) is a line overlay over the blocks that have a mesh or a collider, the bounds of the volume and each voxel with metadata; off takes it away. Viewers: `get_viewer_network_peer_ids_in_area` tells which network peers watch an area; `_on_area_edited` reports edited areas when `area_edit_notification_enabled`; `_on_data_block_entered` reports each block the terrain loads when `block_enter_notification_enabled`, and otherwise only to viewers asking for `requires_data_block_notifications`, with their `network_peer_id`. Only blocks a stream loaded are edited: the output of a generator is not, as upstream. `set_mesh_block_size` keeps the data block size, 16. Stored only: `debug_draw_shadow_occluders`, since no shadow occluders are generated. Deferred and refused with an error: `use_gpu_generation` (GPU path).",
    "source_paths": [
     "upstream:doc/classes/VoxelTerrain.xml",
     "rust/voxel-gdext/src/terrain.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/runtime_process.gd#_process",
-    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run"
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_lifecycle_checks",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_terrain_api_checks",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_node_checks",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_viewer_notification_checks"
    ]
   },
   {
@@ -954,16 +963,19 @@
   },
   {
    "name": "VoxelViewer",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelViewer",
-   "evidence": "The viewer drives fixed-LOD paging in smoke tests, but the pinned canonical API surface is incomplete.",
+   "evidence": "The viewer drives paging in the terrains: `view_distance` (within the terrain's maximum) and `view_distance_vertical_ratio` set the box it loads, `requires_visuals` and `requires_collisions` what it asks for there. `network_peer_id` is the peer it stands for, told by `VoxelTerrain.get_viewer_network_peer_ids_in_area`, and a viewer with `requires_data_block_notifications` is told of each data block entering its reach, with that peer. In the editor a viewer streams the terrain only with `enabled_in_editor`, as upstream; smoke scenes do not run in the editor, so that rule is covered by a unit test of its own.",
    "source_paths": [
     "upstream:doc/classes/VoxelViewer.xml",
     "rust/voxel-gdext/src/terrain.rs"
    ],
    "behavioral_tests": [
-    "rust/voxel-gdext/smoke_test/runtime_process.gd#_ready"
+    "rust/voxel-gdext/smoke_test/runtime_process.gd#_ready",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_collision_only_checks",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_node_checks",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_viewer_notification_checks"
    ]
   },
   {

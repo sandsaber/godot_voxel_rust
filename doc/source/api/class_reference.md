@@ -100,72 +100,143 @@ Compressed voxel data envelope (None / LZ4 big-endian / LZ4), as used by region 
 
 Inherits: `Node3D`
 
-Base Node3D for voxel volume nodes, holding shared streaming/view-distance properties.
-
-*Stub: not equivalent to the upstream C++ class.* API-parity placeholder; the real terrain node is `VoxelTerrain`.
+The base upstream gives its terrain nodes. gdext classes cannot inherit each other, so `VoxelTerrain` and `VoxelLodTerrain` are registered as its siblings, each carrying these members itself, and there they work. A `VoxelNode` of its own holds no voxels: it keeps its properties, `get_voxel_tool` answers `null`, and `convert_to_nodes` answers `null` with an error, as upstream does.
 
 **Properties**
 
-- `auto_load: bool`
-- `max_view_distance: i64`
+- `generator: Resource`, `mesher: Resource`, `stream: Resource`, `format: VoxelFormat`
+- `render_layers_mask: int` (default 1), `gi_mode: int` (a `GeometryInstance3D.GIMode`, disabled by default), `cast_shadow: int` (a `ShadowCastingSetting`, on by default): the look of the meshes. Their accessors are `get_render_layers_mask`/`set_render_layers_mask`, `get_gi_mode`/`set_gi_mode` and `get_shadow_casting`/`set_shadow_casting`.
+- `auto_load: bool`, `max_view_distance: int`
 
 **Methods**
 
-- `is_streaming() -> bool`
-- `get_view_distance_blocks() -> i64`
+- `get_voxel_tool() -> VoxelTool`: `null` here
+- `save_modified_blocks() -> VoxelSaveCompletionTracker`: complete at once, there is nothing to save
+- `convert_to_nodes(flags) -> Node3D`: `null` here. The terrains build the nodes.
+- `is_streaming() -> bool`, `get_view_distance_blocks() -> int`
+
+**Constants**
+
+- `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`: what `convert_to_nodes` brings beyond the shown blocks. The terrains bind them too.
 
 ### VoxelTerrain
 
 Inherits: `Node3D`
 
-The voxel terrain node: wraps the engine-agnostic paging orchestrator that loads data blocks, meshes them with the configured mesher (transvoxel by default), and manages LOD and view/unview based on paired `VoxelViewer` positions.
+The terrain of one level of detail. Around each `VoxelViewer` child it loads data blocks of 16³ voxels, meshes them with its mesher (transvoxel by default), and shows one `MeshInstance3D` per mesh block, with a `StaticBody3D` for its collider. In the editor a viewer makes it stream only with `enabled_in_editor`.
 
 **Properties**
 
-- `stream: Resource` — must be `VoxelStreamMemory` or `VoxelStreamRegionFiles`
-- `generator: Resource` — `VoxelGeneratorWaves`, `VoxelGeneratorFlat`, `VoxelGeneratorNoise`, `VoxelGeneratorHeightmap`, `VoxelGeneratorImage` or `VoxelGeneratorGraph` (getter returns `Variant`)
-- `mesher: Resource` — `VoxelMesherTransvoxel` (default), `VoxelMesherCubes` or `VoxelMesherBlocky`; set before `_ready` (getter returns `Variant`)
-- `lod_count: i32` — 1 = single-LOD, 2+ = multi-LOD; set before `_ready`
+- `generator: Resource`, `mesher: Resource`, `stream: Resource`
+- `bounds: AABB`: the volume it streams within
+- `max_view_distance: int`: the limit of its viewers
+- `lod_count: int`: 1
+- `mesh_block_size: int`: 16. `set_mesh_block_size` keeps it: this port meshes blocks of the data block size, where upstream also takes 32.
 - `material_override: Material`
-- `generate_collision: bool`
+- `generate_collisions: bool`: on by default. `collision_layer`, `collision_mask` and `collision_margin` go to every collider.
+- `render_layers_mask: int`, `gi_mode: int`, `cast_shadow: int`: the look of every mesh block, as it is created and when changed.
+- `automatic_loading_enabled: bool`
+- `area_edit_notification_enabled: bool`, `block_enter_notification_enabled: bool`: see the virtual methods
+- `debug_draw_enabled`, `debug_draw_volume_bounds`, `debug_draw_visual_and_collision_blocks`, `debug_draw_voxel_metadata`: the debug draw, below
+- `debug_draw_shadow_occluders`: kept, not honored, as no shadow occluders are generated
+- `use_gpu_generation`: refused with an error, the GPU path being deferred
+
+**Debug draw**
+
+With `debug_draw_enabled` (or `debug_set_draw_enabled`), a child `__voxel_debug_draw` draws lines, and turning it off takes them away. Each flag adds its boxes, with `debug_set_draw_flag(flag, enabled)` and `debug_get_draw_flag(flag)`: the bounds of the volume, one box per block that has a mesh or a collider (yellow when it has both, green for the mesh alone, red for the collider alone, black for a block loaded with neither), and one unit box per voxel that has metadata.
 
 **Methods**
 
-- `get_mesh_block_count() -> i32`
-- `get_version() -> GString`
-- `get_statistics() -> Variant` — returns a `VoxelTerrainStats` (or `null` before `_ready`)
-- `set_voxel_sdf(world_x: i32, world_y: i32, world_z: i32, value: f32) -> bool`
-- `get_voxel_sdf(world_x: i32, world_y: i32, world_z: i32) -> f32`
-- `get_bounds() -> PackedInt32Array` — `[min_x, min_y, min_z, size_x, size_y, size_z]`
-- `raycast(origin_x: f64, origin_y: f64, origin_z: f64, dir_x: f64, dir_y: f64, dir_z: f64, max_distance: f64) -> PackedFloat32Array` — returns `[x, y, z, hit]` with `hit` = 1.0 on hit
+- `get_voxel_tool() -> VoxelToolTerrain`
+- `get_statistics() -> Dictionary`: the upstream keys, among them `updated_blocks`, `blocks_loaded`, `blocks_unloaded`, `meshes_built`, `meshes_dropped`
+- `get_mesh_block_count() -> int`, `get_mesh_block_locations() -> PackedInt32Array` (`[x, y, z, lod]` per block), `get_mesh_revision() -> int`
+- `get_data_block_size() -> int`, `voxel_to_data_block(voxel_pos) -> Vector3i`, `data_block_to_voxel(block_pos) -> Vector3i`
+- `has_data_block(block_position) -> bool`, `try_set_block_data(position, voxels) -> bool`
+- `is_area_meshed(area_in_voxels) -> bool`: whether meshing went through every block of the area. An empty area counts as meshed.
+- `save_block(position)`, `save_modified_blocks() -> VoxelSaveCompletionTracker`, `flush_pending_saves() -> bool`
+- `get_viewer_network_peer_ids_in_area(area_origin, area_size) -> PackedInt32Array`: the `network_peer_id` of each viewer whose reach meets the area, in the terrain's voxel space
+- `convert_to_nodes(flags) -> Node3D`: the terrain as plain nodes, not in any tree. A `Node3D` with the name and transform of the terrain holds a `MeshInstance3D` per shown block, named `Block_{x}_{y}_{z}`, with the look of the terrain. The `NODE_CONVERSION_INCLUDE_*` flags bring the hidden blocks, the material, and what a child `VoxelInstancer` shows.
+- `set_voxel_sdf(world_x, world_y, world_z, value) -> bool`, `get_voxel_sdf(world_x, world_y, world_z) -> float`
+- `raycast(origin_x, origin_y, origin_z, dir_x, dir_y, dir_z, max_distance) -> PackedFloat32Array`: `[x, y, z, hit]` in the terrain's voxel space, with `hit` 1.0 on a hit
+- `get_bounds() -> AABB`, `set_bounds(bounds)`
+- `_on_area_edited(area_origin, area_size)`, `_on_data_block_entered(info: VoxelDataBlockEnterInfo)`: virtual. The first runs for each edit when `area_edit_notification_enabled`. The second runs for each data block the terrain loads when `block_enter_notification_enabled`, and otherwise for each block entering the reach of a viewer with `requires_data_block_notifications`.
+
+**Signals**
+
+- `block_loaded(position: Vector3i)`, `block_unloaded(position: Vector3i)`, `mesh_block_entered(position: Vector3i)`, `mesh_block_exited(position: Vector3i)`
+
+**Constants**
+
+- `DEBUG_DRAW_VOLUME_BOUNDS = 0`, `DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS = 1`, `DEBUG_DRAW_VOXEL_METADATA = 2`, `DEBUG_DRAW_FLAGS_COUNT = 3`
+- `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`
 
 ### VoxelLodTerrain
 
 Inherits: `Node3D`
 
-Multi-LOD terrain node; exposes LOD level configuration and the LOD octree's subdivision behavior.
-
-*Stub: not equivalent to the upstream C++ class.* Despite the doc-level claims, the binding holds no terrain core (no stream, generator, meshing or paging); only the LOD octree is functional.
+The terrain of several levels of detail: `lod_count` of them, each twice as coarse as the one before, out to `lod_distance` voxels of the last level around each `VoxelViewer` child. Blocks of a level cover 16³ voxels of that level. It meshes with transvoxel by default and shows one `MeshInstance3D` per mesh block, with a `StaticBody3D` for its collider.
 
 **Properties**
 
-- `lod_count: i32`
-- `lod_distance: f32`
+- `generator: Resource`, `mesher: Resource`, `stream: Resource`, `material: Material`
+- `lod_count: int`, `lod_distance: float`, `secondary_lod_distance: float`, `view_distance: int`, `voxel_bounds: AABB`
+- `mesh_block_size: int`: 16
+- `generate_collisions: bool`: on by default. `collision_lod_count: int` picks the levels that get colliders, from level 0: 0 for all of them, and a change reaches the blocks shown. `collision_layer`, `collision_mask`, `collision_margin` go to every collider.
+- `render_layers_mask: int`, `gi_mode: int`, `cast_shadow: int`: the look of every mesh block.
+- `debug_draw_enabled` and the `debug_draw_*` flags, below.
+- Kept, not honored: `debug_draw_mesh_updates`, `debug_draw_edit_boxes`, `debug_draw_modifier_bounds`, `debug_draw_shadow_occluders`, `lod_fade_duration`, `collision_update_delay`, `cache_generated_blocks`, `full_load_mode_enabled`, `threaded_update_enabled`, `streaming_system` (the clipbox system is the only one ported), `process_callback` (it always processes on idle), the `normalmap_*` properties. `use_gpu_generation` is refused with an error.
+
+**Debug draw**
+
+With `debug_draw_enabled` (or `debug_set_draw_enabled`), a child `__voxel_debug_draw` draws lines, and turning it off takes them away. Each flag adds its boxes, with `debug_set_draw_flag(flag, enabled)` and `debug_get_draw_flag(flag)`: the resident blocks as octree nodes, the bounds of the volume, one box per level of detail around each viewer, one box per edited block, one unit box per voxel with metadata, and one box per block by what it does, loaded or active. Blocks are yellow when they show a mesh and a collider, green for the mesh alone, red for the collider alone, black when loaded for neither. At most 4096 boxes are drawn.
 
 **Methods**
 
-- `subdivide_and_count_leaves() -> i32`
-- `get_octree_node_count() -> i32`
+- `get_voxel_tool() -> VoxelToolLodTerrain`
+- `get_statistics() -> Dictionary`, `get_mesh_block_count() -> int`, `get_mesh_block_locations() -> PackedInt32Array` (`[x, y, z, lod]` per block)
+- `get_data_block_size() -> int`, `get_data_block_region_extent() -> int`: how far in data blocks, on each side of a viewer, the finest blocks may load
+- `is_area_meshed(area_in_voxels, lod_index) -> bool`, `voxel_to_data_block_position(voxel_position, lod_index) -> Vector3i`, `voxel_to_mesh_block_position(voxel_position, lod_index) -> Vector3i`
+- `save_modified_blocks() -> VoxelSaveCompletionTracker`, `flush_pending_saves() -> bool`
+- `convert_to_nodes(flags) -> Node3D`: as `VoxelTerrain.convert_to_nodes` builds them, with a child `LOD{i}` per level and blocks named `Block_{x}_{y}_{z}_LOD{i}`
+- `debug_dump_as_scene(path, include_instancer) -> int`: saves every block of every level, shown or not, as a scene at `path`. `OK` when saved, an `Error` otherwise.
+- `debug_get_data_block_count() -> int`, `debug_get_data_block_info(block_pos, lod) -> Dictionary` (`loading_state`)
+- `debug_get_mesh_block_count() -> int`, `debug_get_mesh_block_info(block_pos, lod) -> Dictionary` (`loaded`, `meshed`, `visible`, `visual_active`, `collision_active`, `mesh_state`, `transition_mask`, `recomputed_transition_mask`)
+- `debug_get_octrees_detailed() -> Array`: `{ "position": Vector3i, "lod": int, "size": int, "visual_active": bool, "collision_active": bool }` per octree node. `get_octree_node_count() -> int`
+- `debug_print_sdf_top_down(center, extents) -> Array`: one LA8 image per level, a slice of the signed distance through `center`, `extents.x` by `extents.z` voxels around it, at most 64 per side. Transparent where the block is not loaded.
+- `debug_raycast_mesh_block(origin, dir) -> Array`: `{ "position": Vector3i, "lod": int }` per meshed block the world-space ray meets first at its level
+
+**Signals**
+
+- `block_loaded(position: Vector3i)`, `block_unloaded(position: Vector3i)`, `mesh_block_entered(position: Vector3i)`, `mesh_block_exited(position: Vector3i)`
+
+**Constants**
+
+- `DEBUG_DRAW_OCTREE_NODES = 0`, `DEBUG_DRAW_OCTREE_BOUNDS = 1`, `DEBUG_DRAW_MESH_UPDATES = 2`, `DEBUG_DRAW_EDIT_BOXES = 3`, `DEBUG_DRAW_VOLUME_BOUNDS = 4`, `DEBUG_DRAW_EDITED_BLOCKS = 5`, `DEBUG_DRAW_MODIFIER_BOUNDS = 6`, `DEBUG_DRAW_ACTIVE_MESH_BLOCKS = 7`, `DEBUG_DRAW_VIEWER_CLIPBOXES = 8`, `DEBUG_DRAW_LOADED_VISUAL_AND_COLLISION_BLOCKS = 9`, `DEBUG_DRAW_ACTIVE_VISUAL_AND_COLLISION_BLOCKS = 10`, `DEBUG_DRAW_VOXEL_METADATA = 11`, `DEBUG_DRAW_FLAGS_COUNT = 12`
+- `PROCESS_CALLBACK_IDLE = 0`, `PROCESS_CALLBACK_PHYSICS = 1`, `PROCESS_CALLBACK_DISABLED = 2`
+- `STREAMING_SYSTEM_LEGACY_OCTREE = 0`, `STREAMING_SYSTEM_CLIPBOX = 1`
+- `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`
 
 ### VoxelViewer
 
 Inherits: `Node3D`
 
-Marks a viewer position for the terrain paging system; add as a child of (or sibling to) a `VoxelTerrain`.
+Makes the terrain it is a child of load around it: `view_distance` voxels on each side, within the terrain's maximum, `view_distance_vertical_ratio` times that upwards and downwards, and only what it asks for with `requires_visuals` and `requires_collisions`. `network_peer_id` is the network peer it stands for, 0 when it is not networked, told by `VoxelTerrain.get_viewer_network_peer_ids_in_area`. With `requires_data_block_notifications`, the terrain's `_on_data_block_entered` runs for each block entering its reach, with that peer. In the editor it streams the terrain only with `enabled_in_editor`.
 
 **Properties**
 
-- `view_distance: i64` — view distance in voxels (horizontal and vertical)
+- `view_distance: int` (default 128), `view_distance_vertical_ratio: float` (default 1.0)
+- `requires_visuals: bool` (default true), `requires_collisions: bool` (default true), `requires_data_block_notifications: bool` (default false)
+- `network_peer_id: int` (default 0), `enabled_in_editor: bool` (default false)
+
+**Methods**
+
+- `get_view_distance() -> int`, `set_view_distance(distance)`
+- `get_view_distance_vertical_ratio() -> float`, `set_view_distance_vertical_ratio(ratio)`
+- `is_requiring_visuals() -> bool`, `set_requires_visuals(enabled)`
+- `is_requiring_collisions() -> bool`, `set_requires_collisions(enabled)`
+- `is_requiring_data_block_notifications() -> bool`, `set_requires_data_block_notifications(enabled)`
+- `get_network_peer_id() -> int`, `set_network_peer_id(id)`
+- `is_enabled_in_editor() -> bool`, `set_enabled_in_editor(enabled)`
 
 ### VoxelTerrainStats
 
@@ -184,20 +255,14 @@ Cumulative terrain statistics snapshot emitted by `VoxelTerrain` for debug displ
 
 Inherits: `RefCounted`
 
-Information about a data block entering the resident set, as part of terrain lifecycle events.
-
-**Properties**
-
-- `block_x: i32`
-- `block_y: i32`
-- `block_z: i32`
-- `lod: i32`
-- `original_position: bool`
+What `_on_data_block_entered` receives when a data block enters the area of a `VoxelViewer` or the terrain loads it: the block, its level, whether its voxels were edited, the voxels, and the network peer of the viewer that asked for the notification, 0 when the terrain asks for every block. A block a generator filled does not count as edited.
 
 **Methods**
 
-- `is_at_origin() -> bool`
-- `get_lod_level() -> i32`
+- `get_position() -> Vector3i`, `get_lod_index() -> int`
+- `are_voxels_edited() -> bool`
+- `get_voxels() -> VoxelBuffer`
+- `get_network_peer_id() -> int`
 
 ### VoxelSaveCompletionTracker
 
@@ -450,24 +515,38 @@ A reusable function within the voxel graph editor; compiles a sub-graph and samp
 
 Inherits: `Resource`
 
-Abstract base resource for voxel streams (subclasses: Memory, RegionFiles).
+The base upstream gives its streams, with the methods and properties they answer. gdext classes cannot inherit each other, so `VoxelStreamMemory` and `VoxelStreamRegionFiles` are registered as its siblings and carry them themselves. A `VoxelStream` of its own holds no blocks: loading answers `RESULT_BLOCK_NOT_FOUND`, and saving does nothing.
 
-*Stub: not equivalent to the upstream C++ class.* Marker base with a single category getter; no load/save API.
+**Properties**
+
+- `compression_mode: int`, `save_generator_output: bool`
 
 **Methods**
 
-- `get_category() -> GString`
+- `load_voxel_block(out_buffer, block_position, lod_index) -> int`: one of the `RESULT_*` constants
+- `save_voxel_block(buffer, block_position, lod_index)`
+- `get_used_channels_mask() -> int`, `get_block_size() -> Vector3`, `get_category() -> String`, `flush()`
+
+**Constants**
+
+- `RESULT_ERROR = 0`, `RESULT_BLOCK_NOT_FOUND = 1`, `RESULT_BLOCK_FOUND = 2`
 
 ### VoxelStreamMemory
 
 Inherits: `Resource`
 
-A stream that keeps voxel blocks in memory (no disk persistence).
+A stream that keeps voxel blocks in memory, by position and level. `artificial_save_latency_usec` makes every save take that long, to fake a slow drive. `compression_mode` and `save_generator_output` are registered, as upstream inherits them, but this stream does not honor them.
+
+**Properties**
+
+- `artificial_save_latency_usec: int` (default 0)
+- `compression_mode: int`, `save_generator_output: bool`
 
 **Methods**
 
-- `get_block_count() -> i32`
-- `clear()`
+- `get_block_count() -> int`, `clear()`
+- `get_artificial_save_latency_usec() -> int`, `set_artificial_save_latency_usec(latency_usec)`
+- `load_voxel_block(out_buffer, block_position, lod_index) -> int`, `save_voxel_block(buffer, block_position, lod_index)`, `flush()`
 
 ### VoxelStreamRegionFiles
 
@@ -896,10 +975,10 @@ levels of detail. Everything of `VoxelInstanceLibraryItem`, and:
 **Methods**
 
 - `get_mesh(mesh_lod_index: int) -> Mesh`, `set_mesh(mesh, mesh_lod_index)`
-- `get_mesh_lod0() -> Mesh` … `get_mesh_lod3() -> Mesh`, and `set_mesh_lod0(mesh)` … `set_mesh_lod3(mesh)`
+- `_get_mesh_lod0() -> Mesh` … `_get_mesh_lod3() -> Mesh`, and `_set_mesh_lod0(mesh)` … `_set_mesh_lod3(mesh)`: the accessors of `mesh`, `mesh_lod1`…, under the names upstream binds
 - `get_mesh_lod_distance_ratio(mesh_lod_index: int) -> f32`, `set_mesh_lod_distance_ratio(mesh_lod_index, ratio)`
-- `get_mesh_lod0_distance_ratio() -> f32` … and `set_mesh_lod0_distance_ratio(ratio)` …
-- `get_mesh_lod_distance_ratios() -> PackedFloat32Array`, `set_mesh_lod_distance_ratios(ratios)`
+- `_get_mesh_lod0_distance_ratio() -> f32` … and `_set_mesh_lod0_distance_ratio(ratio)` …
+- `_get_mesh_lod_distance_ratios() -> PackedFloat32Array`, `_set_mesh_lod_distance_ratios(ratios)`
 - `get_material_override() -> Material`, `set_material_override(material)`
 - `get_render_layer() -> int`, `set_render_layer(render_layer)`
 - `get_cast_shadows_setting() -> int`, `set_cast_shadows_setting(mode)`

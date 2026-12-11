@@ -10,7 +10,8 @@ const COMPRESSION_MODE_LZ4: i32 = 2;
 
 use voxel_core::streams::compressed_data::Compression;
 use voxel_core::streams::{
-    LoadResult, MemoryStream, RegionFilesStream, VoxelLoadQuery, VoxelSaveQuery, VoxelStream,
+    LoadResult, MemoryStream, RegionFilesStream, SaveLatencyStream, VoxelLoadQuery, VoxelSaveQuery,
+    VoxelStream,
 };
 
 fn compression_from_mode(mode: i32) -> Compression {
@@ -128,9 +129,22 @@ fn replace_region_directory(
     Ok(())
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct MemoryStreamHandle {
     stream: Arc<MemoryStream>,
+    /// What terrains page through: the same stream, saving as slowly as the
+    /// resource asks.
+    paged: Arc<SaveLatencyStream<MemoryStream>>,
+}
+
+impl Default for MemoryStreamHandle {
+    fn default() -> Self {
+        let stream = Arc::new(MemoryStream::new());
+        Self {
+            paged: Arc::new(SaveLatencyStream::new(stream.clone())),
+            stream,
+        }
+    }
 }
 
 impl MemoryStreamHandle {
@@ -140,7 +154,11 @@ impl MemoryStreamHandle {
     }
 
     pub(crate) fn core_stream(&self) -> Arc<dyn VoxelStream> {
-        self.stream.clone()
+        self.paged.clone()
+    }
+
+    fn set_save_latency_usec(&self, usec: u32) {
+        self.paged.set_latency_usec(usec);
     }
 
     fn block_count(&self) -> usize {
@@ -293,7 +311,9 @@ impl VoxelStreamMemory {
 
     #[func]
     fn set_artificial_save_latency_usec(&mut self, latency_usec: i32) {
-        self.artificial_save_latency_usec_value = latency_usec;
+        self.artificial_save_latency_usec_value = latency_usec.max(0);
+        self.handle
+            .set_save_latency_usec(latency_usec.max(0) as u32);
     }
 }
 

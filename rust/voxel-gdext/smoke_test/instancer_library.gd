@@ -423,7 +423,7 @@ func _check_template_and_callback() -> void:
 			and template_item.get_mesh(3) == null,
 		"the scene property takes the meshes of a template by their names")
 	_ok(
-		template_item.get_mesh_lod1() == template_item.get_mesh(1)
+		template_item._get_mesh_lod1() == template_item.get_mesh(1)
 			and template_item.get_scene() == template_scene,
 		"the item keeps its scene and its levels side by side")
 

@@ -1027,6 +1027,218 @@ func _run_collision_only_checks() -> void:
 	_ok(await _queue_free_and_wait(terrain), "collision-only terrain fully frees")
 
 
+## The look upstream `VoxelNode` gives a terrain reaches its meshes, the debug
+## draw follows its flags, viewers tell their network peers, and the memory
+## stream can fake a slow save.
+func _run_node_checks() -> void:
+	print("=== runtime correctness: node look, debug draw, peers, save latency ===")
+	var terrain := ClassDB.instantiate("VoxelTerrain") as Node3D
+	var generator := ClassDB.instantiate("VoxelGeneratorWaves") as Resource
+	var viewer := ClassDB.instantiate("VoxelViewer") as Node3D
+	if terrain == null or generator == null or viewer == null:
+		_ok(false, "node look terrain dependencies exist")
+		return
+	terrain.set_generator(generator)
+	_ok(
+		bool(terrain.get_generate_collisions()),
+		"a terrain generates colliders by default, as upstream does")
+	terrain.render_layers_mask = 5
+	terrain.gi_mode = 2
+	terrain.cast_shadow = 0
+	viewer.set("view_distance", 48)
+	terrain.add_child(viewer)
+	add_child(terrain)
+	var mesh := await _wait_for_stable_mesh(terrain)
+	var born_with := true
+	for node in _mesh_children(terrain):
+		if node.layers != 5 or node.gi_mode != 2 or node.cast_shadow != 0:
+			born_with = false
+	_ok(mesh != null and born_with, "meshes are born with the look of their terrain")
+	terrain.render_layers_mask = 3
+	terrain.gi_mode = 1
+	terrain.cast_shadow = 3
+	var changed := true
+	for node in _mesh_children(terrain):
+		if node.layers != 3 or node.gi_mode != 1 or node.cast_shadow != 3:
+			changed = false
+	_ok(changed, "a change of the look reaches every mesh at once")
+	terrain.set_gi_mode(9)
+	terrain.set_cast_shadow(-1)
+	_ok(
+		terrain.gi_mode == 1 and terrain.cast_shadow == 3,
+		"an unknown GI mode or shadow setting is refused")
+
+	# The conversion upstream `VoxelNode` gives the terrain: its shown blocks
+	# as plain nodes.
+	var shown := 0
+	for node in _mesh_children(terrain):
+		if node.visible and node.mesh != null:
+			shown += 1
+	var nodes: Node3D = terrain.convert_to_nodes(0)
+	var converted := 0
+	var hidden := 0
+	var named := true
+	for block in nodes.get_children():
+		if block is MeshInstance3D:
+			converted += 1
+			if not block.visible:
+				hidden += 1
+			if not String(block.name).begins_with("Block_"):
+				named = false
+	_ok(
+		shown > 0 and converted == shown and hidden == 0 and named,
+		"the terrain converts to nodes holding its shown blocks (%d)" % converted)
+	nodes.free()
+
+	# The debug draw: a box per block with a mesh or a collider.
+	_ok(terrain.get_node_or_null("__voxel_debug_draw") == null, "the debug draw is off by default")
+	terrain.debug_set_draw_enabled(true)
+	_ok(_debug_vertices(terrain) == 0, "on, without a flag, it draws nothing")
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS, true)
+	var blocks := 0
+	for node in _mesh_children(terrain):
+		if String(node.name).begins_with("mesh_lod") and (node.mesh != null or node.get_child_count() > 0):
+			blocks += 1
+	_ok(
+		blocks > 0 and _debug_vertices(terrain) == 24 * blocks,
+		"a box per block with a mesh or a collider (%d of %d)" % [_debug_vertices(terrain) / 24, blocks])
+	var colors: PackedColorArray = terrain.get_node("__voxel_debug_draw").mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	_ok(
+		colors.size() == 24 * blocks and colors[0].is_equal_approx(Color(1, 1, 0)),
+		"yellow for a block with its mesh and its collider")
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_VOLUME_BOUNDS, true)
+	_ok(_debug_vertices(terrain) == 24 * (blocks + 1), "the bounds of the volume add one box")
+	var tool = terrain.get_voxel_tool()
+	tool.set_voxel_metadata(Vector3i(3, 33, 3), "gold")
+	tool.set_voxel_metadata(Vector3i(7, 31, 9), 42)
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS, false)
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_VOLUME_BOUNDS, false)
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_VOXEL_METADATA, true)
+	_ok(_debug_vertices(terrain) == 48, "a box per voxel with metadata")
+	terrain.debug_set_draw_enabled(false)
+	_ok(terrain.get_node_or_null("__voxel_debug_draw") == null, "off takes the lines away")
+
+	# Viewers tell which network peer they stand for.
+	var near_peer: int = int(viewer.get("network_peer_id"))
+	var far := ClassDB.instantiate("VoxelViewer") as Node3D
+	far.set("view_distance", 16)
+	far.set("network_peer_id", 9)
+	far.position = Vector3(400.0, 0.0, 0.0)
+	terrain.add_child(far)
+	_ok(int(far.get("network_peer_id")) == 9, "a viewer keeps its network peer id")
+	var near: PackedInt32Array = terrain.get_viewer_network_peer_ids_in_area(Vector3i.ZERO, Vector3i(16, 16, 16))
+	var far_ids: PackedInt32Array = terrain.get_viewer_network_peer_ids_in_area(Vector3i(396, -4, -4), Vector3i(8, 8, 8))
+	_ok(
+		near.size() == 1 and near[0] == near_peer,
+		"the box by the first viewer reaches that viewer alone (%s)" % str(near))
+	_ok(far_ids.size() == 1 and far_ids[0] == 9, "the box by the far one reaches it alone (%s)" % str(far_ids))
+
+	# The vertical ratio turns what a viewer loads from a cube into a flat
+	# slice. The waves surface lies some 40 to 80 voxels below zero, where a
+	# viewer reaching 48 voxels up and down loads three rows of blocks. At a
+	# ratio of 0.15 it reaches 7 voxels each way: the two rows of its height.
+	far.queue_free()
+	await get_tree().process_frame
+	viewer.position = Vector3(1200.0, -48.0, 0.0)
+	var cube: Array = await _settled_mesh_rows(terrain)
+	viewer.set("view_distance_vertical_ratio", 0.15)
+	var slice: Array = await _settled_mesh_rows(terrain)
+	_ok(
+		cube.size() == 3 and slice == [-4, -3],
+		"a vertical ratio of 0.15 keeps the meshes to two rows (%s of %s)" % [str(slice), str(cube)])
+	viewer.set("view_distance_vertical_ratio", 1.0)
+	_ok(await _settled_mesh_rows(terrain) == cube, "and the full ratio loads the three rows again")
+	_ok(await _queue_free_and_wait(terrain), "terrain frees after its node checks")
+
+	var stream := ClassDB.instantiate("VoxelStreamMemory") as Resource
+	stream.set("artificial_save_latency_usec", 60_000)
+	var buffer = ClassDB.instantiate("VoxelBuffer")
+	buffer.create(16, 16, 16)
+	var start := Time.get_ticks_usec()
+	stream.save_voxel_block(buffer, Vector3i(1, 2, 3), 0)
+	var elapsed := Time.get_ticks_usec() - start
+	_ok(elapsed >= 55_000, "a save of the memory stream takes its latency (%d usec)" % elapsed)
+	stream.set("artificial_save_latency_usec", 0)
+	start = Time.get_ticks_usec()
+	stream.save_voxel_block(buffer, Vector3i(1, 2, 4), 0)
+	_ok(Time.get_ticks_usec() - start < 30_000, "and none without it")
+
+
+## A viewer that asks for data block notifications is told of the blocks
+## entering its reach, with its network peer, while the terrain asks for none
+## and another viewer gets nothing.
+func _run_viewer_notification_checks() -> void:
+	print("=== runtime correctness: viewer notifications ===")
+	var terrain := EnterRecorder.new()
+	terrain.set_generator(ClassDB.instantiate("VoxelGeneratorWaves") as Resource)
+	var asking := ClassDB.instantiate("VoxelViewer") as Node3D
+	asking.set("view_distance", 32)
+	asking.set("requires_data_block_notifications", true)
+	asking.set("network_peer_id", 7)
+	terrain.add_child(asking)
+	var silent := ClassDB.instantiate("VoxelViewer") as Node3D
+	silent.set("view_distance", 32)
+	silent.position = Vector3(400.0, 0.0, 0.0)
+	terrain.add_child(silent)
+	var loaded: Array = []
+	terrain.connect("block_loaded", func(position: Vector3i) -> void: loaded.append(position))
+	add_child(terrain)
+	var mesh := await _wait_for_stable_mesh(terrain)
+	_ok(mesh != null and not loaded.is_empty(), "blocks load around both viewers")
+	# The reach of a viewer 32 voxels away is the blocks from -2 to 2 on each axis.
+	var in_reach := true
+	var with_peer := true
+	for info in terrain.entered:
+		var block := Vector3i(info.block_x, info.block_y, info.block_z)
+		if absi(block.x) > 2 or absi(block.y) > 2 or absi(block.z) > 2:
+			in_reach = false
+		if int(info.get_network_peer_id()) != 7:
+			with_peer = false
+	var in_reach_loaded := 0
+	for position: Vector3i in loaded:
+		if absi(position.x) <= 2 and absi(position.y) <= 2 and absi(position.z) <= 2:
+			in_reach_loaded += 1
+	_ok(
+		not terrain.entered.is_empty() and in_reach and terrain.entered.size() == in_reach_loaded,
+		"the asking viewer is told of every block entering its reach, and only those (%d of %d)" % [terrain.entered.size(), in_reach_loaded])
+	_ok(with_peer, "each with the network peer of that viewer")
+	_ok(
+		terrain.entered.size() < loaded.size(),
+		"and nothing of the blocks by the other viewer (%d of %d loaded)" % [terrain.entered.size(), loaded.size()])
+	_ok(await _queue_free_and_wait(terrain), "terrain frees after its viewer notifications")
+
+
+## Rows of blocks in which the terrain shows a mesh, once they have stopped
+## changing for a while.
+func _settled_mesh_rows(terrain: Node3D) -> Array:
+	var previous: Array = []
+	var stable := 0
+	var deadline := Time.get_ticks_msec() + WAIT_TIMEOUT_MSEC
+	while stable < 20 and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		var seen := {}
+		for node in _mesh_children(terrain):
+			if node.mesh != null:
+				# mesh_lod0_{x}_{y}_{z}
+				seen[int(String(node.name).split("_")[3])] = true
+		var rows: Array = seen.keys()
+		rows.sort()
+		if rows == previous and not rows.is_empty():
+			stable += 1
+		else:
+			stable = 0
+			previous = rows
+	return previous
+
+
+## Vertices of the lines of the debug draw: a box of 12 edges holds 24.
+func _debug_vertices(terrain: Node3D) -> int:
+	var overlay := terrain.get_node_or_null("__voxel_debug_draw")
+	if overlay == null:
+		return 0
+	return overlay.mesh.surface_get_array_len(0)
+
+
 func _run() -> void:
 	await _run_lifecycle_checks()
 	await _run_collision_only_checks()
@@ -1035,5 +1247,7 @@ func _run() -> void:
 	_run_stream_block_checks()
 	_run_mesher_checks()
 	await _run_terrain_api_checks()
+	await _run_node_checks()
+	await _run_viewer_notification_checks()
 	print("=== runtime correctness result: %d failure(s) ===" % failures)
 	get_tree().quit(1 if failures > 0 else 0)

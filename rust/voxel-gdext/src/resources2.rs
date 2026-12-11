@@ -1150,6 +1150,20 @@ pub struct VoxelLodTerrainGD {
     debug_draw_loaded_visual_and_collision_blocks_value: bool,
     debug_draw_active_visual_and_collision_blocks_value: bool,
     debug_draw_voxel_metadata_value: bool,
+    /// Upstream `VoxelNode` gives the terrain its look; the terrain nodes
+    /// cannot inherit it here, so each holds its own.
+    render_layers_mask_value: i32,
+    gi_mode_value: i32,
+    cast_shadow_value: i32,
+    /// The GDScript-facing `render_layers_mask` property.
+    #[var(get = get_render_layers_mask, set = set_render_layers_mask)]
+    render_layers_mask: PhantomVar<i32>,
+    /// The GDScript-facing `gi_mode` property.
+    #[var(get = get_gi_mode, set = set_gi_mode)]
+    gi_mode: PhantomVar<i32>,
+    /// The GDScript-facing `cast_shadow` property.
+    #[var(get = get_cast_shadow, set = set_cast_shadow)]
+    cast_shadow: PhantomVar<i32>,
     voxel_bounds_value: Aabb,
     /// The pinned GDScript-facing `mesh_block_size` property. Must match the
     /// data block size (currently 16) and is locked after `_ready`.
@@ -1224,7 +1238,7 @@ pub struct VoxelLodTerrainGD {
     #[var(get = debug_is_draw_enabled, set = debug_set_draw_enabled)]
     debug_draw_enabled: PhantomVar<bool>,
     /// The pinned GDScript-facing `debug_draw_shadow_occluders` property.
-    #[var(get = get_debug_draw_shadow_occluders, set = set_debug_draw_shadow_occluders)]
+    #[var(get = debug_get_draw_shadow_occluders, set = debug_set_draw_shadow_occluders)]
     debug_draw_shadow_occluders: PhantomVar<bool>,
     /// The pinned GDScript-facing `voxel_bounds` property.
     #[var(get = get_voxel_bounds, set = set_voxel_bounds)]
@@ -1332,7 +1346,7 @@ impl INode3D for VoxelLodTerrainGD {
             lod_count_value: 4,
             lod_distance_value: 64.0,
             material_override: None,
-            generate_collision: false,
+            generate_collision: true,
             mesh_block_size_value: 16,
             secondary_lod_distance_value: 48.0,
             lod_fade_duration_value: 0.0,
@@ -1371,6 +1385,12 @@ impl INode3D for VoxelLodTerrainGD {
             debug_draw_loaded_visual_and_collision_blocks_value: false,
             debug_draw_active_visual_and_collision_blocks_value: false,
             debug_draw_voxel_metadata_value: false,
+            render_layers_mask_value: 1,
+            gi_mode_value: 0,
+            cast_shadow_value: 1,
+            render_layers_mask: PhantomVar::default(),
+            gi_mode: PhantomVar::default(),
+            cast_shadow: PhantomVar::default(),
             voxel_bounds_value: Aabb::new(Vector3::splat(-512.0), Vector3::splat(2560.0)),
             mesh_block_size: PhantomVar::default(),
             secondary_lod_distance: PhantomVar::default(),
@@ -1914,9 +1934,26 @@ impl VoxelLodTerrainGD {
     /// DebugDrawFlag: draw active visual+collision blocks.
     #[constant]
     const DEBUG_DRAW_ACTIVE_VISUAL_AND_COLLISION_BLOCKS: i64 = 10;
+    /// DebugDrawFlag: a box per voxel that has metadata.
+    #[constant]
+    const DEBUG_DRAW_VOXEL_METADATA: i64 = 11;
     /// DebugDrawFlag: sentinel count of debug draw flags.
     #[constant]
     const DEBUG_DRAW_FLAGS_COUNT: i64 = 12;
+
+    /// With `convert_to_nodes`: also what a child `VoxelInstancer` shows.
+    /// Upstream binds these on `VoxelNode`, which this class cannot inherit.
+    #[constant]
+    const NODE_CONVERSION_INCLUDE_INSTANCER: i64 =
+        crate::terrain::NODE_CONVERSION_INCLUDE_INSTANCER;
+    /// With `convert_to_nodes`: also the blocks that are invisible.
+    #[constant]
+    const NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS: i64 =
+        crate::terrain::NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS;
+    /// With `convert_to_nodes`: also the material of the blocks.
+    #[constant]
+    const NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES: i64 =
+        crate::terrain::NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES;
 
     /// StreamingSystem: legacy octree streaming (single viewer).
     #[constant]
@@ -2085,19 +2122,113 @@ impl VoxelLodTerrainGD {
         )
     }
 
-    /// Not implemented: the binding has no scene writer, so nothing is saved
-    /// and `ERR_UNAVAILABLE` is returned.
+    /// This terrain as plain nodes, under the method upstream `VoxelNode`
+    /// gives it: a `Node3D` with the name and transform of this node, a child
+    /// `LOD{i}` per level holding a `MeshInstance3D` per visible mesh block,
+    /// named `Block_{x}_{y}_{z}_LOD{i}`, with its mesh, its transform and the
+    /// look of the terrain. The flags `NODE_CONVERSION_INCLUDE_*` bring the
+    /// invisible blocks, the material and what a child `VoxelInstancer` shows.
+    /// The nodes are in no tree: the caller owns them.
     #[func]
-    fn debug_dump_as_scene(&self, _path: GString, _include_instancer: bool) -> i32 {
-        godot_warn!("VoxelLodTerrain.debug_dump_as_scene is not implemented");
-        godot::global::Error::ERR_UNAVAILABLE.ord()
+    fn convert_to_nodes(&self, flags: i64) -> Option<Gd<Node3D>> {
+        let mut root = Node3D::new_alloc();
+        root.set_name(&self.base().get_name());
+        root.set_transform(self.base().get_transform());
+        let look = self.look();
+        let material = crate::terrain::converted_material(self.material_override.as_ref(), flags);
+        let lod_count = 1 + self
+            .mesh_instances
+            .keys()
+            .map(|id| usize::from(id.lod_index))
+            .max()
+            .unwrap_or(0);
+        let mut blocks: Vec<_> = self.mesh_instances.iter().collect();
+        blocks.sort_unstable_by_key(|(id, _)| {
+            (
+                id.lod_index,
+                id.position_in_blocks.x,
+                id.position_in_blocks.y,
+                id.position_in_blocks.z,
+            )
+        });
+        let mut lod_nodes: Vec<Option<Gd<Node3D>>> = (0..lod_count).map(|_| None).collect();
+        for (id, rendered) in blocks {
+            let p = id.position_in_blocks;
+            let name = format!("Block_{}_{}_{}_LOD{}", p.x, p.y, p.z, id.lod_index);
+            let Some(converted) = crate::terrain::converted_block(
+                &rendered.instance,
+                &name,
+                look,
+                material.as_ref(),
+                flags,
+            ) else {
+                // A block held for its collision alone shows nothing.
+                continue;
+            };
+            let lod_node = lod_nodes[usize::from(id.lod_index)].get_or_insert_with(|| {
+                let mut node = Node3D::new_alloc();
+                node.set_name(&format!("LOD{}", id.lod_index));
+                node
+            });
+            lod_node.add_child(&converted);
+        }
+        for lod_node in lod_nodes.into_iter().flatten() {
+            root.add_child(&lod_node);
+        }
+        if crate::terrain::conversion_has(flags, Self::NODE_CONVERSION_INCLUDE_INSTANCER) {
+            crate::terrain::add_instancer_nodes(&self.to_gd().upcast::<Node>(), &mut root);
+        }
+        Some(root)
     }
 
-    /// Returns the data block region extent. Stubbed: returns 0 before
-    /// `_ready` or when the streaming region is unbounded.
+    /// Save what the terrain shows as a scene, at `path`: every block of
+    /// every level, visible or not, as [`Self::convert_to_nodes`] builds them.
+    /// With `include_instancer`, what a child `VoxelInstancer` shows is saved
+    /// too. Returns `OK` when saved, an `Error` otherwise.
+    #[func]
+    fn debug_dump_as_scene(&self, path: GString, include_instancer: bool) -> i32 {
+        if path.is_empty() {
+            godot_error!("VoxelLodTerrain.debug_dump_as_scene: a file path is required");
+            return godot::global::Error::ERR_INVALID_PARAMETER.ord();
+        }
+        // Everything the terrain holds, visible or not.
+        let flags = Self::NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS
+            | if include_instancer {
+                Self::NODE_CONVERSION_INCLUDE_INSTANCER
+            } else {
+                0
+            };
+        let Some(root) = self.convert_to_nodes(flags) else {
+            return godot::global::Error::ERR_BUG.ord();
+        };
+        crate::debug_draw::save_scene_tree(root.upcast::<Node>(), &path).ord()
+    }
+
+    /// How far in data blocks, on each side of a viewer, the terrain may load
+    /// its finest blocks: half the width of that box. `0` before `_ready`.
     #[func]
     fn get_data_block_region_extent(&self) -> i32 {
-        0
+        let Some(core) = self.core.as_ref() else {
+            return 0;
+        };
+        let Some(settings) = core.variable_lod_settings() else {
+            return 0;
+        };
+        let bounds = core.data().bounds();
+        // A viewer the bounds do not hold back, as far as it can see.
+        let center = bounds.position + bounds.size / 2;
+        match voxel_core::terrain::lod_clipbox::compute_lod_clipboxes(
+            center,
+            voxel_core::math::Vector3i::splat(i32::MAX / 8),
+            bounds,
+            settings,
+        ) {
+            Ok(boxes) => boxes
+                .data_load
+                .first()
+                .map_or(0, |area| area.size.x.max(area.size.y).max(area.size.z) / 2),
+            Err(_) => 0,
+        }
     }
 
     /// Returns the normalmap generator override resource (or null).
@@ -2196,6 +2327,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_generate_collisions(&mut self, enabled: bool) {
         self.generate_collision = enabled;
+        self.refresh_collision_bodies();
     }
 
     /// Mesh block size in voxels (read-only). Matches the core's data block
@@ -2327,9 +2459,14 @@ impl VoxelLodTerrainGD {
         self.collision_lod_count_value
     }
 
+    /// How many levels of detail have collision, from LOD 0 up. `0` for
+    /// every level. A level past the count gets no collider when its blocks
+    /// are next meshed, and the colliders it already has are turned off at
+    /// once.
     #[func]
     fn set_collision_lod_count(&mut self, count: i32) {
         self.collision_lod_count_value = count.max(0);
+        self.refresh_collision_bodies();
     }
 
     /// How long to wait before updating colliders after an edit (ms).
@@ -2503,17 +2640,21 @@ impl VoxelLodTerrainGD {
     #[func]
     fn debug_set_draw_enabled(&mut self, enabled: bool) {
         self.debug_draw_enabled_value = enabled;
-        self.refresh_debug_draw();
+        if enabled {
+            self.refresh_debug_draw();
+        } else {
+            self.clear_debug_draw();
+        }
     }
 
     /// Debug-draw flag for shadow occluders. Stubbed.
     #[func]
-    fn get_debug_draw_shadow_occluders(&self) -> bool {
+    fn debug_get_draw_shadow_occluders(&self) -> bool {
         self.debug_draw_shadow_occluders_value
     }
 
     #[func]
-    fn set_debug_draw_shadow_occluders(&mut self, enabled: bool) {
+    fn debug_set_draw_shadow_occluders(&mut self, enabled: bool) {
         self.debug_draw_shadow_occluders_value = enabled;
     }
 
@@ -2550,10 +2691,14 @@ impl VoxelLodTerrainGD {
             x if x == Self::DEBUG_DRAW_ACTIVE_VISUAL_AND_COLLISION_BLOCKS => {
                 self.debug_draw_active_visual_and_collision_blocks_value = enabled;
             }
+            x if x == Self::DEBUG_DRAW_VOXEL_METADATA => {
+                self.debug_draw_voxel_metadata_value = enabled;
+            }
             _ => {
                 godot_error!(
                     "VoxelLodTerrain.debug_set_draw_flag: unknown flag index {flag_index}"
                 );
+                return;
             }
         }
         self.refresh_debug_draw();
@@ -2682,6 +2827,57 @@ impl VoxelLodTerrainGD {
         self.debug_draw_volume_bounds_value = enabled;
     }
 
+    /// The layers the meshes of the terrain render on. Upstream default 1.
+    #[func]
+    fn get_render_layers_mask(&self) -> i32 {
+        self.render_layers_mask_value
+    }
+
+    #[func]
+    fn set_render_layers_mask(&mut self, mask: i32) {
+        self.render_layers_mask_value = mask;
+        self.apply_look();
+    }
+
+    /// How the meshes of the terrain take global illumination, as a
+    /// `GeometryInstance3D.GIMode`. Upstream default `GI_MODE_DISABLED`.
+    #[func]
+    fn get_gi_mode(&self) -> i32 {
+        self.gi_mode_value
+    }
+
+    #[func]
+    fn set_gi_mode(&mut self, mode: i32) {
+        if !(0..=3).contains(&mode) {
+            godot_error!(
+                "VoxelLodTerrain.set_gi_mode: mode must be one of GeometryInstance3D.GIMode"
+            );
+            return;
+        }
+        self.gi_mode_value = mode;
+        self.apply_look();
+    }
+
+    /// How the meshes of the terrain cast shadows, as a
+    /// `GeometryInstance3D.ShadowCastingSetting`. Upstream default
+    /// `SHADOW_CASTING_SETTING_ON`.
+    #[func]
+    fn get_cast_shadow(&self) -> i32 {
+        self.cast_shadow_value
+    }
+
+    #[func]
+    fn set_cast_shadow(&mut self, mode: i32) {
+        if !(0..=3).contains(&mode) {
+            godot_error!(
+                "VoxelLodTerrain.set_cast_shadow: mode must be one of GeometryInstance3D.ShadowCastingSetting"
+            );
+            return;
+        }
+        self.cast_shadow_value = mode;
+        self.apply_look();
+    }
+
     /// Getter for the canonical `debug_draw_voxel_metadata` debug draw flag.
     #[func]
     fn get_debug_draw_voxel_metadata(&self) -> bool {
@@ -2713,6 +2909,7 @@ impl VoxelLodTerrainGD {
             x if x == Self::DEBUG_DRAW_ACTIVE_VISUAL_AND_COLLISION_BLOCKS => {
                 self.debug_draw_active_visual_and_collision_blocks_value
             }
+            x if x == Self::DEBUG_DRAW_VOXEL_METADATA => self.debug_draw_voxel_metadata_value,
             _ => {
                 godot_error!(
                     "VoxelLodTerrain.debug_get_draw_flag: unknown flag index {flag_index}"
@@ -2770,20 +2967,57 @@ impl VoxelLodTerrainGD {
         // See `VoxelTerrain.apply_render_op`: the counter advances here.
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
         let material_override = self.material_override.clone();
-        let generate_collision = self.generate_collision;
-        let collision_settings = crate::terrain::CollisionBodySettings::from_inspector(
-            self.collision_layer_value,
-            self.collision_mask_value,
-            self.collision_margin_value,
-        );
+        let style = crate::terrain::RenderBlockStyle {
+            material_override: material_override.as_ref(),
+            look: self.look(),
+            collision: self.collision_policy(),
+        };
         let mut base_node = self.to_gd().upcast::<Node3D>();
         crate::terrain::apply_pending_render_op(
             op,
             &mut self.mesh_instances,
             &mut base_node,
-            material_override.as_ref(),
-            generate_collision,
-            collision_settings,
+            style,
+        );
+    }
+
+    fn collision_policy(&self) -> crate::terrain::CollisionPolicy {
+        crate::terrain::CollisionPolicy {
+            enabled: self.generate_collision,
+            lod_count: self.collision_lod_count(),
+            settings: crate::terrain::CollisionBodySettings::from_inspector(
+                self.collision_layer_value,
+                self.collision_mask_value,
+                self.collision_margin_value,
+            ),
+        }
+    }
+
+    /// How many levels have collision: `0` for all of them.
+    fn collision_lod_count(&self) -> u8 {
+        self.collision_lod_count_value.clamp(0, 255) as u8
+    }
+
+    fn look(&self) -> crate::terrain::NodeLook {
+        crate::terrain::NodeLook {
+            render_layers_mask: self.render_layers_mask_value,
+            gi_mode: self.gi_mode_value,
+            cast_shadow: self.cast_shadow_value,
+        }
+    }
+
+    /// Give every mesh block the look of the node.
+    fn apply_look(&mut self) {
+        self.look().apply_to_all(&mut self.mesh_instances);
+    }
+
+    /// Take the lines of the debug draw away.
+    fn clear_debug_draw(&mut self) {
+        crate::debug_draw::refresh_debug_overlay(
+            &mut self.to_gd().upcast::<Node3D>(),
+            None,
+            false,
+            crate::debug_draw::DebugDrawFlags::default(),
         );
     }
 
@@ -2803,6 +3037,7 @@ impl VoxelLodTerrainGD {
             loaded_visual_collision: self.debug_draw_loaded_visual_and_collision_blocks_value,
             active_visual_collision: self.debug_draw_active_visual_and_collision_blocks_value,
             edited_blocks: self.debug_draw_edited_blocks_value,
+            voxel_metadata: self.debug_draw_voxel_metadata_value,
         };
         crate::debug_draw::refresh_debug_overlay(
             &mut self.to_gd().upcast::<Node3D>(),
@@ -2854,13 +3089,9 @@ impl VoxelLodTerrainGD {
     }
 
     fn refresh_collision_bodies(&mut self) {
-        let settings = crate::terrain::CollisionBodySettings::from_inspector(
-            self.collision_layer_value,
-            self.collision_mask_value,
-            self.collision_margin_value,
-        );
-        for rendered in self.mesh_instances.values_mut() {
-            crate::terrain::apply_render_activity(rendered, self.generate_collision, settings);
+        let policy = self.collision_policy();
+        for (id, rendered) in &mut self.mesh_instances {
+            policy.apply_activity(rendered, id.lod_index);
         }
     }
 }
@@ -4667,7 +4898,7 @@ pub struct VoxelBlockyModelGD {
     #[var(get = get_collision_mask, set = set_collision_mask)]
     collision_mask: PhantomVar<i32>,
     /// The pinned GDScript-facing `color` property.
-    #[var(get = get_color_prop, set = set_color_prop)]
+    #[var(get = get_color, set = set_color)]
     color: PhantomVar<Color>,
     /// The pinned GDScript-facing `culls_neighbors` property.
     #[var(get = get_culls_neighbors, set = set_culls_neighbors)]
@@ -4784,14 +5015,14 @@ impl VoxelBlockyModelGD {
         self.collision_mask_value = mask;
     }
 
-    /// Getter for the canonical `color` property.
+    /// The canonical `color` property.
     #[func]
-    pub(crate) fn get_color_prop(&self) -> Color {
+    pub(crate) fn get_color(&self) -> Color {
         self.color_value
     }
 
     #[func]
-    fn set_color_prop(&mut self, color: Color) {
+    fn set_color(&mut self, color: Color) {
         self.color_value = color;
     }
 

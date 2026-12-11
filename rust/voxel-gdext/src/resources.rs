@@ -2226,6 +2226,7 @@ impl VoxelDataBlockEnterInfoGD {
     /// were edited, and a copy of them.
     pub(crate) fn new(
         position: Vector3iGd,
+        network_peer_id: i32,
         voxels_edited: bool,
         voxels: Option<Gd<crate::voxel_buffer::VoxelBufferGD>>,
     ) -> Gd<Self> {
@@ -2236,7 +2237,7 @@ impl VoxelDataBlockEnterInfoGD {
             block_z: position.z,
             lod: 0,
             original_position: false,
-            network_peer_id: 0,
+            network_peer_id,
             voxels_edited,
             voxels,
         })

@@ -70,6 +70,17 @@ resynchronize from whole-block snapshots (rejoin already implies that).
 | Client applies received data | existing block-install path used by stream loads (`BlockDataOutput::loaded`) — a network source is a stream, see below |
 | **Revision of a multi-block edit** | **Gap.** `try_edit_sphere/box/hemisphere/smooth` return only a touched-block count; per-block revisions of a batch are not publicly exposed. Decision for the transport stage: extend the batch edit APIs to return per-block `VoxelEditOutcome`s (preferred, mirrors the single-block path) — a transport-level sequence number is the fallback if that proves invasive. This must land before any transport work. |
 
+**On the Godot side**, the terrains carry the pieces a server needs to reach
+the peers that watch an area: each remote player's `VoxelViewer` holds that
+peer's `network_peer_id`, and `VoxelTerrain.get_viewer_network_peer_ids_in_area(area_origin, area_size)`
+answers the ids of the viewers whose reach meets an area. For the blocks a
+peer's viewer comes to load, a server terrain reports each one to
+`_on_data_block_entered(info)` when the viewer has
+`requires_data_block_notifications` on: `info.get_network_peer_id()` is the
+peer to tell, `info.are_voxels_edited()` whether it has anything to send for
+it. With `block_enter_notification_enabled`, the terrain reports every block
+it loads instead, with the id 0.
+
 **Client-side integration shape:** a client terrain runs with
 `automatic loading` off and a network "stream" that answers
 `load_voxel_block(position)` from the peer's received-block cache, falling

@@ -36,13 +36,13 @@ That file is the product queue; this page is the parity matrix.
 
 | Feature | Status | Notes |
 |---|---|---|
-| `VoxelTerrain` paging + rendering | ✅ | Viewer-driven, material override, trimesh collision, inspector layer/mask/margin. |
+| `VoxelTerrain` paging + rendering | ✅ | Viewer-driven, material override, colliders on by default with layer/mask/margin, the `VoxelNode` look on every mesh, debug draw, viewer network peers and block notifications, `convert_to_nodes`. |
 | Mesher selection (`mesher` property) | ✅ | Transvoxel, cubes, blocky (library required for visible geometry). |
 | Generators usable by terrain | ✅ | Flat / Waves / Noise / Heightmap / Image / Graph (Graph is never silent Waves). |
 | Streams usable by terrain | ✅ | `VoxelStreamMemory`, `VoxelStreamRegionFiles` (inspector region/sector/`block_size_po2`, live `convert_files`, `meta.vxrm`). |
 | Editing terrain | ✅ tool | Live `VoxelToolTerrain` on both nodes: sphere/box/hemisphere/smooth/paste, batched per data block, tags-aware random-tick. Metadata persists through save/load — including C++ Dictionary/Array payloads via the R7 wide codec; Object payloads stay unreadable by design (upstream `allow_objects = false`). |
 | Raycast | ✅ | DDA voxel traversal over the SDF channel. |
-| `VoxelLodTerrain` | ✅ runtime | Production clipbox planner, 3-LOD smoke scene, collision settings, lifecycle signals, wireframe debug-draw. GPU/normalmap inspector fields remain stored stubs. |
+| `VoxelLodTerrain` | ✅ runtime | Production clipbox planner, 3-LOD smoke scene, colliders by level, the `VoxelNode` look on every mesh, wireframe debug-draw (octree nodes, volume bounds, viewer clipboxes, edited blocks, voxels with metadata, loaded and active blocks), `convert_to_nodes`, scene dump, region extent. Still stored only: mesh-update, edit-box and modifier-bounds debug flags, fade, collision update delay, generated-block cache, full-load mode, threaded update, streaming system choice, process callback and the GPU/normalmap fields. |
 | Instancer rendering | 🟡 | `VoxelInstancer` streams the items of a `VoxelInstanceLibrary` (or those of `add_item`) over the LOD0 mesh blocks of a terrain: MultiMesh items with up to four meshes as levels of detail by the distance to the viewer, scene items with a tree of nodes per instance. It stands on smooth and on blocky terrain, follows edits (only the blocks the brush remeshed are scattered again), and announces removed instances by the item's `removal_behavior`. Its debug draw shows the blocks as boxes and `debug_dump_as_scene` saves what it shows as a scene. Missing: collisions and bodies, fading, `up_mode`. |
 | Editor plugins | 🟡 | `.vox` parsing real. Voxel Graph bottom panel is a working GraphEdit addon. Instancer plugin is still a stub host. |
 | `VoxelBoxMover` / `VoxelAStarGrid3D` | 🟡 | Registered, but semantics differ from upstream (no physics-aware movement / no pathfinding engine yet). |
@@ -109,9 +109,9 @@ explicit port; the pilot branch is retired.
   panicking — unwind across the Godot C ABI is undefined.
 - Fuzz targets exist for `.vox` parsing and block/region payloads, with
   committed seed corpora (`rust/fuzz/seed_corpus/`).
-- Godot smoke tests: a runnable 4.7 project with eleven checks — class
+- Godot smoke tests: a runnable 4.7 project with twelve checks — class
   registration, runtime paging, scene loading, runtime correctness
   (remesh/unload/safety/persistence), 3-LOD `VoxelLodTerrain`, blocky
   terrain, voxel tools (buffers, terrain, LOD tools, baked mesh SDF),
-  instancer streaming, the instancer library, the mesher API, and
-  modifiers.
+  instancer streaming, the instancer library, the mesher API, the modifiers,
+  and the LOD terrain's own members.

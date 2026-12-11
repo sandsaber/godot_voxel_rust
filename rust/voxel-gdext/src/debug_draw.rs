@@ -5,7 +5,10 @@
 //! [`voxel_core::terrain::TerrainDebugSnapshot`].
 
 use godot::classes::mesh::PrimitiveType;
-use godot::classes::{ArrayMesh, MeshInstance3D, StandardMaterial3D};
+use godot::classes::resource_saver::SaverFlags;
+use godot::classes::{
+    ArrayMesh, MeshInstance3D, Node, PackedScene, Resource, ResourceSaver, StandardMaterial3D,
+};
 use godot::prelude::*;
 use voxel_core::math::Box3i;
 use voxel_core::terrain::TerrainDebugSnapshot;
@@ -151,39 +154,44 @@ pub(crate) fn collect_debug_boxes(
             );
         }
     }
-    let draw_mesh_leaves = flags.octree_nodes || flags.active_mesh_blocks;
-    if draw_mesh_leaves || flags.loaded_visual_collision || flags.active_visual_collision {
+    if flags.octree_nodes || flags.active_mesh_blocks {
         for block in &snapshot.mesh_blocks {
-            if flags.active_visual_collision && !block.visual_active && !block.collision_active {
+            // The active blocks are those whose visuals are on.
+            if flags.active_mesh_blocks && !block.visual_active && !flags.octree_nodes {
                 continue;
             }
-            if flags.active_mesh_blocks
-                && !block.visual_active
-                && !flags.octree_nodes
-                && !flags.loaded_visual_collision
-            {
-                continue;
-            }
-            let color = if flags.loaded_visual_collision || flags.active_visual_collision {
-                if block.visual_active && block.collision_active {
-                    [0.0, 1.0, 0.0, 1.0]
-                } else if block.visual_active {
-                    [0.0, 0.6, 1.0, 1.0]
-                } else if block.collision_active {
-                    [1.0, 0.0, 0.0, 1.0]
-                } else {
-                    [0.1, 0.1, 0.1, 1.0]
-                }
-            } else {
-                lod_wire_color(block.lod, snapshot.lod_count)
-            };
             push(
                 &mut boxes,
                 box3i_to_debug(
                     block_box(block.position, block.lod, snapshot.mesh_block_size),
-                    color,
+                    lod_wire_color(block.lod, snapshot.lod_count),
                 ),
             );
+        }
+    }
+    if flags.loaded_visual_collision {
+        for block in &snapshot.mesh_blocks {
+            push(
+                &mut boxes,
+                box3i_to_debug(
+                    block_box(block.position, block.lod, snapshot.mesh_block_size),
+                    block_use_color(block.visual_active, block.collision_active),
+                ),
+            );
+        }
+    }
+    if flags.active_visual_collision {
+        for block in &snapshot.mesh_blocks {
+            // A block with neither use on is not one of them.
+            if block.visual_active || block.collision_active {
+                push(
+                    &mut boxes,
+                    box3i_to_debug(
+                        block_box(block.position, block.lod, snapshot.mesh_block_size),
+                        block_use_color(block.visual_active, block.collision_active),
+                    ),
+                );
+            }
         }
     }
     if flags.edited_blocks {
@@ -201,6 +209,9 @@ pub(crate) fn collect_debug_boxes(
                 ),
             );
         }
+    }
+    if flags.voxel_metadata {
+        // One box of a voxel around each voxel that has metadata.
         for pos in &snapshot.metadata_voxels {
             push(
                 &mut boxes,
@@ -212,6 +223,17 @@ pub(crate) fn collect_debug_boxes(
         }
     }
     boxes
+}
+
+/// Color of a block by which of its two uses is on: yellow for both, green
+/// for the mesh alone, red for collision alone, black for neither.
+fn block_use_color(visual: bool, collision: bool) -> [f32; 4] {
+    match (visual, collision) {
+        (true, true) => [1.0, 1.0, 0.0, 1.0],
+        (true, false) => [0.0, 1.0, 0.0, 1.0],
+        (false, true) => [1.0, 0.0, 0.0, 1.0],
+        (false, false) => [0.0, 0.0, 0.0, 1.0],
+    }
 }
 
 pub(crate) fn build_line_mesh(boxes: &[DebugBox]) -> Option<Gd<ArrayMesh>> {
@@ -310,6 +332,33 @@ pub(crate) fn refresh_debug_overlay(
     host.add_child(&node);
 }
 
+/// Pack the tree under `root` into a scene and save it at `path`, its
+/// resources bundled. `root` is freed. Every node below the root joins the
+/// scene: a scene saves the nodes the root owns.
+pub(crate) fn save_scene_tree(root: Gd<Node>, path: &GString) -> godot::global::Error {
+    fn own_descendants(root: &Gd<Node>, node: &Gd<Node>) {
+        for child in node.get_children().iter_shared() {
+            let mut child = child.clone();
+            child.set_owner(root);
+            own_descendants(root, &child);
+        }
+    }
+    own_descendants(&root, &root);
+    let mut packed = PackedScene::new_gd();
+    let error = packed.pack(&root);
+    if error.ord() != 0 {
+        root.free();
+        return error;
+    }
+    let error = ResourceSaver::singleton()
+        .save_ex(&packed.upcast::<Resource>())
+        .path(path)
+        .flags(SaverFlags::BUNDLE_RESOURCES)
+        .done();
+    root.free();
+    error
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DebugDrawFlags {
     pub octree_nodes: bool,
@@ -320,6 +369,7 @@ pub(crate) struct DebugDrawFlags {
     pub loaded_visual_collision: bool,
     pub active_visual_collision: bool,
     pub edited_blocks: bool,
+    pub voxel_metadata: bool,
 }
 
 #[cfg(test)]
@@ -387,6 +437,104 @@ mod tests {
             )
             .len(),
             1
+        );
+    }
+
+    /// One mesh block with visuals and collision on, one edited data block and
+    /// two voxels with metadata.
+    fn snapshot_with_blocks() -> TerrainDebugSnapshot {
+        TerrainDebugSnapshot {
+            volume_bounds: Box3i::new(Vector3i::zero(), Vector3i::splat(64)),
+            mesh_block_size: 16,
+            lod_count: 1,
+            data_block_count: 1,
+            mesh_blocks: vec![
+                DebugMeshBlock {
+                    position: Vector3i::zero(),
+                    lod: 0,
+                    visual_active: true,
+                    collision_active: true,
+                    is_loaded: true,
+                },
+                DebugMeshBlock {
+                    position: Vector3i::new(1, 0, 0),
+                    lod: 0,
+                    visual_active: false,
+                    collision_active: false,
+                    is_loaded: true,
+                },
+            ],
+            viewer_mesh_boxes: Vec::new(),
+            edited_blocks: vec![voxel_core::terrain::DebugEditedBlock {
+                position: Vector3i::new(2, 0, 0),
+                lod: 0,
+                modified: true,
+            }],
+            metadata_voxels: vec![Vector3i::new(1, 2, 3), Vector3i::new(9, 8, 7)],
+        }
+    }
+
+    /// The origin of every box, with its color.
+    fn boxes_of(flags: DebugDrawFlags) -> Vec<([f32; 3], [f32; 4])> {
+        collect_debug_boxes(&snapshot_with_blocks(), flags)
+            .into_iter()
+            .map(|debug_box| (debug_box.origin, debug_box.color))
+            .collect()
+    }
+
+    #[test]
+    fn block_uses_take_the_upstream_colors() {
+        // Both, the mesh alone, collision alone, neither.
+        assert_eq!(block_use_color(true, true), [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(block_use_color(true, false), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(block_use_color(false, true), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(block_use_color(false, false), [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn loaded_blocks_all_show_and_active_blocks_only_those_in_use() {
+        let loaded = boxes_of(DebugDrawFlags {
+            loaded_visual_collision: true,
+            ..DebugDrawFlags::default()
+        });
+        assert_eq!(loaded.len(), 2, "every block of the map");
+        assert_eq!(loaded[0].1, [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(loaded[1].1, [0.0, 0.0, 0.0, 1.0], "a block with no use on");
+
+        let active = boxes_of(DebugDrawFlags {
+            active_visual_collision: true,
+            ..DebugDrawFlags::default()
+        });
+        assert_eq!(active, vec![([0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 1.0])]);
+    }
+
+    #[test]
+    fn each_flag_draws_its_own_boxes() {
+        // Two flags over the same blocks draw two boxes, not one merged.
+        let both = boxes_of(DebugDrawFlags {
+            octree_nodes: true,
+            active_visual_collision: true,
+            ..DebugDrawFlags::default()
+        });
+        assert_eq!(both.len(), 3);
+
+        // Metadata voxels come with their flag alone.
+        let edited = boxes_of(DebugDrawFlags {
+            edited_blocks: true,
+            ..DebugDrawFlags::default()
+        });
+        assert_eq!(edited.len(), 1, "the edited block, no voxel");
+        assert_eq!(edited[0].0, [32.0, 0.0, 0.0]);
+        let metadata = boxes_of(DebugDrawFlags {
+            voxel_metadata: true,
+            ..DebugDrawFlags::default()
+        });
+        assert_eq!(
+            metadata,
+            vec![
+                ([1.0, 2.0, 3.0], [1.0, 1.0, 0.0, 1.0]),
+                ([9.0, 8.0, 7.0], [1.0, 1.0, 0.0, 1.0])
+            ]
         );
     }
 }

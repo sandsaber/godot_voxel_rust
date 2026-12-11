@@ -3615,33 +3615,33 @@ pub struct VoxelInstanceLibraryMultiMeshItemGD {
     #[var(get = is_persistent, set = set_persistent)]
     persistent: PhantomVar<bool>,
     /// The mesh of the finest level of detail.
-    #[var(get = get_mesh_lod0, set = set_mesh_lod0)]
+    #[var(get = _get_mesh_lod0, set = _set_mesh_lod0)]
     mesh: PhantomVar<Option<Gd<Mesh>>>,
     /// The mesh of the second level of detail.
-    #[var(get = get_mesh_lod1, set = set_mesh_lod1)]
+    #[var(get = _get_mesh_lod1, set = _set_mesh_lod1)]
     mesh_lod1: PhantomVar<Option<Gd<Mesh>>>,
     /// The mesh of the third level of detail.
-    #[var(get = get_mesh_lod2, set = set_mesh_lod2)]
+    #[var(get = _get_mesh_lod2, set = _set_mesh_lod2)]
     mesh_lod2: PhantomVar<Option<Gd<Mesh>>>,
     /// The mesh of the fourth level of detail.
-    #[var(get = get_mesh_lod3, set = set_mesh_lod3)]
+    #[var(get = _get_mesh_lod3, set = _set_mesh_lod3)]
     mesh_lod3: PhantomVar<Option<Gd<Mesh>>>,
     /// How far the finest mesh stays, as a share of the view distance.
-    #[var(get = get_mesh_lod0_distance_ratio, set = set_mesh_lod0_distance_ratio)]
+    #[var(get = _get_mesh_lod0_distance_ratio, set = _set_mesh_lod0_distance_ratio)]
     mesh_lod0_distance_ratio: PhantomVar<f32>,
     /// How far the second mesh stays, as a share of the view distance.
-    #[var(get = get_mesh_lod1_distance_ratio, set = set_mesh_lod1_distance_ratio)]
+    #[var(get = _get_mesh_lod1_distance_ratio, set = _set_mesh_lod1_distance_ratio)]
     mesh_lod1_distance_ratio: PhantomVar<f32>,
     /// How far the third mesh stays, as a share of the view distance.
-    #[var(get = get_mesh_lod2_distance_ratio, set = set_mesh_lod2_distance_ratio)]
+    #[var(get = _get_mesh_lod2_distance_ratio, set = _set_mesh_lod2_distance_ratio)]
     mesh_lod2_distance_ratio: PhantomVar<f32>,
     /// How far the fourth mesh stays, as a share of the view distance.
-    #[var(get = get_mesh_lod3_distance_ratio, set = set_mesh_lod3_distance_ratio)]
+    #[var(get = _get_mesh_lod3_distance_ratio, set = _set_mesh_lod3_distance_ratio)]
     mesh_lod3_distance_ratio: PhantomVar<f32>,
     /// The four distances at which the meshes take over.
     #[var(
-        get = get_mesh_lod_distance_ratios,
-        set = set_mesh_lod_distance_ratios
+        get = _get_mesh_lod_distance_ratios,
+        set = _set_mesh_lod_distance_ratios
     )]
     _mesh_lod_distance_ratios: PhantomVar<PackedFloat32Array>,
     /// Material drawn instead of the meshes' own.
@@ -3755,42 +3755,42 @@ crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, commo
     }
 
     #[func]
-    fn get_mesh_lod0(&self) -> Option<Gd<Mesh>> {
+    fn _get_mesh_lod0(&self) -> Option<Gd<Mesh>> {
         self.get_mesh(0)
     }
 
     #[func]
-    fn set_mesh_lod0(&mut self, mesh: Option<Gd<Mesh>>) {
+    fn _set_mesh_lod0(&mut self, mesh: Option<Gd<Mesh>>) {
         self.set_mesh(mesh, 0);
     }
 
     #[func]
-    fn get_mesh_lod1(&self) -> Option<Gd<Mesh>> {
+    fn _get_mesh_lod1(&self) -> Option<Gd<Mesh>> {
         self.get_mesh(1)
     }
 
     #[func]
-    fn set_mesh_lod1(&mut self, mesh: Option<Gd<Mesh>>) {
+    fn _set_mesh_lod1(&mut self, mesh: Option<Gd<Mesh>>) {
         self.set_mesh(mesh, 1);
     }
 
     #[func]
-    fn get_mesh_lod2(&self) -> Option<Gd<Mesh>> {
+    fn _get_mesh_lod2(&self) -> Option<Gd<Mesh>> {
         self.get_mesh(2)
     }
 
     #[func]
-    fn set_mesh_lod2(&mut self, mesh: Option<Gd<Mesh>>) {
+    fn _set_mesh_lod2(&mut self, mesh: Option<Gd<Mesh>>) {
         self.set_mesh(mesh, 2);
     }
 
     #[func]
-    fn get_mesh_lod3(&self) -> Option<Gd<Mesh>> {
+    fn _get_mesh_lod3(&self) -> Option<Gd<Mesh>> {
         self.get_mesh(3)
     }
 
     #[func]
-    fn set_mesh_lod3(&mut self, mesh: Option<Gd<Mesh>>) {
+    fn _set_mesh_lod3(&mut self, mesh: Option<Gd<Mesh>>) {
         self.set_mesh(mesh, 3);
     }
 
@@ -3818,52 +3818,52 @@ crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, commo
     }
 
     #[func]
-    fn get_mesh_lod0_distance_ratio(&self) -> f32 {
+    fn _get_mesh_lod0_distance_ratio(&self) -> f32 {
         self.distance_ratios[0]
     }
 
     #[func]
-    fn set_mesh_lod0_distance_ratio(&mut self, ratio: f32) {
+    fn _set_mesh_lod0_distance_ratio(&mut self, ratio: f32) {
         self.set_mesh_lod_distance_ratio(0, ratio);
     }
 
     #[func]
-    fn get_mesh_lod1_distance_ratio(&self) -> f32 {
+    fn _get_mesh_lod1_distance_ratio(&self) -> f32 {
         self.distance_ratios[1]
     }
 
     #[func]
-    fn set_mesh_lod1_distance_ratio(&mut self, ratio: f32) {
+    fn _set_mesh_lod1_distance_ratio(&mut self, ratio: f32) {
         self.set_mesh_lod_distance_ratio(1, ratio);
     }
 
     #[func]
-    fn get_mesh_lod2_distance_ratio(&self) -> f32 {
+    fn _get_mesh_lod2_distance_ratio(&self) -> f32 {
         self.distance_ratios[2]
     }
 
     #[func]
-    fn set_mesh_lod2_distance_ratio(&mut self, ratio: f32) {
+    fn _set_mesh_lod2_distance_ratio(&mut self, ratio: f32) {
         self.set_mesh_lod_distance_ratio(2, ratio);
     }
 
     #[func]
-    fn get_mesh_lod3_distance_ratio(&self) -> f32 {
+    fn _get_mesh_lod3_distance_ratio(&self) -> f32 {
         self.distance_ratios[3]
     }
 
     #[func]
-    fn set_mesh_lod3_distance_ratio(&mut self, ratio: f32) {
+    fn _set_mesh_lod3_distance_ratio(&mut self, ratio: f32) {
         self.set_mesh_lod_distance_ratio(3, ratio);
     }
 
     #[func]
-    fn get_mesh_lod_distance_ratios(&self) -> PackedFloat32Array {
+    fn _get_mesh_lod_distance_ratios(&self) -> PackedFloat32Array {
         self.distance_ratios.into()
     }
 
     #[func]
-    fn set_mesh_lod_distance_ratios(&mut self, ratios: PackedFloat32Array) {
+    fn _set_mesh_lod_distance_ratios(&mut self, ratios: PackedFloat32Array) {
         for (index, ratio) in ratios.as_slice().iter().enumerate().take(MAX_MESH_LODS) {
             self.set_mesh_lod_distance_ratio(index as i64, *ratio);
         }

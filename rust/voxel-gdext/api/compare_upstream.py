@@ -9,7 +9,8 @@ first with the extension built::
     python3 ../api/compare_upstream.py /tmp/api_dump.json
 
 Names of methods, parameters, properties, signals and constants are compared,
-plus argument, return and property types. The reference is the
+plus argument, return and property types, and the setter and getter names each
+upstream property declares: a script written against upstream calls them. The reference is the
 ``doc/classes/*.xml`` of the upstream commit recorded in ``port_status.json``,
 read from the local git object database. With ``--strict`` the exit status is
 non-zero when anything differs, so the report can gate a change.
@@ -117,6 +118,7 @@ def upstream_surface(root: ET.Element) -> dict[str, dict]:
     surface: dict[str, dict] = {
         "methods": {},
         "properties": {},
+        "accessors": {},
         "signals": {},
         "constants": {},
     }
@@ -137,6 +139,13 @@ def upstream_surface(root: ET.Element) -> dict[str, dict]:
         }
     for member in root.iter("member"):
         surface["properties"][member.attrib["name"]] = member.attrib["type"]
+        # A property declares the methods Godot calls for it; empty when the
+        # member is a plain variable.
+        accessors = tuple(
+            member.attrib[kind] for kind in ("setter", "getter") if member.attrib.get(kind)
+        )
+        if accessors:
+            surface["accessors"][member.attrib["name"]] = accessors
     for signal in root.iter("signal"):
         surface["signals"][signal.attrib["name"]] = [
             param.attrib["name"]
@@ -209,8 +218,20 @@ def main() -> int:
     registered = {name: value for name, value in dump.items() if name != "_unregistered"}
     upstream = upstream_classes(commit)
 
-    totals = {"methods": 0, "properties": 0, "signals": 0, "constants": 0}
-    missing = {"methods": 0, "properties": 0, "signals": 0, "constants": 0}
+    totals = {
+        "methods": 0,
+        "properties": 0,
+        "accessors": 0,
+        "signals": 0,
+        "constants": 0,
+    }
+    missing = {
+        "methods": 0,
+        "properties": 0,
+        "accessors": 0,
+        "signals": 0,
+        "constants": 0,
+    }
     differing = 0
     untypable = 0
 
@@ -227,10 +248,16 @@ def main() -> int:
             continue
         expected = upstream_surface(upstream[name])
         for kind in totals:
-            totals[kind] += len(expected[kind])
+            if kind == "accessors":
+                # Individual setter and getter names.
+                totals[kind] += sum(len(names) for names in expected[kind].values())
+            else:
+                totals[kind] += len(expected[kind])
         if name not in registered:
+            # An unregistered class misses its accessors with its properties.
             for kind in missing:
-                missing[kind] += len(expected[kind])
+                if kind != "accessors":
+                    missing[kind] += len(expected[kind])
             print(
                 f"{name}: UNREGISTERED "
                 f"({len(expected['methods'])} methods, {len(expected['properties'])} properties)"
@@ -282,6 +309,13 @@ def main() -> int:
                     f" vs registered {actual_properties[member]}"
                 )
                 differing += differs(member)
+            # A missing property takes its accessors with it; they are only
+            # worth a line when the property is there under other names.
+            if member in actual_properties:
+                for accessor in expected["accessors"].get(member, ()):
+                    if accessor not in actual["methods"]:
+                        lines.append(f"  accessor {member}: upstream {accessor} not registered")
+                        missing["accessors"] += 1
         for signal in sorted(expected["signals"]):
             if signal not in actual["signals"]:
                 lines.append(f"   signal  {signal}")
@@ -303,11 +337,12 @@ def main() -> int:
     print()
     print(
         f"upstream {commit[:9]}: {len(upstream)} classes, {totals['methods']} methods, "
-        f"{totals['properties']} properties, {totals['signals']} signals, "
-        f"{totals['constants']} constants"
+        f"{totals['properties']} properties, {totals['accessors']} property accessors, "
+        f"{totals['signals']} signals, {totals['constants']} constants"
     )
     print(
         f"missing: {missing['methods']} methods, {missing['properties']} properties, "
+        f"{missing['accessors']} accessors of present properties, "
         f"{missing['signals']} signals, {missing['constants']} constants; "
         f"{differing} declarations differ, {untypable} cannot match because"
         " registered classes are siblings"

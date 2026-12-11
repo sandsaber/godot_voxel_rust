@@ -190,4 +190,10 @@ run_godot_check "modifiers" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" modifiers.tscn
 
 echo
+echo
+echo ">> [12/12] LOD terrain API (region extent, look, collision by level, debug draw, scene dump)..."
+run_godot_check "lod terrain api" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" lod_terrain_api.tscn
+
+echo
 echo ">> all smoke tests complete"

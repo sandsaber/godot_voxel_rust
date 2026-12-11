@@ -234,6 +234,36 @@ func _ready() -> void:
 	#     LZ4-compressed PackedByteArray (R9 smoke coverage: pinned static API).
 	block_serializer_round_trips_bytes()
 
+	# 13. A property declares the setter and getter Godot calls for it. A
+	#     script written against upstream calls them by name, so they must be
+	#     the names upstream binds, whatever the Rust functions are called.
+	#     (`api/compare_upstream.py` checks them all; these are the ones a
+	#     port once named otherwise.)
+	var upstream_accessors := [
+		["VoxelTerrain", "is_automatic_loading_enabled"],
+		["VoxelTerrain", "set_automatic_loading_enabled"],
+		["VoxelTerrain", "set_mesh_block_size"],
+		["VoxelTerrain", "get_generator_use_gpu"],
+		["VoxelTerrain", "set_generator_use_gpu"],
+		["VoxelLodTerrain", "debug_get_draw_shadow_occluders"],
+		["VoxelLodTerrain", "debug_set_draw_shadow_occluders"],
+		["VoxelBlockyModel", "get_color"],
+		["VoxelBlockyModel", "set_color"],
+		["VoxelInstanceLibraryMultiMeshItem", "_get_mesh_lod0"],
+		["VoxelInstanceLibraryMultiMeshItem", "_set_mesh_lod3"],
+		["VoxelInstanceLibraryMultiMeshItem", "_get_mesh_lod1_distance_ratio"],
+		["VoxelInstanceLibraryMultiMeshItem", "_set_mesh_lod_distance_ratios"],
+	]
+	var unnamed := []
+	for entry: Array in upstream_accessors:
+		if not ClassDB.class_has_method(entry[0], entry[1], true):
+			unnamed.append("%s.%s" % [entry[0], entry[1]])
+	_ok(
+		unnamed.is_empty(),
+		"properties answer to the accessors upstream binds (%d checks)" % upstream_accessors.size()
+		if unnamed.is_empty() else
+		"accessors upstream binds are missing: %s" % str(unnamed))
+
 	print("=== result: %d failure(s) ===" % failures)
 	get_tree().quit(1 if failures > 0 else 0)
 

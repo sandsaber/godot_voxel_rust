@@ -11,12 +11,13 @@ The **fixed-LOD and Variable LOD runtimes are functional**: the extension loads
 in Godot 4.7+ and the paging/generation/meshing, editing, remeshing, RegionFiles
 persistence, transition masks, topology events, collision_surface paths and
 instancing run end-to-end. Canonical API compatibility is still partial: of the
-73 documented classes, 23 are complete, 40 are partial and 10 are deferred, and
+73 documented classes, 24 are complete, 39 are partial and 10 are deferred, and
 `api/compare_upstream.py` finds 61 methods, 46 properties, 3 signals and 22
-constants missing against the pinned commit. Sixteen declarations differ in
-the type of an argument or property: gdext cannot register an abstract base or
-make one extension class inherit another, so the binding takes or gives the
-base `Resource` there.
+constants missing against the pinned commit, and no setter or getter missing
+of a property that is there. Sixteen declarations differ in the type of an
+argument or property: gdext cannot register an abstract base or make one
+extension class inherit another, so the binding takes or gives the base
+`Resource` there.
 
 At upstream commit `44ef4bf1e9914fed7c02b5577c494ff11342d2d2`, the documented
 API contains 73 public classes. The machine-readable
@@ -72,14 +73,14 @@ terrain.add_child(viewer)   # viewer must be a child of the terrain
 ### Verified
 
 Tested headless against Godot 4.7.2.stable on Linux x86_64 (2026-12-11).
-The `smoke_test/` Godot project ships eleven runnable checks plus a driver script.
+The `smoke_test/` Godot project ships twelve runnable checks plus a driver script.
 
 **Reproducing on a clean checkout** — the compiled library is a git-ignored build
 artifact, so build it first. The driver does everything:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 11 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 12 checks
 ./voxel-gdext/smoke_test/run_smoke_test.sh --release
 ```
 
@@ -117,6 +118,9 @@ It (1) `cargo build`s `voxel-gdext`, (2) copies the `.so`/`.dylib` next to the
 - **`voxel_tool.tscn`** — the buffer, terrain and LOD-terrain tools
   (sphere/box/hemisphere/paste, rays, channels) and `VoxelMeshSDF` baking a
   Godot mesh in four modes, painted with `do_mesh`.
+- **`lod_terrain_api.tscn`** — a `VoxelLodTerrain` with the look of its node,
+  collision on the finest level only, its region extent, the debug draw of
+  metadata and edited blocks, and its scene dump.
 - **`modifiers.tscn`** — `VoxelModifierSphere` and `VoxelModifierMesh` as
   children of a `VoxelLodTerrain`: carving and adding on placement, restoring
   after a move or removal, hand edits kept, a modifier present while blocks

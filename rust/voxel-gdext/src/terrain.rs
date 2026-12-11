@@ -578,6 +578,7 @@ pub(crate) fn tracked_flush(
 pub(crate) fn data_block_enter_info(
     core: &VoxelTerrainCore,
     block_position: Vector3i,
+    network_peer_id: i32,
 ) -> Gd<crate::resources::VoxelDataBlockEnterInfoGD> {
     let snapshot = core.data().block_snapshot(block_position, 0);
     let voxels_edited = snapshot.as_ref().is_some_and(|block| block.is_edited());
@@ -588,9 +589,69 @@ pub(crate) fn data_block_enter_info(
         });
     crate::resources::VoxelDataBlockEnterInfoGD::new(
         godot_vector3i_from_core(block_position),
+        network_peer_id,
         voxels_edited,
         voxels,
     )
+}
+
+/// What a terrain needs to know of a viewer beyond what the core takes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ViewerScript {
+    /// The network peer the viewer stands for.
+    pub(crate) network_peer_id: i32,
+    /// Whether the viewer asks to be told of the data blocks entering its
+    /// reach.
+    pub(crate) requires_data_block_notifications: bool,
+}
+
+/// The viewers among `children` for the core, each with its
+/// [`ViewerScript`] at the same index.
+pub(crate) fn collect_child_viewers_with_scripts<I>(
+    children: I,
+    terrain_transform: Transform3D,
+    log_prefix: &str,
+    distance: impl FnMut(i32) -> i32,
+    generate_collision: bool,
+) -> (Vec<ViewerUpdate>, Vec<ViewerScript>)
+where
+    I: IntoIterator<Item = Gd<Node>>,
+{
+    let mut scripts = Vec::new();
+    let viewers = collect_child_viewers_with(
+        children,
+        terrain_transform,
+        log_prefix,
+        distance,
+        generate_collision,
+        Some(&mut scripts),
+    );
+    (viewers, scripts)
+}
+
+/// Whether the data block at `position` lies within what `viewer` watches:
+/// its reach is as wide on each side of it as its view distance.
+fn viewer_watches_block(viewer: &ViewerUpdate, position: Vector3i, block_size: i32) -> bool {
+    let center = [
+        i64::from(viewer.world_position_voxels.x),
+        i64::from(viewer.world_position_voxels.y),
+        i64::from(viewer.world_position_voxels.z),
+    ];
+    let reach = [
+        i64::from(viewer.horizontal_view_distance_voxels),
+        i64::from(viewer.vertical_view_distance_voxels),
+        i64::from(viewer.horizontal_view_distance_voxels),
+    ];
+    let block = [
+        i64::from(position.x),
+        i64::from(position.y),
+        i64::from(position.z),
+    ];
+    let block_size = i64::from(block_size);
+    (0..3).all(|axis| {
+        let low = block[axis] * block_size;
+        low <= center[axis] + reach[axis] && low + block_size > center[axis] - reach[axis]
+    })
 }
 
 /// `debug_get_data_block_info` of the terrains: `loading_state` is 2 when the
@@ -723,7 +784,6 @@ pub(crate) fn sdf_top_down_images(
         if shift >= 31 {
             break;
         }
-        let block_edge = 1i32 << shift;
         let mut pixels = Vec::with_capacity((width * height * 2) as usize);
         for row in 0..height {
             for column in 0..width {
@@ -738,11 +798,18 @@ pub(crate) fn sdf_top_down_images(
                     ))
                 });
                 let shade = sample.and_then(|voxel| {
-                    let mask = block_edge - 1;
-                    let local = Vector3i::new(voxel.x & mask, voxel.y & mask, voxel.z & mask);
+                    // `voxel` counts in LOD0 units: its block at this level,
+                    // and its place in it once the bits of the level are gone.
+                    let block_mask = (1i32 << block_size_po2) - 1;
+                    let in_block = Vector3i::new(
+                        (voxel.x >> lod_index) & block_mask,
+                        (voxel.y >> lod_index) & block_mask,
+                        (voxel.z >> lod_index) & block_mask,
+                    );
                     core.data()
                         .with_resident_voxels(voxel >> shift, lod_index, |voxels| {
-                            let sdf = voxels.get_voxel_f(local.x, local.y, local.z, sdf_channel);
+                            let sdf =
+                                voxels.get_voxel_f(in_block.x, in_block.y, in_block.z, sdf_channel);
                             ((0.5 + 0.5 * sdf).clamp(0.0, 1.0) * 255.0).round() as u8
                         })
                 });
@@ -1017,8 +1084,22 @@ pub struct VoxelTerrain {
     debug_draw_volume_bounds_value: bool,
     debug_draw_voxel_metadata_value: bool,
     use_gpu_generation_value: bool,
+    /// Upstream `VoxelNode` gives the terrain its look; the terrain nodes
+    /// cannot inherit it here, so each holds its own.
+    render_layers_mask_value: i32,
+    gi_mode_value: i32,
+    cast_shadow_value: i32,
+    /// The GDScript-facing `render_layers_mask` property.
+    #[var(get = get_render_layers_mask, set = set_render_layers_mask)]
+    render_layers_mask: PhantomVar<i32>,
+    /// The GDScript-facing `gi_mode` property.
+    #[var(get = get_gi_mode, set = set_gi_mode)]
+    gi_mode: PhantomVar<i32>,
+    /// The GDScript-facing `cast_shadow` property.
+    #[var(get = get_cast_shadow, set = set_cast_shadow)]
+    cast_shadow: PhantomVar<i32>,
     /// The pinned GDScript-facing `automatic_loading_enabled` property.
-    #[var(get = get_automatic_loading_enabled, set = set_automatic_loading_enabled)]
+    #[var(get = is_automatic_loading_enabled, set = set_automatic_loading_enabled)]
     automatic_loading_enabled: PhantomVar<bool>,
     /// The pinned GDScript-facing `max_view_distance` property.
     #[var(get = get_max_view_distance, set = set_max_view_distance)]
@@ -1045,7 +1126,7 @@ pub struct VoxelTerrain {
     #[var(get = get_debug_draw_enabled, set = set_debug_draw_enabled)]
     debug_draw_enabled: PhantomVar<bool>,
     /// The pinned GDScript-facing `debug_draw_shadow_occluders_value` property.
-    #[var(get = get_debug_draw_shadow_occluders, set = set_debug_draw_shadow_occluders)]
+    #[var(get = debug_get_draw_shadow_occluders, set = debug_set_draw_shadow_occluders)]
     debug_draw_shadow_occluders: PhantomVar<bool>,
     /// The pinned GDScript-facing `debug_draw_visual_and_collision_blocks_value` property.
     #[var(get = get_debug_draw_visual_and_collision_blocks, set = set_debug_draw_visual_and_collision_blocks)]
@@ -1059,8 +1140,8 @@ pub struct VoxelTerrain {
     /// The pinned GDScript-facing `bounds` property.
     #[var(get = get_bounds, set = set_bounds)]
     bounds: PhantomVar<Aabb>,
-    /// The pinned GDScript-facing `use_gpu_generation_value` property (stubbed).
-    #[var(get = get_use_gpu_generation, set = set_use_gpu_generation)]
+    /// The pinned GDScript-facing `use_gpu_generation` property.
+    #[var(get = get_generator_use_gpu, set = set_generator_use_gpu)]
     use_gpu_generation: PhantomVar<bool>,
 }
 
@@ -1083,7 +1164,7 @@ impl INode3D for VoxelTerrain {
             material_override_value: None,
             material_override: PhantomVar::default(),
             generate_collisions: PhantomVar::default(),
-            generate_collision: false,
+            generate_collision: true,
             automatic_loading_enabled_value: true,
             max_view_distance_value: 192,
             collision_layer_value: 1,
@@ -1098,6 +1179,12 @@ impl INode3D for VoxelTerrain {
             debug_draw_volume_bounds_value: false,
             debug_draw_voxel_metadata_value: false,
             use_gpu_generation_value: false,
+            render_layers_mask_value: 1,
+            gi_mode_value: 0,
+            cast_shadow_value: 1,
+            render_layers_mask: PhantomVar::default(),
+            gi_mode: PhantomVar::default(),
+            cast_shadow: PhantomVar::default(),
             automatic_loading_enabled: PhantomVar::default(),
             max_view_distance: PhantomVar::default(),
             collision_layer: PhantomVar::default(),
@@ -1181,7 +1268,7 @@ impl INode3D for VoxelTerrain {
         if self.core.is_none() {
             return;
         }
-        let viewers = collect_child_viewers(
+        let (viewers, viewer_scripts) = collect_child_viewers_with_scripts(
             self.base().get_children().iter_shared(),
             self.base().get_global_transform(),
             "VoxelTerrain",
@@ -1200,14 +1287,34 @@ impl INode3D for VoxelTerrain {
                     // events produced this tick, with block positions like
                     // upstream. godot-rust allows only one signal configured
                     // per `signals()` borrow, so re-acquire it per emit.
-                    let entered: Vec<Gd<crate::resources::VoxelDataBlockEnterInfoGD>> = if self
-                        .block_enter_notification_enabled_value
+                    // A block is told apart to every viewer when the node asks
+                    // for it, and to a viewer that asks for it itself when the
+                    // block is within its reach.
+                    let tell_all = self.block_enter_notification_enabled_value;
+                    let block_size = i32::try_from(core.data().block_size()).unwrap_or(16);
+                    let asking_exists = viewer_scripts
+                        .iter()
+                        .any(|script| script.requires_data_block_notifications);
+                    let entered: Vec<Gd<crate::resources::VoxelDataBlockEnterInfoGD>> = if tell_all
+                        || asking_exists
                     {
                         events
                                 .iter()
                                 .filter_map(|event| match event {
                                     voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::DataBlockLoaded(loc) => {
-                                        Some(data_block_enter_info(core, loc.position))
+                                        // The first viewer asking for it that watches the block.
+                                        let asking = viewers.iter().enumerate().find(|(index, viewer)| {
+                                            viewer_scripts.get(*index).is_some_and(|script| {
+                                                script.requires_data_block_notifications
+                                            }) && viewer_watches_block(viewer, loc.position, block_size)
+                                        });
+                                        if !tell_all && asking.is_none() {
+                                            return None;
+                                        }
+                                        let peer_id = asking
+                                            .and_then(|(index, _)| viewer_scripts.get(index))
+                                            .map_or(0, |script| script.network_peer_id);
+                                        Some(data_block_enter_info(core, loc.position, peer_id))
                                     }
                                     _ => None,
                                 })
@@ -1275,6 +1382,7 @@ impl INode3D for VoxelTerrain {
         for op in pending_ops {
             self.apply_render_op(op);
         }
+        self.refresh_debug_draw();
     }
 
     fn exit_tree(&mut self) {
@@ -1296,6 +1404,12 @@ impl INode3D for VoxelTerrain {
         }
         // Every mesh block is gone, so the counter advances.
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
+        crate::debug_draw::refresh_debug_overlay(
+            &mut self.to_gd().upcast::<Node3D>(),
+            None,
+            false,
+            crate::debug_draw::DebugDrawFlags::default(),
+        );
         self.render_state.reset();
     }
 }
@@ -1324,6 +1438,20 @@ mod stream_selection_tests {
     #[test]
     fn clamp_view_distance_saturates_before_narrowing_to_i32() {
         assert_eq!(clamp_view_distance(i64::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn a_viewer_streams_in_the_editor_only_when_it_says_so() {
+        assert!(
+            viewer_streams(false, false),
+            "in a game, every viewer works"
+        );
+        assert!(viewer_streams(false, true));
+        assert!(
+            !viewer_streams(true, false),
+            "in the editor, a viewer is off unless it opts in"
+        );
+        assert!(viewer_streams(true, true));
     }
 
     #[test]
@@ -2331,6 +2459,53 @@ pub(crate) fn viewer_vertical_distance(horizontal: i32, ratio: f32) -> i32 {
     scaled.round().clamp(0.0, f64::from(i32::MAX)) as i32
 }
 
+/// How the meshes of a terrain node look: the members upstream `VoxelNode`
+/// gives it, which the terrain nodes cannot inherit here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeLook {
+    /// The layers the meshes render on. Upstream default 1.
+    pub(crate) render_layers_mask: i32,
+    /// A `GeometryInstance3D.GIMode`. Upstream default `GI_MODE_DISABLED`.
+    pub(crate) gi_mode: i32,
+    /// A `GeometryInstance3D.ShadowCastingSetting`. Upstream default
+    /// `SHADOW_CASTING_SETTING_ON`.
+    pub(crate) cast_shadow: i32,
+}
+
+impl Default for NodeLook {
+    fn default() -> Self {
+        Self {
+            render_layers_mask: 1,
+            gi_mode: 0,
+            cast_shadow: 1,
+        }
+    }
+}
+
+impl NodeLook {
+    /// Give a mesh instance the look.
+    pub(crate) fn apply(&self, instance: &mut Gd<MeshInstance3D>) {
+        use godot::classes::geometry_instance_3d::{GiMode, ShadowCastingSetting};
+        instance.set_layer_mask(self.render_layers_mask as u32);
+        if let Some(mode) = GiMode::try_from_ord(self.gi_mode) {
+            instance.set_gi_mode(mode);
+        }
+        if let Some(mode) = ShadowCastingSetting::try_from_ord(self.cast_shadow) {
+            instance.set_cast_shadows_setting(mode);
+        }
+    }
+
+    /// Give the look to every block of the map.
+    pub(crate) fn apply_to_all(
+        &self,
+        mesh_instances: &mut HashMap<MeshBlockRenderId, RenderedMeshBlock>,
+    ) {
+        for rendered in mesh_instances.values_mut() {
+            self.apply(&mut rendered.instance);
+        }
+    }
+}
+
 /// Physics bits applied to each block `StaticBody3D`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CollisionBodySettings {
@@ -2784,6 +2959,55 @@ impl VoxelTerrain {
         self.block_enter_notification_enabled_value
     }
 
+    /// The layers the meshes of the terrain render on. Upstream default 1.
+    #[func]
+    fn get_render_layers_mask(&self) -> i32 {
+        self.render_layers_mask_value
+    }
+
+    #[func]
+    fn set_render_layers_mask(&mut self, mask: i32) {
+        self.render_layers_mask_value = mask;
+        self.apply_look();
+    }
+
+    /// How the meshes of the terrain take global illumination, as a
+    /// `GeometryInstance3D.GIMode`. Upstream default `GI_MODE_DISABLED`.
+    #[func]
+    fn get_gi_mode(&self) -> i32 {
+        self.gi_mode_value
+    }
+
+    #[func]
+    fn set_gi_mode(&mut self, mode: i32) {
+        if !(0..=3).contains(&mode) {
+            godot_error!("VoxelTerrain.set_gi_mode: mode must be one of GeometryInstance3D.GIMode");
+            return;
+        }
+        self.gi_mode_value = mode;
+        self.apply_look();
+    }
+
+    /// How the meshes of the terrain cast shadows, as a
+    /// `GeometryInstance3D.ShadowCastingSetting`. Upstream default
+    /// `SHADOW_CASTING_SETTING_ON`.
+    #[func]
+    fn get_cast_shadow(&self) -> i32 {
+        self.cast_shadow_value
+    }
+
+    #[func]
+    fn set_cast_shadow(&mut self, mode: i32) {
+        if !(0..=3).contains(&mode) {
+            godot_error!(
+                "VoxelTerrain.set_cast_shadow: mode must be one of GeometryInstance3D.ShadowCastingSetting"
+            );
+            return;
+        }
+        self.cast_shadow_value = mode;
+        self.apply_look();
+    }
+
     /// Accessors of the debug draw flags under their upstream names.
     #[func]
     fn debug_is_draw_enabled(&self) -> bool {
@@ -2792,7 +3016,7 @@ impl VoxelTerrain {
 
     #[func]
     fn debug_set_draw_enabled(&mut self, enabled: bool) {
-        self.debug_draw_enabled_value = enabled;
+        self.set_debug_draw_enabled(enabled);
     }
 
     #[func]
@@ -2805,7 +3029,7 @@ impl VoxelTerrain {
         self.debug_draw_shadow_occluders_value = enabled;
     }
 
-    /// Accessors of `use_gpu_generation` under their upstream names.
+    /// Accessors of `use_gpu_generation` under the names upstream binds.
     #[func]
     fn get_generator_use_gpu(&self) -> bool {
         self.use_gpu_generation_value
@@ -2813,6 +3037,11 @@ impl VoxelTerrain {
 
     #[func]
     fn set_generator_use_gpu(&mut self, enabled: bool) {
+        if enabled {
+            godot_error!(
+                "VoxelTerrain.set_generator_use_gpu: GPU generation is intentionally deferred in this build"
+            );
+        }
         self.use_gpu_generation_value = enabled;
     }
 
@@ -2908,6 +3137,18 @@ impl VoxelTerrain {
     /// DebugDrawFlag: sentinel count of debug draw flags.
     #[constant]
     const DEBUG_DRAW_FLAGS_COUNT: i64 = 3;
+
+    /// With `convert_to_nodes`: also what a child `VoxelInstancer` shows.
+    /// Upstream binds these on `VoxelNode`, which this class cannot inherit.
+    #[constant]
+    const NODE_CONVERSION_INCLUDE_INSTANCER: i64 = NODE_CONVERSION_INCLUDE_INSTANCER;
+    /// With `convert_to_nodes`: also the blocks that are invisible.
+    #[constant]
+    const NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS: i64 = NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS;
+    /// With `convert_to_nodes`: also the material of the blocks.
+    #[constant]
+    const NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES: i64 =
+        NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES;
 
     // -----------------------------------------------------------------
     // Pinned VoxelTerrain methods (the canonical GDScript surface).
@@ -3042,8 +3283,13 @@ impl VoxelTerrain {
         ))
     }
 
-    /// Toggles a `DebugDrawFlag` for the terrain's gizmo. No debug rendering
-    /// is performed in the headless binding, so this is a stub.
+    /// Toggles a `DebugDrawFlag` of the terrain: `DEBUG_DRAW_VOLUME_BOUNDS`
+    /// draws the bounds of the volume in white,
+    /// `DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS` a box per mesh block, yellow
+    /// when its mesh and its collision are on, green for the mesh alone and
+    /// red for collision alone, and `DEBUG_DRAW_VOXEL_METADATA` a box per
+    /// voxel that has metadata. They show while the draw is on, as lines
+    /// through the terrain.
     #[func]
     fn debug_set_draw_flag(&mut self, flag_index: i64, enabled: bool) {
         match flag_index {
@@ -3058,12 +3304,13 @@ impl VoxelTerrain {
             }
             _ => {
                 godot_error!("VoxelTerrain.debug_set_draw_flag: unknown flag index {flag_index}");
+                return;
             }
         }
+        self.refresh_debug_draw();
     }
 
-    /// Returns the current value of a `DebugDrawFlag`. No debug rendering is
-    /// performed in the headless binding; this reports the stored flag value.
+    /// Returns the current value of a `DebugDrawFlag`.
     #[func]
     fn debug_get_draw_flag(&self, flag_index: i64) -> bool {
         match flag_index {
@@ -3079,16 +3326,82 @@ impl VoxelTerrain {
         }
     }
 
-    /// Returns the IDs of viewer-network peers that have an active presence
-    /// in the given area. Networking is not implemented in the binding; this
-    /// always returns an empty array.
+    /// The network peer IDs of the viewers whose reach covers part of the
+    /// box, in the order of the terrain's children. `0` for a viewer that is
+    /// not networked. A game sends the edits of that box to these peers.
     #[func]
     fn get_viewer_network_peer_ids_in_area(
         &self,
-        _area_origin: Vector3iGd,
-        _area_size: Vector3iGd,
+        area_origin: Vector3iGd,
+        area_size: Vector3iGd,
     ) -> PackedInt32Array {
-        PackedInt32Array::new()
+        let mut ids = PackedInt32Array::new();
+        let area = voxel_core::math::Box3i::new(
+            core_vector3i_from_godot(area_origin),
+            core_vector3i_from_godot(area_size),
+        );
+        if area.is_empty() {
+            return ids;
+        }
+        // The terrain loads no further than this around a viewer.
+        let max_distance = i64::from(self.max_view_distance_value.max(0));
+        let low = [
+            i64::from(area.position.x),
+            i64::from(area.position.y),
+            i64::from(area.position.z),
+        ];
+        let high = [
+            low[0] + i64::from(area.size.x),
+            low[1] + i64::from(area.size.y),
+            low[2] + i64::from(area.size.z),
+        ];
+        let editor_hint = godot::classes::Engine::singleton().is_editor_hint();
+        for child in self.base().get_children().iter_shared() {
+            let Ok(viewer) = child.clone().try_cast::<VoxelViewer>() else {
+                continue;
+            };
+            let bound = viewer.bind();
+            if !viewer_streams(editor_hint, bound.enabled_in_editor) {
+                continue;
+            }
+            let horizontal =
+                clamp_view_distance(i64::from(bound.view_distance_voxels()).min(max_distance));
+            let vertical = clamp_view_distance(
+                i64::from(viewer_vertical_distance(
+                    horizontal,
+                    bound.get_view_distance_vertical_ratio(),
+                ))
+                .min(max_distance),
+            );
+            let Ok((position, horizontal, vertical)) = viewer_in_terrain_space(
+                self.base().get_global_transform(),
+                bound.get_world_position(),
+                horizontal,
+                vertical,
+            ) else {
+                continue;
+            };
+            let peer_id = bound.get_network_peer_id();
+            drop(bound);
+            let center = [
+                i64::from(position.x),
+                i64::from(position.y),
+                i64::from(position.z),
+            ];
+            let reach = [
+                i64::from(horizontal),
+                i64::from(vertical),
+                i64::from(horizontal),
+            ];
+            // The box the viewer loads is as wide as its reach on each side.
+            let reaches = (0..3).all(|axis| {
+                low[axis] <= center[axis] + reach[axis] && high[axis] > center[axis] - reach[axis]
+            });
+            if reaches {
+                ids.push(peer_id);
+            }
+        }
+        ids
     }
 
     /// Called with the blocks of each committed edit while
@@ -3119,13 +3432,14 @@ impl VoxelTerrain {
     #[func]
     fn set_generate_collisions(&mut self, enabled: bool) {
         self.generate_collision = enabled;
+        self.refresh_collision_bodies();
     }
 
     /// Whether the terrain automatically loads data blocks around viewers.
     /// Backed by the live core when one exists; otherwise the inspector value
     /// (defaulting to `true`) is honored on the next `_ready`.
     #[func]
-    fn get_automatic_loading_enabled(&self) -> bool {
+    fn is_automatic_loading_enabled(&self) -> bool {
         match self.core.as_ref() {
             Some(core) => core.automatic_loading_enabled,
             None => self.automatic_loading_enabled_value,
@@ -3203,8 +3517,8 @@ impl VoxelTerrain {
         self.refresh_collision_bodies();
     }
 
-    /// Mesh block size in voxels (read-only). Reflects the live core's data
-    /// block size when one exists, otherwise the inspector default of 16.
+    /// Mesh block size in voxels: the live core's data block size when one
+    /// exists, otherwise the inspector default of 16.
     #[func]
     pub(crate) fn get_mesh_block_size(&self) -> i32 {
         match self.core.as_ref() {
@@ -3213,8 +3527,56 @@ impl VoxelTerrain {
         }
     }
 
-    /// When `true`, emits `block_loaded`/`block_unloaded` style notifications
-    /// for edited areas. Stubbed: not surfaced to voxel-core.
+    /// This terrain as plain nodes, under the method upstream `VoxelNode`
+    /// gives it: a `Node3D` with the name and transform of this node, holding
+    /// a `MeshInstance3D` per visible mesh block, named `Block_{x}_{y}_{z}`,
+    /// with its mesh, its transform and the look of the terrain. The flags
+    /// `NODE_CONVERSION_INCLUDE_*` bring the invisible blocks, the material
+    /// and what a child `VoxelInstancer` shows. The nodes are in no tree: the
+    /// caller owns them.
+    #[func]
+    fn convert_to_nodes(&self, flags: i64) -> Option<Gd<Node3D>> {
+        let mut root = Node3D::new_alloc();
+        root.set_name(&self.base().get_name());
+        root.set_transform(self.base().get_transform());
+        let look = self.look();
+        let material = converted_material(self.material_override_value.as_ref(), flags);
+        let mut blocks: Vec<_> = self.mesh_instances.iter().collect();
+        blocks.sort_unstable_by_key(|(id, _)| {
+            (
+                id.position_in_blocks.x,
+                id.position_in_blocks.y,
+                id.position_in_blocks.z,
+            )
+        });
+        for (id, rendered) in blocks {
+            let p = id.position_in_blocks;
+            let name = format!("Block_{}_{}_{}", p.x, p.y, p.z);
+            if let Some(converted) =
+                converted_block(&rendered.instance, &name, look, material.as_ref(), flags)
+            {
+                root.add_child(&converted);
+            }
+        }
+        if conversion_has(flags, Self::NODE_CONVERSION_INCLUDE_INSTANCER) {
+            add_instancer_nodes(&self.to_gd().upcast::<Node>(), &mut root);
+        }
+        Some(root)
+    }
+
+    /// Upstream also accepts 32 there. This port meshes blocks of the data
+    /// block size, so the size in use is the only one it can take.
+    #[func]
+    fn set_mesh_block_size(&mut self, size: i32) {
+        let current = self.get_mesh_block_size();
+        if size != current {
+            godot_error!(
+                "VoxelTerrain.set_mesh_block_size: only {current} is supported in this build, not {size}"
+            );
+        }
+    }
+
+    /// When `true`, `_on_area_edited` reports every edited area.
     #[func]
     fn get_area_edit_notification_enabled(&self) -> bool {
         self.area_edit_notification_enabled_value
@@ -3225,8 +3587,8 @@ impl VoxelTerrain {
         self.area_edit_notification_enabled_value = enabled;
     }
 
-    /// When `true`, emits `block_entered` notifications when data blocks
-    /// enter the streaming area. Stubbed: not surfaced to voxel-core.
+    /// When `true`, `_on_data_block_entered` reports every data block the
+    /// terrain loads. Off, only the viewers asking for them are told.
     #[func]
     fn get_block_enter_notification_enabled(&self) -> bool {
         self.block_enter_notification_enabled_value
@@ -3237,8 +3599,7 @@ impl VoxelTerrain {
         self.block_enter_notification_enabled_value = enabled;
     }
 
-    /// Master toggle for the terrain's debug gizmo rendering. Stubbed: no
-    /// debug rendering is performed in the headless binding.
+    /// Master toggle for the terrain's debug draw.
     #[func]
     fn get_debug_draw_enabled(&self) -> bool {
         self.debug_draw_enabled_value
@@ -3247,10 +3608,15 @@ impl VoxelTerrain {
     #[func]
     fn set_debug_draw_enabled(&mut self, enabled: bool) {
         self.debug_draw_enabled_value = enabled;
+        if enabled {
+            self.refresh_debug_draw();
+        } else {
+            self.clear_debug_draw();
+        }
     }
 
-    /// Debug-draw flag for shadow occluders. Stubbed: no debug rendering is
-    /// performed in the headless binding.
+    /// Debug-draw flag for shadow occluders. Shadows are drawn by the
+    /// renderer, not by this node: the value is kept for the inspector.
     #[func]
     fn get_debug_draw_shadow_occluders(&self) -> bool {
         self.debug_draw_shadow_occluders_value
@@ -3261,8 +3627,7 @@ impl VoxelTerrain {
         self.debug_draw_shadow_occluders_value = enabled;
     }
 
-    /// Debug-draw flag for the visual and collision block bounds. Stubbed:
-    /// no debug rendering is performed in the headless binding.
+    /// Debug-draw flag for the mesh blocks, by their visual and collision.
     #[func]
     fn get_debug_draw_visual_and_collision_blocks(&self) -> bool {
         self.debug_draw_visual_and_collision_blocks_value
@@ -3271,10 +3636,10 @@ impl VoxelTerrain {
     #[func]
     fn set_debug_draw_visual_and_collision_blocks(&mut self, enabled: bool) {
         self.debug_draw_visual_and_collision_blocks_value = enabled;
+        self.refresh_debug_draw();
     }
 
-    /// Debug-draw flag for the streamed volume bounds. Stubbed: no debug
-    /// rendering is performed in the headless binding.
+    /// Debug-draw flag for the bounds of the volume.
     #[func]
     fn get_debug_draw_volume_bounds(&self) -> bool {
         self.debug_draw_volume_bounds_value
@@ -3283,10 +3648,10 @@ impl VoxelTerrain {
     #[func]
     fn set_debug_draw_volume_bounds(&mut self, enabled: bool) {
         self.debug_draw_volume_bounds_value = enabled;
+        self.refresh_debug_draw();
     }
 
-    /// Debug-draw flag for voxel-metadata markers. Stubbed: no debug
-    /// rendering is performed in the headless binding.
+    /// Debug-draw flag for the voxels that have metadata.
     #[func]
     fn get_debug_draw_voxel_metadata(&self) -> bool {
         self.debug_draw_voxel_metadata_value
@@ -3295,25 +3660,7 @@ impl VoxelTerrain {
     #[func]
     fn set_debug_draw_voxel_metadata(&mut self, enabled: bool) {
         self.debug_draw_voxel_metadata_value = enabled;
-    }
-
-    /// When `true`, mesh generation runs on the GPU. GPU generation is
-    /// intentionally deferred in the binding (see AGENTS.md); the value is
-    /// stored faithfully so GDScript reads round-trip but always reports
-    /// `false`-style behavior at runtime.
-    #[func]
-    fn get_use_gpu_generation(&self) -> bool {
-        self.use_gpu_generation_value
-    }
-
-    #[func]
-    fn set_use_gpu_generation(&mut self, enabled: bool) {
-        if enabled {
-            godot_error!(
-                "VoxelTerrain.set_use_gpu_generation: GPU generation is intentionally deferred in this build"
-            );
-        }
-        self.use_gpu_generation_value = enabled;
+        self.refresh_debug_draw();
     }
 }
 
@@ -3336,10 +3683,19 @@ impl VoxelTerrain {
         )
     }
 
+    fn collision_policy(&self) -> CollisionPolicy {
+        CollisionPolicy {
+            enabled: self.generate_collision,
+            // One level of detail, which always gets collision.
+            lod_count: 0,
+            settings: self.collision_settings(),
+        }
+    }
+
     fn refresh_collision_bodies(&mut self) {
-        let settings = self.collision_settings();
+        let policy = self.collision_policy();
         for rendered in self.mesh_instances.values_mut() {
-            apply_render_activity(rendered, self.generate_collision, settings);
+            policy.apply_activity(rendered, 0);
         }
     }
 }
@@ -3457,16 +3813,72 @@ impl VoxelTerrain {
         // counter advances, so it misses no path that touches a mesh.
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
         let material_override = self.material_override_value.clone();
-        let generate_collision = self.generate_collision;
-        let collision_settings = self.collision_settings();
+        let style = RenderBlockStyle {
+            material_override: material_override.as_ref(),
+            look: self.look(),
+            collision: self.collision_policy(),
+        };
         let mut base_node = self.to_gd().upcast::<Node3D>();
-        apply_pending_render_op(
-            op,
-            &mut self.mesh_instances,
-            &mut base_node,
-            material_override.as_ref(),
-            generate_collision,
-            collision_settings,
+        apply_pending_render_op(op, &mut self.mesh_instances, &mut base_node, style);
+    }
+
+    fn look(&self) -> NodeLook {
+        NodeLook {
+            render_layers_mask: self.render_layers_mask_value,
+            gi_mode: self.gi_mode_value,
+            cast_shadow: self.cast_shadow_value,
+        }
+    }
+
+    /// Give every mesh block the look of the node.
+    fn apply_look(&mut self) {
+        self.look().apply_to_all(&mut self.mesh_instances);
+    }
+
+    /// Take the lines of the debug draw away.
+    fn clear_debug_draw(&mut self) {
+        crate::debug_draw::refresh_debug_overlay(
+            &mut self.to_gd().upcast::<Node3D>(),
+            None,
+            false,
+            crate::debug_draw::DebugDrawFlags::default(),
+        );
+    }
+
+    /// Bring the lines of the debug draw in step with the blocks.
+    fn refresh_debug_draw(&mut self) {
+        if !self.debug_draw_enabled_value {
+            // Building the snapshot walks every resident block; skip it
+            // entirely when the overlay is off (the default).
+            return;
+        }
+        let mut snapshot = self.core.as_ref().map(|core| core.debug_snapshot());
+        // The map holds blocks without a surface, which show nothing: only
+        // those with a mesh or a collider are drawn, as upstream does.
+        if let Some(snapshot) = snapshot.as_mut() {
+            snapshot.mesh_blocks = self
+                .mesh_instances
+                .iter()
+                .map(|(id, rendered)| voxel_core::terrain::DebugMeshBlock {
+                    position: id.position_in_blocks,
+                    lod: id.lod_index,
+                    visual_active: rendered.instance.get_mesh().is_some(),
+                    collision_active: crate::terrain::has_collision_body(&rendered.instance),
+                    is_loaded: true,
+                })
+                .collect();
+        }
+        let flags = crate::debug_draw::DebugDrawFlags {
+            volume_bounds: self.debug_draw_volume_bounds_value,
+            active_visual_collision: self.debug_draw_visual_and_collision_blocks_value,
+            voxel_metadata: self.debug_draw_voxel_metadata_value,
+            ..crate::debug_draw::DebugDrawFlags::default()
+        };
+        crate::debug_draw::refresh_debug_overlay(
+            &mut self.to_gd().upcast::<Node3D>(),
+            snapshot.as_ref(),
+            self.debug_draw_enabled_value,
+            flags,
         );
     }
 }
@@ -3509,17 +3921,44 @@ pub(crate) fn collect_child_viewers<I>(
     children: I,
     terrain_transform: Transform3D,
     log_prefix: &str,
+    distance: impl FnMut(i32) -> i32,
+    generate_collision: bool,
+) -> Vec<ViewerUpdate>
+where
+    I: IntoIterator<Item = Gd<Node>>,
+{
+    collect_child_viewers_with(
+        children,
+        terrain_transform,
+        log_prefix,
+        distance,
+        generate_collision,
+        None,
+    )
+}
+
+/// [`collect_child_viewers`], also filling `scripts`, when given, with one
+/// [`ViewerScript`] per viewer it keeps.
+fn collect_child_viewers_with<I>(
+    children: I,
+    terrain_transform: Transform3D,
+    log_prefix: &str,
     mut distance: impl FnMut(i32) -> i32,
     generate_collision: bool,
+    mut scripts: Option<&mut Vec<ViewerScript>>,
 ) -> Vec<ViewerUpdate>
 where
     I: IntoIterator<Item = Gd<Node>>,
 {
     let mut viewers = Vec::new();
     let mut id = 1u32;
+    let editor_hint = godot::classes::Engine::singleton().is_editor_hint();
     for child in children {
         if let Ok(viewer) = child.try_cast::<VoxelViewer>() {
             let viewer = viewer.bind();
+            if !viewer_streams(editor_hint, viewer.enabled_in_editor) {
+                continue;
+            }
             let horizontal = viewer.view_distance_voxels();
             let vertical =
                 viewer_vertical_distance(horizontal, viewer.get_view_distance_vertical_ratio());
@@ -3532,6 +3971,13 @@ where
                 godot_error!("{log_prefix}.process: terrain transform/viewer must be finite, invertible and within coordinate range");
                 continue;
             };
+            if let Some(scripts) = scripts.as_deref_mut() {
+                scripts.push(ViewerScript {
+                    network_peer_id: viewer.get_network_peer_id(),
+                    requires_data_block_notifications: viewer
+                        .is_requiring_data_block_notifications(),
+                });
+            }
             let view_distance = distance(horizontal);
             let vertical = distance(vertical);
             viewers.push(ViewerUpdate {
@@ -3555,10 +4001,13 @@ pub(crate) fn apply_pending_render_op(
     op: PendingRenderOp,
     mesh_instances: &mut HashMap<MeshBlockRenderId, RenderedMeshBlock>,
     base: &mut Gd<Node3D>,
-    material_override: Option<&Gd<Material>>,
-    generate_collision: bool,
-    collision_settings: CollisionBodySettings,
+    style: RenderBlockStyle,
 ) {
+    let RenderBlockStyle {
+        material_override,
+        look,
+        collision: collision_policy,
+    } = style;
     match op {
         PendingRenderOp::Upload {
             id,
@@ -3584,6 +4033,7 @@ pub(crate) fn apply_pending_render_op(
                     id.position_in_blocks.z
                 ));
                 instance.set_visible(false);
+                look.apply(&mut instance);
                 base.add_child(&instance);
                 RenderedMeshBlock {
                     revision: 0,
@@ -3603,13 +4053,20 @@ pub(crate) fn apply_pending_render_op(
                 rendered.instance.set_material_override(material);
             }
             apply_transition_mask(&mut rendered.instance, transition_mask);
+            // A level without collision gets no body: shapes are expensive,
+            // and a block gets its collision when it is next meshed.
             clear_block_collision(&mut rendered.instance);
-            if !collision.is_empty() {
-                create_block_collision(&mut rendered.instance, &collision, &id, collision_settings);
+            if !collision.is_empty() && collision_policy.wanted_at(id.lod_index) {
+                create_block_collision(
+                    &mut rendered.instance,
+                    &collision,
+                    &id,
+                    collision_policy.settings,
+                );
             }
             rendered.revision = revision;
             rendered.activity = activity;
-            apply_render_activity(rendered, generate_collision, collision_settings);
+            collision_policy.apply_activity(rendered, id.lod_index);
         }
         PendingRenderOp::Remove { id } => {
             if let Some(mut old) = mesh_instances.remove(&id) {
@@ -3619,7 +4076,7 @@ pub(crate) fn apply_pending_render_op(
         PendingRenderOp::SetActivity { id, activity } => {
             if let Some(rendered) = mesh_instances.get_mut(&id) {
                 rendered.activity = activity;
-                apply_render_activity(rendered, generate_collision, collision_settings);
+                collision_policy.apply_activity(rendered, id.lod_index);
             }
         }
         PendingRenderOp::UpdateTransitionMask { id, mask } => {
@@ -3628,6 +4085,117 @@ pub(crate) fn apply_pending_render_op(
             }
         }
     }
+}
+
+/// Whether a mesh instance holds a collision body.
+pub(crate) fn has_collision_body(instance: &Gd<MeshInstance3D>) -> bool {
+    instance
+        .get_children()
+        .iter_shared()
+        .any(|child| child.try_cast::<StaticBody3D>().is_ok())
+}
+
+/// Which levels of a terrain get colliders, and the physics bits their
+/// bodies get.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CollisionPolicy {
+    /// Whether the terrain makes colliders at all.
+    pub(crate) enabled: bool,
+    /// How many levels have collision: `0` for all of them.
+    pub(crate) lod_count: u8,
+    pub(crate) settings: CollisionBodySettings,
+}
+
+impl CollisionPolicy {
+    /// Whether a block at `lod_index` gets collision: every level while
+    /// `lod_count` is `0`, the first `lod_count` ones otherwise.
+    pub(crate) fn wanted_at(&self, lod_index: u8) -> bool {
+        self.enabled && (self.lod_count == 0 || lod_index < self.lod_count)
+    }
+
+    /// Show or hide what the block already has: its mesh when its visuals
+    /// are wanted, its colliders when the policy wants them at its level.
+    pub(crate) fn apply_activity(&self, rendered: &mut RenderedMeshBlock, lod_index: u8) {
+        apply_render_activity(rendered, self.wanted_at(lod_index), self.settings);
+    }
+}
+
+/// Flags of `convert_to_nodes`, as upstream `VoxelNode` binds them.
+pub(crate) const NODE_CONVERSION_INCLUDE_INSTANCER: i64 = 1;
+pub(crate) const NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS: i64 = 2;
+pub(crate) const NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES: i64 = 4;
+
+/// Whether `convert_to_nodes` got the flag of what `flag` stands for.
+pub(crate) fn conversion_has(flags: i64, flag: i64) -> bool {
+    flags & flag != 0
+}
+
+/// The material a converted block gets with
+/// `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES`: none without the flag, and
+/// none for a `ShaderMaterial`, whose per-block uniforms upstream leaves out.
+pub(crate) fn converted_material(
+    material: Option<&Gd<Material>>,
+    flags: i64,
+) -> Option<Gd<Material>> {
+    if !conversion_has(flags, NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES) {
+        return None;
+    }
+    let material = material.cloned()?;
+    if material
+        .clone()
+        .try_cast::<godot::classes::ShaderMaterial>()
+        .is_ok()
+    {
+        return None;
+    }
+    Some(material)
+}
+
+/// One mesh block of a terrain as a plain `MeshInstance3D`, not in any tree:
+/// `None` when it shows no mesh, or when it is invisible and the flags do not
+/// ask for invisible blocks.
+pub(crate) fn converted_block(
+    instance: &Gd<MeshInstance3D>,
+    name: &str,
+    look: NodeLook,
+    material: Option<&Gd<Material>>,
+    flags: i64,
+) -> Option<Gd<MeshInstance3D>> {
+    let visible = instance.is_visible();
+    if !visible && !conversion_has(flags, NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS) {
+        return None;
+    }
+    let mesh = instance.get_mesh()?;
+    let mut converted = godot::classes::MeshInstance3D::new_alloc();
+    converted.set_name(name);
+    converted.set_mesh(&mesh);
+    converted.set_transform(instance.get_transform());
+    converted.set_visible(visible);
+    look.apply(&mut converted);
+    if let Some(material) = material {
+        converted.set_material_override(material);
+    }
+    Some(converted)
+}
+
+/// What each child `VoxelInstancer` of `base` shows, as nodes under `root`.
+pub(crate) fn add_instancer_nodes(base: &Gd<Node>, root: &mut Gd<Node3D>) {
+    for child in base.get_children().iter_shared() {
+        if let Ok(instancer) = child
+            .clone()
+            .try_cast::<crate::voxel_buffer::VoxelInstancerGD>()
+        {
+            let instances = instancer.bind().dump_nodes();
+            root.add_child(&instances);
+        }
+    }
+}
+
+/// What a terrain gives a mesh block besides its geometry.
+pub(crate) struct RenderBlockStyle<'a> {
+    pub(crate) material_override: Option<&'a Gd<Material>>,
+    pub(crate) look: NodeLook,
+    pub(crate) collision: CollisionPolicy,
 }
 
 pub(crate) fn apply_render_activity(
@@ -3843,6 +4411,13 @@ pub(crate) fn apply_collision_settings_to_instance(
 // VoxelViewer
 // ---------------------------------------------------------------------------
 
+/// Whether a viewer makes the terrain stream around it. A game always has its
+/// viewers work; in the editor, only one that says so, as upstream: the
+/// editor would otherwise load terrain around every viewer in the scene.
+pub(crate) fn viewer_streams(editor_hint: bool, enabled_in_editor: bool) -> bool {
+    !editor_hint || enabled_in_editor
+}
+
 /// A Godot `Node3D` that marks a viewer position for the terrain paging system.
 /// Add as a child of (or sibling to) a [`VoxelTerrain`](self::VoxelTerrain).
 ///
@@ -3870,6 +4445,9 @@ pub struct VoxelViewer {
     /// Whether this viewer requests data block notifications.
     #[var(get = is_requiring_data_block_notifications, set = set_requires_data_block_notifications)]
     requires_data_block_notifications: bool,
+    /// The network peer this viewer stands for: `0` when it is not networked.
+    #[var(get = get_network_peer_id, set = set_network_peer_id)]
+    network_peer_id: i32,
 }
 
 #[godot_api]
@@ -3877,6 +4455,7 @@ impl INode3D for VoxelViewer {
     fn init(base: Base<Node3D>) -> Self {
         Self {
             base,
+            network_peer_id: 0,
             view_distance: 128,
             view_distance_vertical_ratio: 1.0,
             requires_visuals: true,
@@ -3893,16 +4472,16 @@ impl INode3D for VoxelViewer {
 
 #[godot_api]
 impl VoxelViewer {
-    /// Returns the network peer ID of this viewer (0 if not networked).
+    /// The network peer ID of this viewer (0 if not networked). A terrain
+    /// tells it apart with `get_viewer_network_peer_ids_in_area`.
     #[func]
     fn get_network_peer_id(&self) -> i32 {
-        0
+        self.network_peer_id
     }
 
-    /// Sets the network peer ID of this viewer.
     #[func]
-    fn set_network_peer_id(&mut self, _id: i32) {
-        // Networking is not implemented; accept the call without error.
+    fn set_network_peer_id(&mut self, id: i32) {
+        self.network_peer_id = id;
     }
 
     #[func]
