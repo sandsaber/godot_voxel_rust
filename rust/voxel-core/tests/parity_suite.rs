@@ -680,15 +680,21 @@ mod terrain_parity {
         data.set_streaming_enabled(false);
         data.set_full_load_completed(true);
         let gen: voxel_core::storage::SharedVoxelGenerator = Arc::new(Flat::default());
-        data.set_generator(Some(gen));
+        data.set_generator(Some(gen.clone()));
         let mesher = Arc::new(TransvoxelMesher::new());
-        let dep = MeshingDependency::new(mesher, None);
+        let dep = MeshingDependency::new(mesher, Some(gen));
         let stream: Arc<dyn voxel_core::streams::VoxelStream> =
             Arc::new(voxel_core::streams::MemoryStream::new());
-        let mut core = VoxelTerrainCore::legacy_variable_lod_for_parity(data, stream, dep, 2);
-        // This parity fixture pins the legacy three-stage multi-LOD route's
-        // observable output; force it back off the (now-default) planner path.
-        core.use_legacy_variable_path_for_test();
+        let settings = voxel_core::terrain::lod_clipbox::LodClipboxSettings {
+            data_block_size: 16,
+            mesh_block_size: 16,
+            lod_count: 2,
+            lod0_distance_voxels: 16,
+            secondary_distance_voxels: 16,
+            unload_hysteresis_blocks: 2,
+        };
+        let mut core = VoxelTerrainCore::new_variable_lod(data, stream, dep, settings)
+            .expect("variable LOD terrain constructs");
 
         let viewers = vec![ViewerUpdate {
             id: 0,
@@ -702,6 +708,7 @@ mod terrain_parity {
         }];
         for _ in 0..20 {
             core.try_process(&viewers).unwrap();
+            core.wait_for_pending_tasks();
         }
 
         let lod0 = core.mesh_blocks_at_lod(0).len();
@@ -8407,7 +8414,9 @@ mod modifier_smoothness_parity {
             })
             .collect();
 
-        let mut sdf_hard = vec![-5.0f32; positions.len()];
+        // The constant field must actually intersect the sphere blend band.
+        // At -5 the closest sphere sample (-3) is already outside it.
+        let mut sdf_hard = vec![-1.0f32; positions.len()];
         let mut s1 = ModifierStack::new();
         s1.add(Box::new(SphereModifier {
             center: Vector3f::new(2.0, 2.0, 2.0),
@@ -8417,7 +8426,7 @@ mod modifier_smoothness_parity {
         }));
         s1.apply(&mut sdf_hard, &positions);
 
-        let mut sdf_smooth = vec![-5.0f32; positions.len()];
+        let mut sdf_smooth = vec![-1.0f32; positions.len()];
         let mut s2 = ModifierStack::new();
         s2.add(Box::new(SphereModifier {
             center: Vector3f::new(2.0, 2.0, 2.0),
@@ -14050,6 +14059,7 @@ mod random_tick_parity {
             1,
             ChannelId::Type.index(),
             10,
+            7,
             |pos| ticked.push(pos),
         );
 
@@ -14078,6 +14088,7 @@ mod random_tick_parity {
             1,
             ChannelId::Type.index(),
             10,
+            7,
             |_| count += 1,
         );
 
@@ -14100,6 +14111,7 @@ mod random_tick_parity {
             1,
             ChannelId::Type.index(),
             5, // batch_count
+            7,
             |_| count += 1,
         );
 

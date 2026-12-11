@@ -22,7 +22,7 @@ use crate::storage::voxel_buffer::{
     channel_id_from_index, get_default_raw_value, raw_voxel_to_real, real_to_raw_voxel,
     MAX_CHANNELS, SDF_FAR_INSIDE, SDF_FAR_OUTSIDE,
 };
-use crate::storage::{Allocator, ChannelDepth, ChannelId, VoxelBuffer};
+use crate::storage::{Allocator, ChannelDepth, ChannelId, MetadataValue, VoxelBuffer};
 
 /// How a brush combines its shape with existing voxels. Matches upstream
 /// `VoxelTool::Mode`.
@@ -325,13 +325,13 @@ pub trait VoxelToolAccess {
 
     /// Value attached to the voxel at `pos`, or `None` when it carries none,
     /// lies outside the target, or the target has no metadata.
-    fn get_voxel_metadata(&mut self, _pos: Vector3i) -> Option<Vec<u8>> {
+    fn get_voxel_metadata(&mut self, _pos: Vector3i) -> Option<MetadataValue> {
         None
     }
 
     /// Attach `value` to the voxel at `pos`, or remove it when `value` is
     /// `None`. Returns `false` when the target cannot hold metadata there.
-    fn set_voxel_metadata(&mut self, _pos: Vector3i, _value: Option<Vec<u8>>) -> bool {
+    fn set_voxel_metadata(&mut self, _pos: Vector3i, _value: Option<MetadataValue>) -> bool {
         false
     }
 
@@ -1075,7 +1075,7 @@ impl<'a> VoxelToolOps<'a> {
     }
 
     /// Value attached to the voxel at `pos`, or `None`.
-    pub fn get_voxel_metadata(&mut self, pos: Vector3i) -> Option<Vec<u8>> {
+    pub fn get_voxel_metadata(&mut self, pos: Vector3i) -> Option<MetadataValue> {
         self.access.get_voxel_metadata(pos)
     }
 
@@ -1085,7 +1085,7 @@ impl<'a> VoxelToolOps<'a> {
     pub fn set_voxel_metadata(
         &mut self,
         pos: Vector3i,
-        value: Option<Vec<u8>>,
+        value: Option<MetadataValue>,
     ) -> Result<(), ToolInputError> {
         let area = Box3i::new(pos, Vector3i::splat(1));
         self.require_editable(&area)?;
@@ -1121,15 +1121,9 @@ impl<'a> VoxelToolOps<'a> {
         if with_metadata {
             for dst_pos in Box3i::new(Vector3i::zero(), dst.size()).iter_cells_zxy() {
                 let value = add_checked(pos, dst_pos)
-                    .and_then(|src_pos| self.access.get_voxel_metadata(src_pos));
-                match value {
-                    Some(value) => {
-                        dst.set_voxel_metadata(dst_pos, Some(value));
-                    }
-                    None => {
-                        dst.erase_voxel_metadata(dst_pos);
-                    }
-                }
+                    .and_then(|src_pos| self.access.get_voxel_metadata(src_pos))
+                    .unwrap_or(MetadataValue::Nil);
+                dst.set_voxel_metadata(dst_pos, value);
             }
         }
     }
@@ -1291,12 +1285,17 @@ impl VoxelToolAccess for BufferToolAccess<'_> {
         self.buffer.paste(src, Vector3i::zero(), pos, channels_mask);
     }
 
-    fn get_voxel_metadata(&mut self, pos: Vector3i) -> Option<Vec<u8>> {
-        self.buffer.get_voxel_metadata(pos).map(<[u8]>::to_vec)
+    fn get_voxel_metadata(&mut self, pos: Vector3i) -> Option<MetadataValue> {
+        self.buffer.voxel_metadata(pos).cloned()
     }
 
-    fn set_voxel_metadata(&mut self, pos: Vector3i, value: Option<Vec<u8>>) -> bool {
-        self.buffer.set_voxel_metadata(pos, value)
+    fn set_voxel_metadata(&mut self, pos: Vector3i, value: Option<MetadataValue>) -> bool {
+        if !self.contains(pos) {
+            return false;
+        }
+        self.buffer
+            .set_voxel_metadata(pos, value.unwrap_or(MetadataValue::Nil));
+        true
     }
 
     fn erase_voxel_metadata_in_area(&mut self, area: &Box3i) {
@@ -2210,11 +2209,11 @@ mod tests {
 
         // Voxel values come along only when asked for. Where the source has
         // none, the destination loses its own.
-        source.set_voxel_metadata(Vector3i::new(6, 6, 6), Some(vec![4]));
+        source.set_voxel_metadata(Vector3i::new(6, 6, 6), MetadataValue::Int(4));
         let mut with_values = VoxelBuffer::with_size(Vector3i::splat(4));
         let mut without_values = VoxelBuffer::with_size(Vector3i::splat(4));
-        with_values.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![1]));
-        without_values.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![1]));
+        with_values.set_voxel_metadata(Vector3i::new(1, 1, 1), MetadataValue::Int(1));
+        without_values.set_voxel_metadata(Vector3i::new(1, 1, 1), MetadataValue::Int(1));
         {
             let mut access = BufferToolAccess::new(&mut source);
             let mut ops = VoxelToolOps::new(&state, &mut access);
@@ -2227,32 +2226,32 @@ mod tests {
             );
         }
         assert_eq!(
-            with_values.get_voxel_metadata(Vector3i::zero()),
-            Some(&[4][..])
+            with_values.voxel_metadata(Vector3i::zero()),
+            Some(&MetadataValue::Int(4))
         );
-        assert_eq!(with_values.get_voxel_metadata(Vector3i::new(1, 1, 1)), None);
-        assert_eq!(without_values.get_voxel_metadata(Vector3i::zero()), None);
+        assert_eq!(with_values.voxel_metadata(Vector3i::new(1, 1, 1)), None);
+        assert_eq!(without_values.voxel_metadata(Vector3i::zero()), None);
         assert_eq!(
-            without_values.get_voxel_metadata(Vector3i::new(1, 1, 1)),
-            Some(&[1][..])
+            without_values.voxel_metadata(Vector3i::new(1, 1, 1)),
+            Some(&MetadataValue::Int(1))
         );
 
         // Pasting replaces the values of the pasted area with the source's.
         let mut values = VoxelBuffer::with_size(Vector3i::splat(4));
-        values.set_voxel_metadata(Vector3i::new(2, 2, 2), Some(vec![6]));
+        values.set_voxel_metadata(Vector3i::new(2, 2, 2), MetadataValue::Int(6));
         {
             let mut access = BufferToolAccess::new(&mut values);
             VoxelToolOps::new(&state, &mut access).paste(Vector3i::splat(1), &copied, 0);
         }
-        assert_eq!(values.get_voxel_metadata(Vector3i::new(2, 2, 2)), None);
-        copied.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![7]));
+        assert_eq!(values.voxel_metadata(Vector3i::new(2, 2, 2)), None);
+        copied.set_voxel_metadata(Vector3i::new(1, 1, 1), MetadataValue::Int(7));
         {
             let mut access = BufferToolAccess::new(&mut values);
             VoxelToolOps::new(&state, &mut access).paste(Vector3i::splat(1), &copied, 0);
         }
         assert_eq!(
-            values.get_voxel_metadata(Vector3i::new(2, 2, 2)),
-            Some(&[7][..])
+            values.voxel_metadata(Vector3i::new(2, 2, 2)),
+            Some(&MetadataValue::Int(7))
         );
         assert_eq!(edge.get_voxel(0, 0, 0, channel), 18);
         assert_eq!(edge.get_voxel(1, 1, 1, channel), 21);
@@ -2667,17 +2666,17 @@ mod tests {
             let mut access = BufferToolAccess::new(&mut buffer);
             let mut ops = VoxelToolOps::new(&state, &mut access);
             assert_eq!(ops.get_voxel_metadata(Vector3i::new(1, 1, 1)), None);
-            ops.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![7, 7]))
+            ops.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(MetadataValue::Int(77)))
                 .unwrap();
-            ops.set_voxel_metadata(Vector3i::new(2, 2, 2), Some(vec![8]))
+            ops.set_voxel_metadata(Vector3i::new(2, 2, 2), Some(MetadataValue::Int(8)))
                 .unwrap();
             assert_eq!(
                 ops.get_voxel_metadata(Vector3i::new(1, 1, 1)),
-                Some(vec![7, 7])
+                Some(MetadataValue::Int(77))
             );
             // Outside the buffer nothing can be attached.
             assert_eq!(
-                ops.set_voxel_metadata(Vector3i::new(8, 0, 0), Some(vec![1])),
+                ops.set_voxel_metadata(Vector3i::new(8, 0, 0), Some(MetadataValue::Int(1))),
                 Err(ToolInputError::AreaNotEditable)
             );
             // Removing, then pasting over, drops metadata.
@@ -2693,11 +2692,11 @@ mod tests {
         ops.paste(Vector3i::new(1, 1, 1), &src, 0);
         assert_eq!(ops.get_voxel_metadata(Vector3i::new(1, 1, 1)), None);
         // Source metadata lands with a pasted buffer.
-        assert!(src.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![9])));
+        src.set_voxel_metadata(Vector3i::new(1, 1, 1), MetadataValue::Int(9));
         ops.paste(Vector3i::new(3, 3, 3), &src, 0);
         assert_eq!(
             ops.get_voxel_metadata(Vector3i::new(4, 4, 4)),
-            Some(vec![9])
+            Some(MetadataValue::Int(9))
         );
     }
 

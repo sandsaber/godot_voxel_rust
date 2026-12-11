@@ -351,25 +351,18 @@ macro_rules! voxel_tool_funcs {
         }
 
         /// Attach `value` to the voxel at `pos`, or remove it when `value`
-        /// is `null`. Non-data values (objects, callables) are rejected.
+        /// is `null`. Values the storage cannot hold (objects, callables) are
+        /// rejected.
         #[func]
         fn set_voxel_metadata(&mut self, pos: Vector3iGd, meta: Variant) {
             let position = to_core_vec3i(pos);
-            let meta = if meta.is_nil() {
-                Some(None)
-            } else {
-                match crate::variant_codec::encode_variant(&meta) {
-                    Some(bytes) => Some(Some(bytes)),
-                    None => {
-                        godot_error!(
-                            "VoxelTool.set_voxel_metadata: metadata must be a data meta, not an object or callable"
-                        );
-                        None
-                    }
+            match crate::voxel_buffer::metadata_from_variant(&meta) {
+                Ok(value) => {
+                    self.run_tool_checked(|ops| {
+                        ops.set_voxel_metadata(position, (!value.is_nil()).then_some(value))
+                    });
                 }
-            };
-            if let Some(meta) = meta {
-                self.run_tool_checked(|ops| ops.set_voxel_metadata(position, meta));
+                Err(error) => godot_error!("VoxelTool.set_voxel_metadata: {error}"),
             }
         }
 
@@ -378,7 +371,7 @@ macro_rules! voxel_tool_funcs {
             self.read_tool(
                 |ops| {
                     ops.get_voxel_metadata(to_core_vec3i(pos))
-                        .and_then(|bytes| crate::variant_codec::decode_variant(&bytes))
+                        .map(|value| crate::voxel_buffer::metadata_to_variant(&value))
                         .unwrap_or_else(Variant::nil)
                 },
                 Variant::nil(),

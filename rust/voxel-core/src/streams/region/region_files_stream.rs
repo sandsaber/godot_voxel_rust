@@ -1,26 +1,20 @@
+use super::forest_meta::{region_size_po2, RegionForestMeta, META_FILE_NAME};
 use super::{RegionError, RegionFile, RegionFormat};
 use crate::constants::voxel_constants::MAX_LOD;
 use crate::math::Vector3i;
-use crate::storage::voxel_buffer::{
-    ALL_CHANNELS_MASK, DEFAULT_CHANNEL_DEPTH, DEFAULT_INDICES_CHANNEL_DEPTH,
-    DEFAULT_SDF_CHANNEL_DEPTH, DEFAULT_TYPE_CHANNEL_DEPTH, DEFAULT_WEIGHTS_CHANNEL_DEPTH,
-    MAX_CHANNELS,
-};
-use crate::storage::ChannelDepth;
+use crate::storage::voxel_buffer::{ALL_CHANNELS_MASK, MAX_CHANNELS};
 use crate::storage::VoxelBuffer;
 use crate::streams::compressed_data::Compression;
 use crate::streams::{
     LoadResult, SaveMode, StreamResult, VoxelLoadQuery, VoxelSaveQuery, VoxelStream,
     VoxelStreamError,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
-/// Region edge in blocks this port has always written. Upstream's default is
-/// 16 (`region_size_po2 = 4`); worlds saved by earlier builds rely on 32.
-pub const DEFAULT_REGION_SIZE_PO2: u8 = 5;
+const REGION_SIZE: i32 = 32;
 
 type RegionRegistry = HashMap<PathBuf, Weak<SharedRegionFile>>;
 
@@ -29,6 +23,29 @@ type RegionRegistry = HashMap<PathBuf, Weak<SharedRegionFile>>;
 // file I/O without serializing unrelated region files.
 static REGION_REGISTRY: OnceLock<Mutex<RegionRegistry>> = OnceLock::new();
 
+// Serialize first-save format decisions across streams, including filesystem
+// aliases. Once committed, the forest format is immutable for live streams.
+type ForestInitRegistry = HashMap<PathBuf, Weak<Mutex<()>>>;
+static FOREST_INIT_REGISTRY: OnceLock<Mutex<ForestInitRegistry>> = OnceLock::new();
+
+fn forest_init_lock(directory: &Path) -> Result<Arc<Mutex<()>>, VoxelStreamError> {
+    std::fs::create_dir_all(directory)
+        .map_err(|e| VoxelStreamError::Io(format!("create {}: {e}", directory.display())))?;
+    let path = std::fs::canonicalize(directory)
+        .map_err(|e| VoxelStreamError::Io(format!("resolve {}: {e}", directory.display())))?;
+    let mut registry = FOREST_INIT_REGISTRY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = registry.get(&path).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    registry.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    registry.insert(path, Arc::downgrade(&lock));
+    Ok(lock)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RegionKey {
     lod_index: u8,
@@ -36,8 +53,8 @@ pub struct RegionKey {
 }
 
 impl RegionKey {
-    fn from_block_position(position: Vector3i, lod_index: u8, region_size_po2: u8) -> Self {
-        let region_size = 1 << region_size_po2;
+    fn from_block_position(position: Vector3i, lod_index: u8, region_size: i32) -> Self {
+        let region_size = region_size.max(1);
         Self {
             lod_index,
             region_position: Vector3i::new(
@@ -48,8 +65,8 @@ impl RegionKey {
         }
     }
 
-    fn local_block_position(self, position: Vector3i, region_size_po2: u8) -> Vector3i {
-        let region_size = 1 << region_size_po2;
+    fn local_block_position(self, position: Vector3i, region_size: i32) -> Vector3i {
+        let region_size = region_size.max(1);
         Vector3i::new(
             position.x.rem_euclid(region_size),
             position.y.rem_euclid(region_size),
@@ -109,148 +126,170 @@ impl SharedRegionFile {
     }
 }
 
-/// Where and how a [`RegionFilesStream`] stores blocks.
-///
-/// A block is looked up in the region file chosen by `region_size_po2`, so
-/// blocks saved under another layout stay unreachable until they are converted.
-/// The defaults keep the layout this port has always written, so existing
-/// worlds remain readable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RegionFilesLayout {
-    /// log2 of the block edge in voxels. Blocks of another size are rejected.
-    pub block_size_po2: u8,
-    /// log2 of the region edge in blocks.
-    pub region_size_po2: u8,
-    /// Block data starts at multiples of this many bytes.
-    pub sector_size: u32,
-    /// Compression written into saved blocks. Blocks are read back whichever
-    /// compression they were saved with.
-    pub compression: Compression,
-}
-
-/// Why a [`RegionFilesLayout`] was rejected. Ranges follow upstream
-/// `VoxelStreamRegionFiles::check_meta`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegionFilesLayoutError {
-    BlockSizePo2(u8),
-    RegionSizePo2(u8),
-    SectorSize(u32),
-    /// Each size is in range, but together they need more sectors per block,
-    /// or sector indexes, than a region file header can address.
-    TooLargeForHeader,
-    /// No directory to store region files in.
-    EmptyDirectory,
-}
-
-impl std::fmt::Display for RegionFilesLayoutError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BlockSizePo2(po2) => write!(f, "block_size_po2 must be in 1..=8, got {po2}"),
-            Self::RegionSizePo2(po2) => {
-                write!(f, "region_size_po2 must be in 1..=8, got {po2}")
-            }
-            Self::SectorSize(size) => {
-                write!(f, "sector_size must be in 1..=65536, got {size}")
-            }
-            Self::TooLargeForHeader => write!(
-                f,
-                "block_size_po2, region_size_po2 and sector_size cannot be stored together: \
-                 use a larger sector_size or smaller blocks or regions"
-            ),
-            Self::EmptyDirectory => write!(f, "directory is empty"),
-        }
-    }
-}
-
-impl std::error::Error for RegionFilesLayoutError {}
-
-impl Default for RegionFilesLayout {
-    fn default() -> Self {
-        Self {
-            block_size_po2: 4, // 16³ blocks
-            region_size_po2: DEFAULT_REGION_SIZE_PO2,
-            sector_size: 512,
-            compression: Compression::Lz4,
-        }
-    }
-}
-
-impl RegionFilesLayout {
-    /// Validate the ranges a region file header can store.
-    pub fn new(
-        block_size_po2: u8,
-        region_size_po2: u8,
-        sector_size: u32,
-        compression: Compression,
-    ) -> Result<Self, RegionFilesLayoutError> {
-        if !(1..=8).contains(&block_size_po2) {
-            return Err(RegionFilesLayoutError::BlockSizePo2(block_size_po2));
-        }
-        if !(1..=8).contains(&region_size_po2) {
-            return Err(RegionFilesLayoutError::RegionSizePo2(region_size_po2));
-        }
-        if !(1..=65536).contains(&sector_size) {
-            return Err(RegionFilesLayoutError::SectorSize(sector_size));
-        }
-        let layout = Self {
-            block_size_po2,
-            region_size_po2,
-            sector_size,
-            compression,
-        };
-        // The ranges alone allow combinations a region file cannot address.
-        let mut depths = [DEFAULT_CHANNEL_DEPTH; MAX_CHANNELS];
-        depths[0] = DEFAULT_TYPE_CHANNEL_DEPTH;
-        depths[1] = DEFAULT_SDF_CHANNEL_DEPTH;
-        depths[3] = DEFAULT_INDICES_CHANNEL_DEPTH;
-        depths[4] = DEFAULT_WEIGHTS_CHANNEL_DEPTH;
-        if layout.header_format(depths).validate_result().is_err() {
-            return Err(RegionFilesLayoutError::TooLargeForHeader);
-        }
-        Ok(layout)
-    }
-
-    /// The header a region file created under this layout starts with.
-    fn header_format(self, channel_depths: [ChannelDepth; MAX_CHANNELS]) -> RegionFormat {
-        RegionFormat {
-            block_size_po2: self.block_size_po2,
-            region_size: Vector3i::splat(1 << self.region_size_po2),
-            channel_depths,
-            sector_size: self.sector_size,
-            ..RegionFormat::default()
-        }
-    }
-
-    /// The header of a region file created before its first block is known.
-    fn template_format(self) -> RegionFormat {
-        self.header_format([DEFAULT_CHANNEL_DEPTH; MAX_CHANNELS])
-    }
+struct MetaState {
+    loaded: bool,
+    saved: bool,
+    meta: RegionForestMeta,
 }
 
 pub struct RegionFilesStream {
     directory: PathBuf,
-    layout: RegionFilesLayout,
+    region_size: i32,
+    sector_size: u32,
+    block_size_po2: u8,
+    /// Compression written into saved blocks.
+    compression: Compression,
+    meta: Mutex<MetaState>,
     regions: Mutex<HashMap<RegionKey, Arc<SharedRegionFile>>>,
 }
 
 impl RegionFilesStream {
-    /// Stream over `directory` using the default layout.
     pub fn new(directory: PathBuf) -> Self {
-        Self::with_layout(directory, RegionFilesLayout::default())
+        Self::with_settings(directory, REGION_SIZE, 512)
     }
 
-    /// Stream over `directory` using `layout`.
-    pub fn with_layout(directory: PathBuf, layout: RegionFilesLayout) -> Self {
+    /// Construct a stream with inspector-configured region/sector sizes.
+    /// `region_size` is blocks per axis (clamped to `1..=255` to match the
+    /// on-disk `RegionFormat` byte field). `sector_size` is bytes.
+    pub fn with_settings(directory: PathBuf, region_size: i32, sector_size: u32) -> Self {
+        Self::with_block_size(directory, region_size, sector_size, 4)
+    }
+
+    /// Same as [`with_settings`](Self::with_settings) plus the forest
+    /// `block_size_po2` written to `meta.vxrm`.
+    pub fn with_block_size(
+        directory: PathBuf,
+        region_size: i32,
+        sector_size: u32,
+        block_size_po2: u8,
+    ) -> Self {
+        let region_size = region_size.clamp(1, 255);
+        let sector_size = sector_size.max(1);
+        let block_size_po2 = block_size_po2.clamp(1, 8);
         Self {
             directory: normalize_directory(directory),
-            layout,
+            region_size,
+            sector_size,
+            block_size_po2,
+            compression: Compression::Lz4,
+            meta: Mutex::new(MetaState {
+                loaded: false,
+                saved: false,
+                meta: RegionForestMeta::from_settings(block_size_po2, region_size, sector_size),
+            }),
             regions: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The layout blocks are stored under.
-    pub fn layout(&self) -> RegionFilesLayout {
-        self.layout
+    /// Choose the compression written into saved blocks. Blocks are read
+    /// back whichever compression they were saved with.
+    pub fn with_compression(mut self, compression: Compression) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// The compression saved blocks are written with.
+    pub fn compression(&self) -> Compression {
+        self.compression
+    }
+
+    pub fn region_size(&self) -> i32 {
+        self.effective_region_size()
+    }
+
+    pub fn sector_size(&self) -> u32 {
+        self.meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .meta
+            .sector_size
+    }
+
+    pub fn block_size_po2(&self) -> u8 {
+        self.meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .meta
+            .block_size_po2
+    }
+
+    pub fn channel_depths(&self) -> [crate::storage::ChannelDepth; MAX_CHANNELS] {
+        self.meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .meta
+            .channel_depths
+    }
+
+    /// Rewrite every `.vxr` under `source` into `destination` using
+    /// `new_region_size` / `new_sector_size`. Returns the number of blocks
+    /// copied. Source files are left untouched.
+    pub fn convert_directory(
+        source: PathBuf,
+        destination: PathBuf,
+        new_region_size: i32,
+        new_sector_size: u32,
+    ) -> Result<u32, VoxelStreamError> {
+        Self::convert_directory_ex(source, destination, new_region_size, new_sector_size, 4)
+    }
+
+    /// Rewrite region files and `meta.vxrm` with an explicit `block_size_po2`.
+    pub fn convert_directory_ex(
+        source: PathBuf,
+        destination: PathBuf,
+        new_region_size: i32,
+        new_sector_size: u32,
+        new_block_size_po2: u8,
+    ) -> Result<u32, VoxelStreamError> {
+        let dest = RegionFilesStream::with_block_size(
+            destination,
+            new_region_size,
+            new_sector_size,
+            new_block_size_po2,
+        );
+        let mut copied = 0u32;
+        visit_region_files(&source, |path, lod_index, region_position| {
+            let mut file = RegionFile::open(&path, false).map_err(|error| {
+                VoxelStreamError::Io(format!("open {}: {error}", path.display()))
+            })?;
+            let region_size = file.format().region_size.x.max(1);
+            let count = file.header_block_count();
+            for index in 0..count {
+                let local = file.block_position_from_index(index as u32);
+                if !file.has_block(local) {
+                    continue;
+                }
+                let mut buffer = VoxelBuffer::with_size(Vector3i::splat(1));
+                match file.load_block(local, &mut buffer) {
+                    Ok(()) => {}
+                    Err(RegionError::BlockNotFound | RegionError::NotFound(_)) => continue,
+                    Err(error) => {
+                        return Err(map_region_error(error, &path));
+                    }
+                }
+                let world = Vector3i::new(
+                    region_position.x.saturating_mul(region_size) + local.x,
+                    region_position.y.saturating_mul(region_size) + local.y,
+                    region_position.z.saturating_mul(region_size) + local.z,
+                );
+                dest.save_voxel_block(VoxelSaveQuery::new(&buffer, world, lod_index))?;
+                copied = copied.saturating_add(1);
+            }
+            Ok(())
+        })?;
+        dest.flush()?;
+        let mut meta = dest.current_meta();
+        meta.region_size_po2 = region_size_po2(new_region_size);
+        meta.sector_size = new_sector_size;
+        if copied == 0 {
+            if let Ok(Some(source_meta)) = RegionForestMeta::load(&source) {
+                meta.channel_depths = source_meta.channel_depths;
+                meta.block_size_po2 = source_meta.block_size_po2;
+            }
+        }
+        meta.save(&dest.directory)
+            .map_err(|error| VoxelStreamError::Io(error.to_string()))?;
+        Ok(copied)
     }
 
     fn region_path(&self, key: RegionKey) -> PathBuf {
@@ -291,14 +330,14 @@ impl RegionFilesStream {
         let current_path = self.region_path(key);
         // The current layout is authoritative when both layouts exist.
         if let Some(region) = open_shared_region(current_path.clone(), false, format.clone())? {
-            return self.cached_if_layout_matches(key, region);
+            return Ok(Some(self.cache_region(key, region)));
         }
 
         // Keep an existing legacy LOD0 file as this region's read/write target.
         // Creating the current path only after both probes prevents split data.
         if let Some(legacy_path) = self.legacy_region_path(key) {
             if let Some(region) = open_shared_region(legacy_path, false, format.clone())? {
-                return self.cached_if_layout_matches(key, region);
+                return Ok(Some(self.cache_region(key, region)));
             }
         }
 
@@ -320,27 +359,6 @@ impl RegionFilesStream {
         Ok(Some(self.cache_region(key, region)))
     }
 
-    /// Cache `region` for `key`, unless it was written under another block or
-    /// region size: blocks would then be read from the wrong slots.
-    fn cached_if_layout_matches(
-        &self,
-        key: RegionKey,
-        region: Arc<SharedRegionFile>,
-    ) -> Result<Option<Arc<SharedRegionFile>>, VoxelStreamError> {
-        let expected = self.layout.template_format();
-        let matches = region
-            .with_file(|file| -> Result<bool, RegionError> {
-                let format = file.format();
-                Ok(format.block_size_po2 == expected.block_size_po2
-                    && format.region_size == expected.region_size)
-            })
-            .unwrap_or(false);
-        if !matches {
-            return Err(VoxelStreamError::BlockFormatMismatch);
-        }
-        Ok(Some(self.cache_region(key, region)))
-    }
-
     fn cache_region(&self, key: RegionKey, region: Arc<SharedRegionFile>) -> Arc<SharedRegionFile> {
         self.lock_regions().entry(key).or_insert(region).clone()
     }
@@ -348,62 +366,160 @@ impl RegionFilesStream {
     fn lock_regions(&self) -> MutexGuard<'_, HashMap<RegionKey, Arc<SharedRegionFile>>> {
         self.regions.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn lock_meta(&self) -> MutexGuard<'_, MetaState> {
+        self.meta.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn effective_region_size(&self) -> i32 {
+        let state = self.lock_meta();
+        if state.loaded {
+            state.meta.region_size_blocks()
+        } else {
+            self.region_size
+        }
+    }
+
+    fn ensure_meta_loaded(&self) -> Result<bool, VoxelStreamError> {
+        let mut state = self.lock_meta();
+        if state.saved {
+            return Ok(true);
+        }
+        match RegionForestMeta::load(&self.directory) {
+            Ok(Some(meta)) => {
+                state.meta = meta;
+                state.loaded = true;
+                state.saved = true;
+                Ok(true)
+            }
+            Ok(None) | Err(super::forest_meta::ForestMetaError::Io(_)) => {
+                // Missing or unreadable sidecar: keep going so region-file I/O
+                // can report the concrete path error (symlink loops, ENOTDIR).
+                state.loaded = true;
+                state.saved = false;
+                Ok(false)
+            }
+            Err(super::forest_meta::ForestMetaError::Invalid(message)) => {
+                Err(VoxelStreamError::CorruptData(format!(
+                    "{}: {message}",
+                    self.directory.join(META_FILE_NAME).display()
+                )))
+            }
+        }
+    }
+
+    fn persist_meta_from_block(
+        &self,
+        buffer: &VoxelBuffer,
+    ) -> Result<RegionForestMeta, VoxelStreamError> {
+        let _ = self.ensure_meta_loaded()?;
+        // First save: derive the candidate from this stream's settings and
+        // the buffer, and validate BEFORE touching the filesystem. Writing
+        // meta.vxrm for a mismatched buffer (e.g. a wrong inspector
+        // `block_size_po2`) would lock the forest into a format no block can
+        // ever match, poisoning every future save while no voxels exist on
+        // disk yet.
+        let candidate = {
+            let state = self.lock_meta();
+            if state.saved {
+                if state.meta.matches_buffer(buffer) {
+                    return Ok(state.meta.clone());
+                }
+                return Err(VoxelStreamError::BlockFormatMismatch(
+                    "locked forest meta does not match the buffer".to_string(),
+                ));
+            }
+            let mut candidate = state.meta.clone();
+            candidate.block_size_po2 = self.block_size_po2;
+            candidate.region_size_po2 = region_size_po2(self.region_size);
+            candidate.sector_size = self.sector_size;
+            candidate.capture_channel_depths(buffer);
+            if !candidate.matches_buffer(buffer) {
+                return Err(VoxelStreamError::BlockFormatMismatch(format!(
+                    "stream block size {} does not match the buffer {:?}",
+                    1 << candidate.block_size_po2,
+                    buffer.size()
+                )));
+            }
+            candidate
+        };
+        // Re-read under the directory lock: another stream may have saved
+        // since this instance last observed an absent sidecar. Do not ever
+        // overwrite that format with this instance's candidate settings.
+        let init_lock = forest_init_lock(&self.directory)?;
+        let _init_guard = init_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let committed = RegionForestMeta::load(&self.directory)
+            .map_err(|error| VoxelStreamError::Io(error.to_string()))?;
+        let meta = if let Some(meta) = committed {
+            meta
+        } else {
+            candidate
+                .save(&self.directory)
+                .map_err(|error| VoxelStreamError::Io(error.to_string()))?;
+            candidate
+        };
+        let matches = meta.matches_buffer(buffer);
+        let mut state = self.lock_meta();
+        state.meta = meta;
+        state.loaded = true;
+        state.saved = true;
+        if !matches {
+            return Err(VoxelStreamError::BlockFormatMismatch(
+                "locked forest meta does not match the buffer".to_string(),
+            ));
+        }
+        Ok(state.meta.clone())
+    }
+
+    fn current_meta(&self) -> RegionForestMeta {
+        self.lock_meta().meta.clone()
+    }
 }
 
 impl VoxelStream for RegionFilesStream {
     fn load_voxel_block(&self, query: VoxelLoadQuery<'_>) -> StreamResult<LoadResult> {
-        // An uncreated buffer takes the size of the stored block.
-        if query.voxel_buffer.size() != Vector3i::zero() {
-            check_block_size(query.voxel_buffer, &self.layout)?;
+        let has_meta = self.ensure_meta_loaded()?;
+        let meta = self.current_meta();
+        if has_meta {
+            meta.apply_channel_depths(query.voxel_buffer);
         }
-        let region_size_po2 = self.layout.region_size_po2;
-        let key = RegionKey::from_block_position(
-            query.position_in_blocks,
-            query.lod_index,
-            region_size_po2,
-        );
-        let local_position = key.local_block_position(query.position_in_blocks, region_size_po2);
+        let region_size = meta.region_size_blocks();
+        let key =
+            RegionKey::from_block_position(query.position_in_blocks, query.lod_index, region_size);
+        let local_position = key.local_block_position(query.position_in_blocks, region_size);
+        let format = if has_meta {
+            meta.to_region_format()
+        } else {
+            RegionFormat::default()
+        };
         let region = if let Some(region) = self.get_cached_region(key) {
             region
         } else {
-            let Some(region) =
-                self.get_or_open_region(key, false, self.layout.template_format())?
-            else {
+            let Some(region) = self.get_or_open_region(key, false, format)? else {
                 return Ok(LoadResult::NotFound);
             };
             region
         };
         let result = region.with_file(|file| file.load_block(local_position, query.voxel_buffer));
         match result {
-            // The file decides what is deserialized; refuse a block of a size
-            // the terrain using this stream does not expect.
-            Ok(()) => check_block_size(query.voxel_buffer, &self.layout).map(|_| LoadResult::Found),
+            Ok(()) => Ok(LoadResult::Found),
             Err(RegionError::BlockNotFound | RegionError::NotFound(_)) => Ok(LoadResult::NotFound),
             Err(error) => Err(map_region_error(error, &region.path)),
         }
     }
 
     fn save_voxel_block(&self, query: VoxelSaveQuery<'_>) -> StreamResult<()> {
-        check_block_size(query.voxel_buffer, &self.layout)?;
-        let region_size_po2 = self.layout.region_size_po2;
-        let key = RegionKey::from_block_position(
-            query.position_in_blocks,
-            query.lod_index,
-            region_size_po2,
-        );
-        let local_position = key.local_block_position(query.position_in_blocks, region_size_po2);
-        let format = format_for_block(query.voxel_buffer, &self.layout)?;
+        let meta = self.persist_meta_from_block(query.voxel_buffer)?;
+        let region_size = meta.region_size_blocks();
+        let key =
+            RegionKey::from_block_position(query.position_in_blocks, query.lod_index, region_size);
+        let local_position = key.local_block_position(query.position_in_blocks, region_size);
         let region = self
-            .get_or_open_region(key, true, format)?
+            .get_or_open_region(key, true, meta.to_region_format())?
             .expect("create_if_not_found always returns a region or an error");
-        let compression = self.layout.compression;
         region
-            .with_file(|file| file.save_block(local_position, query.voxel_buffer, compression))
+            .with_file(|file| file.save_block(local_position, query.voxel_buffer, self.compression))
             .map_err(|error| map_region_error(error, &region.path))
-    }
-
-    fn get_block_size_po2(&self) -> u8 {
-        self.layout.block_size_po2
     }
 
     fn get_used_channels_mask(&self) -> u8 {
@@ -568,32 +684,117 @@ where
     }
 }
 
-/// Reject blocks that are not the cube the layout stores.
-fn check_block_size(block: &VoxelBuffer, layout: &RegionFilesLayout) -> StreamResult<()> {
-    if block.size() == Vector3i::splat(1 << layout.block_size_po2) {
+fn visit_region_files(
+    root: &Path,
+    mut visit: impl FnMut(PathBuf, u8, Vector3i) -> Result<(), VoxelStreamError>,
+) -> Result<(), VoxelStreamError> {
+    if !root.is_dir() {
         return Ok(());
     }
-    Err(VoxelStreamError::BlockFormatMismatch)
+    // Precedence is per region, just like get_or_open_region: a lod0 tree
+    // does not make unrelated legacy files obsolete.
+    let mut current_lod0 = HashSet::new();
+    for lod in 0..=MAX_LOD as u8 {
+        let lod_dir = root.join(format!("lod{lod}"));
+        if lod_dir.is_dir() {
+            visit_region_dir(&lod_dir, lod, &mut |path, lod, position| {
+                if lod == 0 {
+                    current_lod0.insert(position);
+                }
+                visit(path, lod, position)
+            })?;
+        }
+    }
+    visit_region_dir(root, 0, &mut |path, lod, position| {
+        if current_lod0.contains(&position) {
+            return Ok(());
+        }
+        visit(path, lod, position)
+    })?;
+    Ok(())
 }
 
+fn visit_region_dir(
+    dir: &Path,
+    lod_index: u8,
+    visit: &mut impl FnMut(PathBuf, u8, Vector3i) -> Result<(), VoxelStreamError>,
+) -> Result<(), VoxelStreamError> {
+    let entries = std::fs::read_dir(dir).map_err(|error| {
+        VoxelStreamError::Io(format!("read region directory {}: {error}", dir.display()))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            VoxelStreamError::Io(format!("read region entry {}: {error}", dir.display()))
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(position) = parse_region_file_name(name) else {
+            continue;
+        };
+        visit(path, lod_index, position)?;
+    }
+    Ok(())
+}
+
+fn parse_region_file_name(name: &str) -> Option<Vector3i> {
+    let name = name.strip_suffix(".vxr")?;
+    let mut parts = name.split('.');
+    if parts.next()? != "r" {
+        return None;
+    }
+    let x = parts.next()?.parse().ok()?;
+    let y = parts.next()?.parse().ok()?;
+    let z = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Vector3i::new(x, y, z))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn format_for_block(
     block: &VoxelBuffer,
-    layout: &RegionFilesLayout,
+    region_size: i32,
+    sector_size: u32,
 ) -> Result<RegionFormat, VoxelStreamError> {
-    check_block_size(block, layout)?;
-    let mut format = layout.header_format([DEFAULT_CHANNEL_DEPTH; MAX_CHANNELS]);
+    let size = block.size();
+    if size.x <= 0
+        || size.x != size.y
+        || size.x != size.z
+        || !u32::try_from(size.x).is_ok_and(|axis_size| axis_size.is_power_of_two())
+    {
+        return Err(VoxelStreamError::BlockFormatMismatch(
+            "block size must be cubic and a power of two".to_string(),
+        ));
+    }
+
+    let block_size_po2 = u8::try_from(size.x.ilog2())
+        .map_err(|_| VoxelStreamError::BlockFormatMismatch("block size po2 over u8".to_string()))?;
+    let mut format = RegionFormat {
+        block_size_po2,
+        region_size: Vector3i::splat(region_size),
+        sector_size,
+        ..RegionFormat::default()
+    };
     for channel_index in 0..MAX_CHANNELS {
         format.channel_depths[channel_index] = block.channel_depth(channel_index);
     }
-    format
-        .validate_result()
-        .map_err(|_| VoxelStreamError::BlockFormatMismatch)?;
+    format.validate_result().map_err(|_| {
+        VoxelStreamError::BlockFormatMismatch("region format rejected the settings".to_string())
+    })?;
     Ok(format)
 }
 
 fn map_region_error(error: RegionError, path: &Path) -> VoxelStreamError {
     match error {
-        RegionError::BlockFormatMismatch => VoxelStreamError::BlockFormatMismatch,
+        RegionError::BlockFormatMismatch => VoxelStreamError::BlockFormatMismatch(
+            "region file header rejected the block".to_string(),
+        ),
         RegionError::InvalidBlockPosition => VoxelStreamError::InvalidBlockPosition {
             position: Vector3i::zero(),
         },
@@ -621,12 +822,12 @@ fn map_region_error(error: RegionError, path: &Path) -> VoxelStreamError {
 mod tests {
     use super::{
         flush_all, format_for_block, open_shared_region, region_identity_path_with,
-        RegionFilesLayout, RegionFilesLayoutError, RegionFilesStream, RegionKey,
-        DEFAULT_REGION_SIZE_PO2, REGION_REGISTRY,
+        RegionFilesStream, RegionKey, REGION_REGISTRY, REGION_SIZE,
     };
     use crate::math::Vector3i;
     use crate::storage::{Allocator, ChannelId, VoxelBuffer};
     use crate::streams::compressed_data::Compression;
+    use crate::streams::region::forest_meta::{RegionForestMeta, META_FILE_NAME};
     use crate::streams::region::RegionFile;
     use crate::streams::{
         LoadResult, VoxelLoadQuery, VoxelSaveQuery, VoxelStream, VoxelStreamError,
@@ -689,170 +890,100 @@ mod tests {
         Ok((result, block))
     }
 
-    fn test_layout(
-        block_size_po2: u8,
-        region_size_po2: u8,
-        sector_size: u32,
-        compression: Compression,
-    ) -> RegionFilesLayout {
-        RegionFilesLayout::new(block_size_po2, region_size_po2, sector_size, compression).unwrap()
-    }
-
     #[test]
-    fn layout_rejects_values_a_region_header_cannot_store() {
-        assert_eq!(
-            RegionFilesLayout::new(0, 4, 512, Compression::Lz4),
-            Err(RegionFilesLayoutError::BlockSizePo2(0))
-        );
-        assert_eq!(
-            RegionFilesLayout::new(9, 4, 512, Compression::Lz4),
-            Err(RegionFilesLayoutError::BlockSizePo2(9))
-        );
-        assert_eq!(
-            RegionFilesLayout::new(4, 0, 512, Compression::Lz4),
-            Err(RegionFilesLayoutError::RegionSizePo2(0))
-        );
-        assert_eq!(
-            RegionFilesLayout::new(4, 4, 0, Compression::Lz4),
-            Err(RegionFilesLayoutError::SectorSize(0))
-        );
-        assert_eq!(
-            RegionFilesLayout::new(4, 4, 65537, Compression::Lz4),
-            Err(RegionFilesLayoutError::SectorSize(65537))
-        );
-        assert_eq!(
-            RegionFilesLayout::new(4, 4, 64, Compression::Lz4),
-            Err(RegionFilesLayoutError::TooLargeForHeader)
-        );
-        assert!(RegionFilesLayout::new(6, 4, 65536, Compression::None).is_ok());
-    }
-
-    #[test]
-    fn default_layout_keeps_regions_of_32_blocks() {
-        let position = Vector3i::new(31, 32, -33);
-        let key = RegionKey::from_block_position(position, 0, DEFAULT_REGION_SIZE_PO2);
-
-        assert_eq!(RegionFilesLayout::default().region_size_po2, 5);
-        assert_eq!(key.region_position, Vector3i::new(0, 1, -2));
-        assert_eq!(
-            key.local_block_position(position, DEFAULT_REGION_SIZE_PO2),
-            Vector3i::new(31, 0, 31)
-        );
-    }
-
-    #[test]
-    fn region_size_po2_decides_which_file_holds_a_block() {
+    fn first_savers_with_different_depths_commit_one_forest_format() {
         let dir = TestDir::new();
-        let layout = test_layout(4, 1, 512, Compression::Lz4);
-        let stream = RegionFilesStream::with_layout(dir.path().to_path_buf(), layout);
-        assert_eq!(stream.layout(), layout);
-
-        save(&stream, Vector3i::new(1, 0, 2), 0, &sample_block(7)).unwrap();
-        save(&stream, Vector3i::new(2, 0, 2), 0, &sample_block(9)).unwrap();
-        stream.flush().unwrap();
-        drop(stream);
-        assert!(dir.path().join("lod0/r.0.0.1.vxr").is_file());
-        assert!(dir.path().join("lod0/r.1.0.1.vxr").is_file());
-
-        let reopened = RegionFilesStream::with_layout(dir.path().to_path_buf(), layout);
-        let (_, first) = load(&reopened, Vector3i::new(1, 0, 2), 0).unwrap();
-        let (_, second) = load(&reopened, Vector3i::new(2, 0, 2), 0).unwrap();
-        assert_eq!(first.get_voxel(1, 2, 3, ChannelId::Type.index()), 7);
-        assert_eq!(second.get_voxel(1, 2, 3, ChannelId::Type.index()), 9);
-
-        // Blocks stored under another region size are not looked up there.
-        let other = RegionFilesStream::new(dir.path().to_path_buf());
-        let (result, _) = load(&other, Vector3i::new(1, 0, 2), 0).unwrap();
-        assert_eq!(result, LoadResult::NotFound);
-    }
-
-    #[test]
-    fn block_size_po2_applies_to_saved_and_loaded_blocks() {
-        let dir = TestDir::new();
-        let layout = test_layout(3, 5, 512, Compression::Lz4);
-        let stream = RegionFilesStream::with_layout(dir.path().to_path_buf(), layout);
-
+        let first = Arc::new(RegionFilesStream::new(dir.path().to_path_buf()));
+        let second = Arc::new(RegionFilesStream::new(dir.path().to_path_buf()));
         assert_eq!(
-            save(&stream, Vector3i::zero(), 0, &sample_block(1)),
-            Err(VoxelStreamError::BlockFormatMismatch)
+            load(&first, Vector3i::zero(), 0).unwrap().0,
+            LoadResult::NotFound
         );
-
-        let mut small_block = VoxelBuffer::with_size(Vector3i::splat(8));
-        small_block.set_voxel(5, 7, 7, 7, ChannelId::Type.index());
-        save(&stream, Vector3i::zero(), 0, &small_block).unwrap();
-
-        // A buffer the caller already sized must also be the expected cube.
-        let mut mismatched = sample_block(0);
         assert_eq!(
-            stream.load_voxel_block(VoxelLoadQuery::new(&mut mismatched, Vector3i::zero(), 0)),
-            Err(VoxelStreamError::BlockFormatMismatch)
+            load(&second, Vector3i::zero(), 0).unwrap().0,
+            LoadResult::NotFound
         );
-
-        let (result, loaded) = load(&stream, Vector3i::zero(), 0).unwrap();
+        let start = Arc::new(Barrier::new(2));
+        let threads: Vec<_> = [first.clone(), second.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, stream)| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let mut block = sample_block(index as u64 + 1);
+                    if index == 1 {
+                        block.set_channel_depth(
+                            ChannelId::Type.index(),
+                            crate::storage::ChannelDepth::Bit32,
+                        );
+                    }
+                    block.set_voxel(index as u64 + 1, 1, 2, 3, ChannelId::Type.index());
+                    start.wait();
+                    (
+                        index,
+                        save(&stream, Vector3i::new(index as i32, 0, 0), 0, &block),
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|(_, r)| r.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .any(|(_, r)| matches!(r, Err(VoxelStreamError::BlockFormatMismatch(_)))));
+        first.flush().unwrap();
+        second.flush().unwrap();
+        drop((first, second));
+        let reopened = RegionFilesStream::new(dir.path().to_path_buf());
+        let winner = results.iter().find(|(_, r)| r.is_ok()).unwrap().0;
+        let (result, block) = load(&reopened, Vector3i::new(winner as i32, 0, 0), 0).unwrap();
         assert_eq!(result, LoadResult::Found);
-        assert_eq!(loaded.size(), Vector3i::splat(8));
-        assert_eq!(loaded.get_voxel(7, 7, 7, ChannelId::Type.index()), 5);
-
-        // A file holding other block sizes is refused instead of returning a
-        // block of an unexpected size.
-        let wrong_size = test_layout(4, 5, 512, Compression::Lz4);
-        let other = RegionFilesStream::with_layout(dir.path().to_path_buf(), wrong_size);
         assert_eq!(
-            other.load_voxel_block(VoxelLoadQuery::new(
-                &mut VoxelBuffer::new(Allocator::Default),
-                Vector3i::zero(),
-                0
-            )),
-            Err(VoxelStreamError::BlockFormatMismatch)
+            block.get_voxel(1, 2, 3, ChannelId::Type.index()),
+            winner as u64 + 1
         );
+        assert!(RegionForestMeta::load(dir.path())
+            .unwrap()
+            .unwrap()
+            .matches_buffer(&block));
     }
 
     #[test]
-    fn compression_and_sector_size_of_the_layout_are_written() {
-        for compression in [Compression::None, Compression::Lz4Be, Compression::Lz4] {
-            let dir = TestDir::new();
-            let layout = test_layout(4, 4, 256, compression);
-            let stream = RegionFilesStream::with_layout(dir.path().to_path_buf(), layout);
-
-            save(&stream, Vector3i::new(-1, 3, 5), 2, &sample_block(17)).unwrap();
-            stream.flush().unwrap();
-            drop(stream);
-
-            let region = RegionFile::open(&dir.path().join("lod2/r.-1.0.0.vxr"), false).unwrap();
-            assert_eq!(region.format().sector_size, 256);
-            drop(region);
-
-            // Blocks read back whatever compression and sector size wrote them.
-            let reader = test_layout(4, 4, 512, Compression::Lz4);
-            let reopened = RegionFilesStream::with_layout(dir.path().to_path_buf(), reader);
-            let (result, loaded) = load(&reopened, Vector3i::new(-1, 3, 5), 2).unwrap();
-            assert_eq!(result, LoadResult::Found);
-            assert_eq!(loaded.get_voxel(1, 2, 3, ChannelId::Type.index()), 17);
-        }
-    }
-
-    #[test]
-    fn region_file_of_another_region_size_is_refused() {
+    fn conversion_prefers_current_duplicate_but_keeps_other_legacy_regions() {
         let dir = TestDir::new();
-        let writer = test_layout(4, 4, 512, Compression::Lz4);
-        let stream = RegionFilesStream::with_layout(dir.path().to_path_buf(), writer);
-        // Every coordinate falls in region (-1, -1, -1) under both layouts, so
-        // both open the same file, whose 16-block regions cannot hold the
-        // 32-block local position.
-        let position = Vector3i::new(-1, -3, -5);
-        save(&stream, position, 0, &sample_block(3)).unwrap();
-        stream.flush().unwrap();
-        drop(stream);
-
-        let other = test_layout(4, 5, 512, Compression::Lz4);
-        let reader = RegionFilesStream::with_layout(dir.path().to_path_buf(), other);
+        let dest = TestDir::new();
+        {
+            let stream = RegionFilesStream::with_settings(dir.path().to_path_buf(), 16, 512);
+            save(&stream, Vector3i::zero(), 0, &sample_block(1)).unwrap();
+            stream.flush().unwrap();
+        }
+        std::fs::copy(
+            dir.path().join("lod0/r.0.0.0.vxr"),
+            dir.path().join("r.0.0.0.vxr"),
+        )
+        .unwrap();
+        {
+            let stream = RegionFilesStream::with_settings(dir.path().to_path_buf(), 16, 512);
+            save(&stream, Vector3i::zero(), 0, &sample_block(2)).unwrap();
+            stream.flush().unwrap();
+        }
+        let copied = RegionFilesStream::convert_directory(
+            dir.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            32,
+            512,
+        )
+        .unwrap();
+        assert_eq!(copied, 1);
+        let stream = RegionFilesStream::new(dest.path().to_path_buf());
         assert_eq!(
-            reader.load_voxel_block(VoxelLoadQuery::new(
-                &mut VoxelBuffer::new(Allocator::Default),
-                position,
-                0
-            )),
-            Err(VoxelStreamError::BlockFormatMismatch)
+            load(&stream, Vector3i::zero(), 0).unwrap().1.get_voxel(
+                1,
+                2,
+                3,
+                ChannelId::Type.index()
+            ),
+            2
         );
     }
 
@@ -871,6 +1002,176 @@ mod tests {
         assert_eq!(result, LoadResult::Found);
         assert_eq!(loaded.get_voxel(1, 2, 3, ChannelId::Type.index()), 41);
         assert!(dir.path().join("lod0/r.-1.-2.0.vxr").is_file());
+    }
+
+    #[test]
+    fn with_settings_uses_configured_region_size() {
+        let dir = TestDir::new();
+        let stream = RegionFilesStream::with_settings(dir.path().to_path_buf(), 16, 256);
+        assert_eq!(stream.region_size(), 16);
+        assert_eq!(stream.sector_size(), 256);
+        save(&stream, Vector3i::new(17, 0, 0), 0, &sample_block(9)).unwrap();
+        stream.flush().unwrap();
+        drop(stream);
+        let reopened = RegionFilesStream::with_settings(dir.path().to_path_buf(), 16, 256);
+        let (result, loaded) = load(&reopened, Vector3i::new(17, 0, 0), 0).unwrap();
+        assert_eq!(result, LoadResult::Found);
+        assert_eq!(loaded.get_voxel(1, 2, 3, ChannelId::Type.index()), 9);
+        // region_size 16 → block 17 maps to region x=1.
+        assert!(dir.path().join("lod0/r.1.0.0.vxr").is_file());
+    }
+
+    #[test]
+    fn convert_directory_rewrites_blocks_under_new_region_size() {
+        let src = TestDir::new();
+        let stream = RegionFilesStream::with_settings(src.path().to_path_buf(), 32, 512);
+        save(&stream, Vector3i::new(17, 0, 0), 0, &sample_block(11)).unwrap();
+        stream.flush().unwrap();
+        drop(stream);
+
+        let dest = TestDir::new();
+        let copied = RegionFilesStream::convert_directory(
+            src.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            16,
+            256,
+        )
+        .unwrap();
+        assert_eq!(copied, 1);
+        let reopened = RegionFilesStream::with_settings(dest.path().to_path_buf(), 16, 256);
+        let (result, loaded) = load(&reopened, Vector3i::new(17, 0, 0), 0).unwrap();
+        assert_eq!(result, LoadResult::Found);
+        assert_eq!(loaded.get_voxel(1, 2, 3, ChannelId::Type.index()), 11);
+        assert!(dest.path().join("lod0/r.1.0.0.vxr").is_file());
+        assert!(dest.path().join(META_FILE_NAME).is_file());
+    }
+
+    #[test]
+    fn region_stream_round_trips_metadata_across_reopen() {
+        let dir = TestDir::new();
+        let stream = RegionFilesStream::new(dir.path().to_path_buf());
+        let position = Vector3i::new(2, -3, 4);
+
+        let mut block = sample_block(41);
+        block.set_block_metadata(crate::storage::MetadataValue::Bytes(vec![9, 8, 7]));
+        block.set_voxel_metadata(
+            Vector3i::new(1, 2, 3),
+            crate::storage::MetadataValue::Text("maple".into()),
+        );
+        save(&stream, position, 0, &block).unwrap();
+        stream.flush().unwrap();
+        drop(stream);
+
+        let reopened = RegionFilesStream::new(dir.path().to_path_buf());
+        let (result, loaded) = load(&reopened, position, 0).unwrap();
+        assert_eq!(result, LoadResult::Found);
+        assert_eq!(
+            *loaded.block_metadata(),
+            crate::storage::MetadataValue::Bytes(vec![9, 8, 7])
+        );
+        assert_eq!(
+            loaded.voxel_metadata(Vector3i::new(1, 2, 3)),
+            Some(&crate::storage::MetadataValue::Text("maple".into()))
+        );
+        assert_eq!(loaded.get_voxel(1, 2, 3, ChannelId::Type.index()), 41);
+    }
+
+    #[test]
+    fn convert_directory_preserves_metadata() {
+        let src = TestDir::new();
+        let stream = RegionFilesStream::with_settings(src.path().to_path_buf(), 32, 512);
+        let mut block = sample_block(11);
+        block.set_block_metadata(crate::storage::MetadataValue::Int(5));
+        block.set_voxel_metadata(
+            Vector3i::new(1, 2, 3),
+            crate::storage::MetadataValue::Float(1.5),
+        );
+        save(&stream, Vector3i::new(17, 0, 0), 0, &block).unwrap();
+        stream.flush().unwrap();
+        drop(stream);
+
+        let dest = TestDir::new();
+        let copied = RegionFilesStream::convert_directory(
+            src.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            16,
+            256,
+        )
+        .unwrap();
+        assert_eq!(copied, 1);
+        let reopened = RegionFilesStream::with_settings(dest.path().to_path_buf(), 16, 256);
+        let (result, loaded) = load(&reopened, Vector3i::new(17, 0, 0), 0).unwrap();
+        assert_eq!(result, LoadResult::Found);
+        assert_eq!(
+            *loaded.block_metadata(),
+            crate::storage::MetadataValue::Int(5)
+        );
+        assert_eq!(
+            loaded.voxel_metadata(Vector3i::new(1, 2, 3)),
+            Some(&crate::storage::MetadataValue::Float(1.5))
+        );
+    }
+
+    #[test]
+    fn first_save_with_mismatched_block_size_does_not_poison_meta() {
+        // The stream's block_size_po2 (4 -> 16) does not match the actual
+        // buffer (32): the first save must fail WITHOUT writing meta.vxrm,
+        // so a subsequent correctly-sized save still succeeds.
+        let dir = TestDir::new();
+        let stream = RegionFilesStream::with_block_size(dir.path().to_path_buf(), 16, 256, 4);
+        let wrong = VoxelBuffer::with_size(Vector3i::splat(32));
+
+        assert!(matches!(
+            save(&stream, Vector3i::zero(), 0, &wrong),
+            Err(VoxelStreamError::BlockFormatMismatch(_))
+        ));
+        assert!(
+            !dir.path().join(META_FILE_NAME).is_file(),
+            "a rejected first save must not lock the forest format"
+        );
+
+        let right = VoxelBuffer::with_size(Vector3i::splat(16));
+        save(&stream, Vector3i::zero(), 0, &right).unwrap();
+        assert!(dir.path().join(META_FILE_NAME).is_file());
+    }
+
+    #[test]
+    fn first_save_writes_meta_vxrm_and_locks_channel_depths() {
+        let dir = TestDir::new();
+        let stream = RegionFilesStream::with_block_size(dir.path().to_path_buf(), 16, 256, 4);
+        let mut block = sample_block(3);
+        block.set_channel_depth(ChannelId::Sdf.index(), crate::storage::ChannelDepth::Bit32);
+        save(&stream, Vector3i::zero(), 0, &block).unwrap();
+        stream.flush().unwrap();
+        drop(stream);
+
+        let meta_path = dir.path().join(META_FILE_NAME);
+        assert!(meta_path.is_file());
+        let meta =
+            RegionForestMeta::from_json(&std::fs::read_to_string(meta_path).unwrap()).unwrap();
+        assert_eq!(meta.block_size_po2, 4);
+        assert_eq!(meta.region_size_po2, 4);
+        assert_eq!(meta.sector_size, 256);
+        assert_eq!(
+            meta.channel_depths[ChannelId::Sdf.index()],
+            crate::storage::ChannelDepth::Bit32
+        );
+
+        let reopened = RegionFilesStream::with_block_size(dir.path().to_path_buf(), 16, 256, 4);
+        let (result, loaded) = load(&reopened, Vector3i::zero(), 0).unwrap();
+        assert_eq!(result, LoadResult::Found);
+        assert_eq!(
+            loaded.channel_depth(ChannelId::Sdf.index()),
+            crate::storage::ChannelDepth::Bit32
+        );
+        assert_eq!(loaded.get_voxel(1, 2, 3, ChannelId::Type.index()), 3);
+
+        let mut other = sample_block(4);
+        other.set_channel_depth(ChannelId::Sdf.index(), crate::storage::ChannelDepth::Bit8);
+        assert!(matches!(
+            save(&reopened, Vector3i::new(1, 0, 0), 0, &other),
+            Err(VoxelStreamError::BlockFormatMismatch(_))
+        ));
     }
 
     #[test]
@@ -936,7 +1237,7 @@ mod tests {
         let region = open_shared_region(
             unresolved_path.clone(),
             false,
-            format_for_block(&sample_block(1), &RegionFilesLayout::default()).unwrap(),
+            format_for_block(&sample_block(1), REGION_SIZE, 512).unwrap(),
         )
         .unwrap();
 
@@ -974,7 +1275,7 @@ mod tests {
         let error = match open_shared_region(
             unresolved_path,
             true,
-            format_for_block(&sample_block(1), &RegionFilesLayout::default()).unwrap(),
+            format_for_block(&sample_block(1), REGION_SIZE, 512).unwrap(),
         ) {
             Err(error) => error,
             Ok(_) => panic!("creation must not publish a region without a resolved parent"),
@@ -1070,8 +1371,8 @@ mod tests {
             .join("voxel-data");
         let first = Arc::new(RegionFilesStream::new(directory.clone()));
         let second = Arc::new(RegionFilesStream::new(alias));
-        let key = RegionKey::from_block_position(Vector3i::zero(), 0, DEFAULT_REGION_SIZE_PO2);
-        let format = format_for_block(&sample_block(1), &RegionFilesLayout::default()).unwrap();
+        let key = RegionKey::from_block_position(Vector3i::zero(), 0, REGION_SIZE);
+        let format = format_for_block(&sample_block(1), REGION_SIZE, 512).unwrap();
 
         save(&first, Vector3i::zero(), 0, &sample_block(1)).unwrap();
         let first_region = first
@@ -1134,7 +1435,7 @@ mod tests {
         std::os::unix::fs::symlink(&physical_directory, dir.path().join("first-alias")).unwrap();
         std::os::unix::fs::symlink(&physical_directory, dir.path().join("second-alias")).unwrap();
 
-        let key = RegionKey::from_block_position(Vector3i::zero(), 0, DEFAULT_REGION_SIZE_PO2);
+        let key = RegionKey::from_block_position(Vector3i::zero(), 0, REGION_SIZE);
         let start = Arc::new(Barrier::new(2));
         let first_thread = {
             let stream = first.clone();
@@ -1219,7 +1520,7 @@ mod tests {
         let legacy_path = dir.path().join("r.0.0.0.vxr");
         let existing_position = Vector3i::new(3, 0, 0);
         let added_position = Vector3i::new(4, 0, 0);
-        let format = format_for_block(&sample_block(1), &RegionFilesLayout::default()).unwrap();
+        let format = format_for_block(&sample_block(1), REGION_SIZE, 512).unwrap();
 
         let mut legacy = RegionFile::open_with_format(&legacy_path, true, format.clone()).unwrap();
         legacy
@@ -1261,7 +1562,7 @@ mod tests {
         let mut legacy = RegionFile::open_with_format(
             &legacy_path,
             true,
-            format_for_block(&original_block, &RegionFilesLayout::default()).unwrap(),
+            format_for_block(&original_block, REGION_SIZE, 512).unwrap(),
         )
         .unwrap();
         legacy
@@ -1296,13 +1597,12 @@ mod tests {
         let dir = TestDir::new();
         std::fs::create_dir_all(dir.path().join("lod0")).unwrap();
         let stream = Arc::new(RegionFilesStream::new(dir.path().to_path_buf()));
-        let first_key =
-            RegionKey::from_block_position(Vector3i::zero(), 0, DEFAULT_REGION_SIZE_PO2);
+        let first_key = RegionKey::from_block_position(Vector3i::zero(), 0, REGION_SIZE);
         let first_region = stream
             .get_or_open_region(
                 first_key,
                 true,
-                format_for_block(&sample_block(1), &RegionFilesLayout::default()).unwrap(),
+                format_for_block(&sample_block(1), REGION_SIZE, 512).unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1349,6 +1649,26 @@ mod tests {
         let error = save(&stream, Vector3i::zero(), 0, &sample_block(1)).unwrap_err();
 
         assert!(matches!(error, VoxelStreamError::Io(_)));
+    }
+
+    #[test]
+    fn saved_blocks_use_the_stream_compression() {
+        let dir = TestDir::new();
+        for compression in [Compression::None, Compression::Lz4Be, Compression::Lz4] {
+            let stream =
+                RegionFilesStream::new(dir.path().to_path_buf()).with_compression(compression);
+            assert_eq!(stream.compression(), compression);
+            // One block per compression, in its own region file.
+            let position = Vector3i::splat(i32::from(compression as u8) * 32);
+            save(&stream, position, 0, &sample_block(17)).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+            // A stream of another settings reads them all back.
+            let reopened = RegionFilesStream::with_settings(dir.path().to_path_buf(), 32, 4096);
+            let (result, loaded) = load(&reopened, position, 0).unwrap();
+            assert_eq!(result, LoadResult::Found);
+            assert_eq!(loaded.get_voxel(1, 2, 3, ChannelId::Type.index()), 17);
+        }
     }
 
     #[test]

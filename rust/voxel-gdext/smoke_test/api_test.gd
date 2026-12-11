@@ -1,6 +1,6 @@
-extends SceneTree
-## Standalone API test: exercises the voxel-gdext #[func] surface from GDScript.
-## Runs headless:  godot --headless --script api_test.gd
+extends Node
+## API test: exercises the voxel-gdext #[func] surface from GDScript.
+## Run as a scene so Godot loads the project GDExtension first.
 ## Exits with code 0 on success, 1 on any failure.
 
 var failures := 0
@@ -12,7 +12,7 @@ func _ok(cond: bool, msg: String) -> void:
 		print("  FAIL: ", msg)
 		failures += 1
 
-func _init() -> void:
+func _ready() -> void:
 	print("=== voxel-gdext API test ===")
 
 	# 1. Classes are registered under canonical names (matching upstream
@@ -23,6 +23,7 @@ func _init() -> void:
 		"VoxelBuffer", "VoxelMesherBlocky", "VoxelMesherTransvoxel",
 		"VoxelStreamMemory", "VoxelColorPalette", "VoxelBoxMover",
 		"VoxelGraphFunction", "VoxelInstanceLibraryItem", "VoxelBlockyType",
+		"VoxelInstancer",
 	]
 	var missing := 0
 	for c in classes:
@@ -52,7 +53,7 @@ func _init() -> void:
 		#    false and get_voxel_sdf returns 0.0 until the terrain's _ready() has
 		#    run (which initialises the core). _ready() does NOT fire
 		#    synchronously from add_child in a SceneTree --script run (it runs on
-		#    the next idle frame, but this script exits in _init). So here we can
+		#    the next idle frame, but this script exits in _ready). So here we can
 		#    only assert the *honest* not-ready behaviour; the real edit path is
 		#    exercised in runtime_scene.tscn, which pumps real frames.
 		var set_ok = bool(terrain.set_voxel_sdf(0, 0, 0, -1.0))
@@ -94,22 +95,40 @@ func _init() -> void:
 		buf.set_voxel(7, 0, 0, 0)
 		var iv = buf.get_voxel(0, 0, 0)
 		_ok(int(iv) == 7, "VoxelBuffer set_voxel/get_voxel round-trips (got %d)" % int(iv))
+		buf.set_block_metadata("chunk")
+		_ok(str(buf.get_block_metadata()) == "chunk", "VoxelBuffer block metadata round-trips")
+		buf.set_voxel_metadata(Vector3i(1, 2, 3), 42)
+		_ok(int(buf.get_voxel_metadata(Vector3i(1, 2, 3))) == 42, "VoxelBuffer voxel metadata round-trips")
+		buf.set_voxel_metadata(Vector3i(1, 2, 3), null)
+		_ok(buf.get_voxel_metadata(Vector3i(1, 2, 3)) == null, "VoxelBuffer set_voxel_metadata(null) drops the entry")
+		buf.set_voxel_metadata(Vector3i(4, 5, 6), "kept")
+		buf.clear_voxel_metadata()
+		_ok(
+			buf.get_voxel_metadata(Vector3i(4, 5, 6)) == null and str(buf.get_block_metadata()) == "chunk",
+			"VoxelBuffer clear_voxel_metadata erases voxel values and keeps the block value"
+		)
 
-	# 8. Name-like properties are registered under their canonical names. gdext
-	#    takes a property's name from its Rust field, so a suffixed field would
-	#    silently expose the wrong name to GDScript.
+	# 8. Name-like properties: `VoxelInstanceLibraryItem.name` is the
+	# upstream property (with `set_item_name`/`get_item_name` accessors) and
+	# `VoxelBlockyType.unique_name` its canonical counterpart.
+	var graph_function: Resource = ClassDB.instantiate("VoxelGraphFunction")
+	_ok(graph_function != null, "VoxelGraphFunction instantiated")
+	if graph_function:
+		graph_function.set_name("smoke_function")
+		_ok(graph_function.get_name() == "smoke_function", "VoxelGraphFunction name round-trips via class accessors")
 	var instance_item: Resource = ClassDB.instantiate("VoxelInstanceLibraryItem")
-	instance_item.name = "smoke_item"
-	_ok(
-		instance_item.get_item_name() == "smoke_item" and instance_item.name == "smoke_item",
-		"VoxelInstanceLibraryItem.name round-trips"
-	)
+	_ok(instance_item != null, "VoxelInstanceLibraryItem instantiated")
+	if instance_item:
+		instance_item.set_item_name("smoke_item")
+		_ok(
+			instance_item.get_item_name() == "smoke_item" and instance_item.name == "smoke_item",
+			"VoxelInstanceLibraryItem name round-trips via its property and accessors"
+		)
 	var blocky_type: Resource = ClassDB.instantiate("VoxelBlockyType")
-	blocky_type.name = "smoke_type"
-	_ok(
-		blocky_type.name == "smoke_type",
-		"VoxelBlockyType.name round-trips"
-	)
+	_ok(blocky_type != null, "VoxelBlockyType instantiated")
+	if blocky_type:
+		blocky_type.set_unique_name(&"smoke_type")
+		_ok(blocky_type.get_unique_name() == &"smoke_type", "VoxelBlockyType unique name round-trips via class accessors")
 
 	# 9. Canonical property names are visible to GDScript on every class that
 	#    had them registered under a Rust-specific name.
@@ -153,5 +172,105 @@ func _init() -> void:
 		if instance is Node:
 			instance.free()
 
+	# 10. Scene-item instancing: a scene-typed item spawns real Node3D children
+	#    per instance (R5), with type flipping and root validation.
+	var instancer := ClassDB.instantiate("VoxelInstancer") as Node
+	_ok(instancer != null, "VoxelInstancer instantiated")
+	if instancer:
+		add_child(instancer)
+		var item_index := int(instancer.add_item("trees", 1.0, 1.0, 1.0))
+		_ok(item_index == 0, "VoxelInstancer.add_item returns index 0")
+
+		# Build a PackedScene whose root is a Node3D, and one whose root is a
+		# plain Node (must be rejected).
+		var good_root := Node3D.new()
+		var good_scene := PackedScene.new()
+		var pack_ok := good_scene.pack(good_root)
+		good_root.free()
+		_ok(pack_ok == OK, "Node3D-rooted helper scene packs")
+		var bad_root := Node.new()
+		var bad_scene := PackedScene.new()
+		bad_scene.pack(bad_root)
+		bad_root.free()
+
+		instancer.set_item_scene(item_index, bad_scene)
+		_ok(instancer.get_item_scene(item_index) == null,
+			"set_item_scene rejects a non-Node3D scene root")
+		instancer.set_item_scene(item_index, good_scene)
+		_ok(instancer.get_item_scene(item_index) == good_scene,
+			"set_item_scene/get_item_scene round-trip")
+
+		var count := int(instancer.scatter_test(4))
+		_ok(count == 4, "scatter_test returns 4 (got %d)" % count)
+		# Assert by class and transform, not node names (naming is an
+		# implementation detail): scatter_test places instances at x = 0..3.
+		var scene_children := 0
+		var positions := {}
+		for child in instancer.get_children():
+			if child is Node3D:
+				scene_children += 1
+				positions[int(roundf(child.position.x))] = true
+		_ok(scene_children == 4,
+			"scene item spawns one real Node3D per instance (got %d)" % scene_children)
+		_ok(
+			positions.has(0) and positions.has(1) and positions.has(2) and positions.has(3),
+			"scene instances are placed at their scatter positions (x set: %s)" % str(positions.keys())
+		)
+
+		# Assigning a mesh flips the item back to MultiMesh and clears the scene.
+		var mesh := BoxMesh.new()
+		instancer.set_item_mesh(item_index, mesh)
+		_ok(instancer.get_item_scene(item_index) == null,
+			"set_item_mesh clears the scene slot")
+		_ok(int(instancer.scatter_test(2)) == 2, "MultiMesh path still scatters after the flip")
+
+		instancer.queue_free()
+
+	# 11. FastNoise2.generate_image fills an uncompressed Image with
+	#     grayscale noise pixels (R9 smoke coverage).
+	fastnoise2_generate_image_writes_pixels()
+
+	# 12. VoxelBlockSerializer round-trips a VoxelBuffer through an
+	#     LZ4-compressed PackedByteArray (R9 smoke coverage: pinned static API).
+	block_serializer_round_trips_bytes()
+
 	print("=== result: %d failure(s) ===" % failures)
-	quit(1 if failures > 0 else 0)
+	get_tree().quit(1 if failures > 0 else 0)
+
+## FastNoise2.generate_image must write grayscale noise into an uncompressed
+## image: pixels change from a sentinel fill and stay gray (r == g == b).
+func fastnoise2_generate_image_writes_pixels() -> void:
+	var noise := ClassDB.instantiate("FastNoise2") as Resource
+	_ok(noise != null, "FastNoise2 instantiated")
+	if noise == null:
+		return
+	noise.set_seed(20260819)
+	var img := Image.create_empty(16, 16, false, Image.FORMAT_RGBA8)
+	var sentinel := Color(1.0, 0.0, 1.0, 1.0)
+	img.fill(sentinel)
+	noise.generate_image(img, false)
+	var c: Color = img.get_pixel(0, 0)
+	_ok(c != sentinel, "generate_image wrote pixel (0,0) (got %s)" % str(c))
+	_ok(c.r == c.g and c.g == c.b, "written pixel is grayscale (r==g==b)")
+
+## VoxelBlockSerializer's pinned static API must round-trip a buffer through
+## an LZ4-compressed PackedByteArray: serialize produces non-empty bytes and
+## deserializing them into a fresh buffer restores the written voxel.
+func block_serializer_round_trips_bytes() -> void:
+	var buf: RefCounted = ClassDB.instantiate("VoxelBuffer")
+	_ok(buf != null, "VoxelBuffer instantiated for serialization")
+	if buf == null:
+		return
+	buf.create(8, 8, 8)
+	# Canonical order: value first, channel last and optional.
+	buf.set_voxel(5, 2, 3, 4)
+
+	var data: PackedByteArray = VoxelBlockSerializer.serialize_to_byte_array(buf, 1)
+	_ok(data.size() > 0,
+		"serialize_to_byte_array(LZ4) returns non-empty bytes (got %d)" % data.size())
+
+	var restored: RefCounted = ClassDB.instantiate("VoxelBuffer")
+	VoxelBlockSerializer.deserialize_from_byte_array(data, restored, true)
+	var value = restored.get_voxel(2, 3, 4, 0)
+	_ok(int(value) == 5,
+		"deserialize_from_byte_array restores the voxel (got %d)" % int(value))

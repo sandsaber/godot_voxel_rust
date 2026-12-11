@@ -137,6 +137,118 @@ fn mesher_channel(channel: i32, fallback: usize, caller: &str) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// Engine-free configuration mapping
+//
+// Free functions, so the mapping from the inspector properties to the core
+// meshers is testable with plain `cargo test` (the tested path is the one the
+// terrain and `build_mesh` run).
+// ---------------------------------------------------------------------------
+
+/// Build a core [`voxel_core::meshers::TransvoxelMesher`] from the
+/// configuration: SDF channel, edge-clamp margin (clamped by the core to
+/// `0..=0.5`, non-finite values disabling it) and the transitions gate.
+fn transvoxel_core_mesher_from_config(
+    sdf_channel: usize,
+    edge_clamp_margin: f32,
+    transitions_enabled: bool,
+) -> voxel_core::meshers::TransvoxelMesher {
+    voxel_core::meshers::TransvoxelMesher::new()
+        .with_sdf_channel(sdf_channel)
+        .with_edge_clamp_margin(edge_clamp_margin)
+        .with_transitions_enabled(transitions_enabled)
+}
+
+/// Map the pinned `VoxelMesherCubes.ColorMode` constants (0/1/2) onto the
+/// core enum. `None` for values outside the enum.
+fn cubes_color_mode_from_int(mode: i64) -> Option<voxel_core::meshers::builtin::CubesColorMode> {
+    use voxel_core::meshers::builtin::CubesColorMode;
+    match mode {
+        x if x == VoxelMesherCubesGD::COLOR_RAW => Some(CubesColorMode::Raw),
+        x if x == VoxelMesherCubesGD::COLOR_MESHER_PALETTE => Some(CubesColorMode::Palette),
+        x if x == VoxelMesherCubesGD::COLOR_SHADER_PALETTE => Some(CubesColorMode::ShaderPalette),
+        _ => None,
+    }
+}
+
+/// Whether a cubes mesher can mesh: upstream refuses the two palette color
+/// modes without a palette ("Palette mode is used but no palette was
+/// specified").
+fn cubes_palette_mode_satisfied(color_mode: i64, has_palette: bool) -> bool {
+    color_mode == VoxelMesherCubesGD::COLOR_RAW || has_palette
+}
+
+/// Build a core [`voxel_core::meshers::CubesMesher`] from the configuration.
+fn cubes_core_mesher_from_config(
+    color_mode: i64,
+    greedy: bool,
+    channel: usize,
+    palette: voxel_core::meshers::cubes::palette::ColorPalette,
+) -> voxel_core::meshers::CubesMesher {
+    voxel_core::meshers::CubesMesher::new()
+        .with_color_mode(cubes_color_mode_from_int(color_mode).unwrap_or_default())
+        .with_greedy(greedy)
+        .with_type_channel(channel)
+        .with_palette(palette)
+}
+
+/// Minimum image-side voxel size accepted by `generate_mesh_from_image`
+/// (upstream requires `voxel_size > 0.001`).
+const MIN_IMAGE_MESH_VOXEL_SIZE: f32 = 0.001;
+
+/// Validate a `generate_mesh_from_image` request: a non-empty uncompressed
+/// image, within the script pixel budget, and a finite `voxel_size`.
+fn validate_image_mesh_request(
+    width: i32,
+    height: i32,
+    is_empty: bool,
+    is_compressed: bool,
+    voxel_size: f32,
+) -> Result<(), &'static str> {
+    if width <= 0 || height <= 0 || is_empty {
+        return Err("image must be non-empty with positive dimensions");
+    }
+    if is_compressed {
+        return Err("image format not supported: compressed images are rejected");
+    }
+    if i64::from(width) * i64::from(height) > crate::resources3::MAX_GENERATED_IMAGE_PIXELS {
+        return Err("image pixel count exceeds the script workload limit");
+    }
+    if !voxel_size.is_finite() || voxel_size <= MIN_IMAGE_MESH_VOXEL_SIZE {
+        return Err("voxel_size must be finite and greater than 0.001");
+    }
+    Ok(())
+}
+
+/// Map a row-major image pixel index to its X/Y coordinates in the padded
+/// voxel grid of `generate_mesh_from_image`: X is unchanged, Y is flipped
+/// because image rows grow downwards while world Y grows upwards.
+fn image_pixel_to_padded_xy(index: usize, width: i32, height: i32, padding: i32) -> (i32, i32) {
+    let x = (index % width as usize) as i32;
+    let y = (index / width as usize) as i32;
+    (x + padding, (height - 1 - y) + padding)
+}
+
+/// Pack image pixels (read as float colors) into raw `0xRRGGBBAA` voxel
+/// values for the color channel.
+fn image_pixels_to_raw_u32(colors: &[Color]) -> Vec<u32> {
+    colors
+        .iter()
+        .map(|c| {
+            voxel_core::math::Color8::from_color(voxel_core::math::Color::new(c.r, c.g, c.b, c.a))
+                .to_u32()
+        })
+        .collect()
+}
+
+/// Validate a palette index against `MAX_COLORS` (0..=255).
+fn validate_palette_index(index: i32) -> Result<usize, &'static str> {
+    if !(0..256).contains(&index) {
+        return Err("index must be within 0..=255 (MAX_COLORS is 256)");
+    }
+    Ok(index as usize)
+}
+
+// ---------------------------------------------------------------------------
 // VoxelMesherTransvoxelGD — Resource wrapper for TransvoxelMesher config
 // ---------------------------------------------------------------------------
 
@@ -194,7 +306,7 @@ impl IResource for VoxelMesherTransvoxelGD {
         Self {
             base,
             sdf_channel: 1,
-            edge_clamp_margin_value: 0.02,
+            edge_clamp_margin_value: Self::EDGE_CLAMP_MARGIN_DEFAULT,
             mesh_optimization_enabled_value: false,
             mesh_optimization_error_threshold_value: 0.005,
             mesh_optimization_target_ratio_value: 0.0,
@@ -353,6 +465,21 @@ impl VoxelMesherTransvoxelGD {
         self.transitions_enabled_value = enabled;
     }
 
+    /// Minimum padding required before the lower corner of the build region.
+    /// The transvoxel algorithm requires `MIN_PADDING` (1); re-declared from the abstract base, which reports 0. Matches
+    /// the upstream override.
+    #[func]
+    fn get_minimum_padding(&self) -> i32 {
+        voxel_core::meshers::transvoxel::MIN_PADDING
+    }
+
+    /// Maximum padding required after the upper corner of the build region.
+    /// The transvoxel algorithm requires `MAX_PADDING` (2).
+    #[func]
+    fn get_maximum_padding(&self) -> i32 {
+        voxel_core::meshers::transvoxel::MAX_PADDING
+    }
+
     /// Build the transvoxel mesh of `voxel_buffer` and return its vertex
     /// count. `lod_hint` adds the transition cells of all six faces.
     #[func]
@@ -430,9 +557,10 @@ impl VoxelMesherTransvoxelGD {
             godot_error!("VoxelMesherTransvoxel.build_transition_mesh: the voxel buffer is empty");
             return None;
         }
+        let input = voxel_core::meshers::MesherInput::new(bound.core_buffer(), Vector3i::zero(), 0);
         let arrays = self
             .core_mesher()
-            .build_transition_mesh(bound.core_buffer(), direction);
+            .build_transition_mesh_for_direction(&input, direction);
         let surface =
             crate::terrain::PendingRenderSurface::from_surface(&voxel_core::meshers::Surface {
                 arrays: voxel_core::meshers::SurfaceArrays::Transvoxel(arrays),
@@ -446,18 +574,23 @@ impl VoxelMesherTransvoxelGD {
 }
 
 impl VoxelMesherTransvoxelGD {
+    /// Pinned default of `edge_clamp_margin`.
+    const EDGE_CLAMP_MARGIN_DEFAULT: f32 = 0.02;
+
     /// The core mesher this resource configures. Terrain paging, the vertex
     /// and triangle counts and `build_mesh` all use it, so they apply the
     /// same properties. Mesh optimization and texturing modes have no core
     /// implementation yet and are only stored.
     pub fn core_mesher(&self) -> voxel_core::meshers::TransvoxelMesher {
-        voxel_core::meshers::TransvoxelMesher::new()
-            .with_sdf_channel(mesher_channel(
+        transvoxel_core_mesher_from_config(
+            mesher_channel(
                 self.sdf_channel,
                 voxel_core::storage::ChannelId::Sdf.index(),
                 "VoxelMesherTransvoxel",
-            ))
-            .with_edge_clamp_margin(self.edge_clamp_margin_value)
+            ),
+            self.edge_clamp_margin_value,
+            self.transitions_enabled_value,
+        )
     }
 }
 
@@ -731,6 +864,21 @@ impl VoxelMesherBlockyGD {
         self.type_channel
     }
 
+    /// Minimum padding required before the lower corner of the build region.
+    /// The blocky mesher requires `PADDING` (1); re-declared from the abstract base, which reports 0. Matches
+    /// the upstream override.
+    #[func]
+    fn get_minimum_padding(&self) -> i32 {
+        voxel_core::meshers::blocky::mesher::PADDING
+    }
+
+    /// Maximum padding required after the upper corner of the build region.
+    /// The blocky mesher requires `PADDING` (1).
+    #[func]
+    fn get_maximum_padding(&self) -> i32 {
+        voxel_core::meshers::blocky::mesher::PADDING
+    }
+
     /// Build the blocky mesh of `voxel_buffer` and return its vertex count.
     /// Without a library, model 0 is everywhere and nothing is built.
     #[func]
@@ -991,6 +1139,21 @@ impl VoxelMesherCubesGD {
         self.color_channel
     }
 
+    /// Minimum padding required before the lower corner of the build region.
+    /// The cubes mesher requires `PADDING` (1); re-declared from the abstract base, which reports 0. Matches
+    /// the upstream override.
+    #[func]
+    fn get_minimum_padding(&self) -> i32 {
+        voxel_core::meshers::cubes::greedy::PADDING
+    }
+
+    /// Maximum padding required after the upper corner of the build region.
+    /// The cubes mesher requires `PADDING` (1).
+    #[func]
+    fn get_maximum_padding(&self) -> i32 {
+        voxel_core::meshers::cubes::greedy::PADDING
+    }
+
     /// Build the cubes mesh of `voxel_buffer` and return its vertex count.
     #[func]
     fn build_vertex_count(&self, buffer: Gd<crate::voxel_buffer::VoxelBufferGD>) -> i64 {
@@ -1013,6 +1176,12 @@ impl VoxelMesherCubesGD {
         materials: VarArray,
         additional_data: VarDictionary,
     ) -> Option<Gd<Mesh>> {
+        if self.palette_is_missing() {
+            godot_error!(
+                "VoxelMesherCubes.build_mesh: palette mode is used but no palette was specified"
+            );
+            return None;
+        }
         let mesher = self.core_mesher();
         let opaque = self.opaque_material_resource.clone();
         let transparent = self.transparent_material_resource.clone();
@@ -1030,18 +1199,37 @@ impl VoxelMesherCubesGD {
     }
 
     /// Build a mesh from `image`, in which each pixel is a cube of
-    /// `voxel_size` (finite, above `0.001`), centered on the X and Z axes. The image
-    /// must be uncompressed; pixels with alpha below 128 are air.
+    /// `voxel_size` (finite, above `0.001`), centered on the X and Y axes.
+    /// The image must be uncompressed and hold at most 65536 pixels.
     #[func]
     fn generate_mesh_from_image(image: Gd<Image>, voxel_size: f32) -> Option<Gd<Mesh>> {
-        // The half-open range also rejects NaN and infinity.
-        if !(0.001..f32::INFINITY).contains(&voxel_size) {
-            godot_error!(
-                "VoxelMesherCubes.generate_mesh_from_image: voxel_size must be finite and above 0.001"
-            );
+        if !image.is_instance_valid() {
+            godot_error!("VoxelMesherCubes.generate_mesh_from_image: image is null");
             return None;
         }
-        let (image, size_x, size_y) = image_for_mesh(image)?;
+        let size_x = image.get_width();
+        let size_y = image.get_height();
+        if let Err(error) = validate_image_mesh_request(
+            size_x,
+            size_y,
+            image.is_empty(),
+            image.is_compressed(),
+            voxel_size,
+        ) {
+            godot_error!("VoxelMesherCubes.generate_mesh_from_image: {error}");
+            return None;
+        }
+        // Read pixels as float colors (every uncompressed format), then pack
+        // them into raw 0xRRGGBBAA voxel values.
+        let mut colors = Vec::with_capacity((size_x * size_y) as usize);
+        for y in 0..size_y {
+            for x in 0..size_x {
+                colors.push(image.get_pixel(x, y));
+            }
+        }
+        let raw_values = image_pixels_to_raw_u32(&colors);
+        // The image plane spans X/Y, one voxel thick along Z, with
+        // `PADDING` on every side like a terrain block.
         const PADDING: i32 = 1;
         let mut voxels = voxel_core::storage::VoxelBuffer::with_size(Vector3i::new(
             size_x + PADDING * 2,
@@ -1050,22 +1238,9 @@ impl VoxelMesherCubesGD {
         ));
         let color_channel = voxel_core::storage::ChannelId::Color.index();
         voxels.set_channel_depth(color_channel, voxel_core::storage::ChannelDepth::Bit32);
-        for y in 0..size_y {
-            for x in 0..size_x {
-                let color = image.get_pixel(x, y);
-                let packed = voxel_core::math::Color8::from_color(voxel_core::math::Color::new(
-                    color.r, color.g, color.b, color.a,
-                ))
-                .to_u32();
-                voxels.set_voxel(
-                    u64::from(packed),
-                    x + PADDING,
-                    // Y goes up in world space but down in an image.
-                    size_y - 1 - y + PADDING,
-                    PADDING,
-                    color_channel,
-                );
-            }
+        for (index, &value) in raw_values.iter().enumerate() {
+            let (x, y) = image_pixel_to_padded_xy(index, size_x, size_y, PADDING);
+            voxels.set_voxel(u64::from(value), x, y, PADDING, color_channel);
         }
         let mesher = voxel_core::meshers::CubesMesher::new().with_type_channel(color_channel);
         let input = voxel_core::meshers::MesherInput::new(&voxels, Vector3i::zero(), 0);
@@ -1089,29 +1264,18 @@ impl VoxelMesherCubesGD {
     }
 }
 
-/// The image behind `image` and its size, once validated for
-/// `generate_mesh_from_image`.
-fn image_for_mesh(image: Gd<Image>) -> Option<(Gd<Image>, i32, i32)> {
-    if !image.is_instance_valid() {
-        godot_error!("VoxelMesherCubes.generate_mesh_from_image: image is null");
-        return None;
-    }
-    if image.is_compressed() {
-        godot_error!(
-            "VoxelMesherCubes.generate_mesh_from_image: compressed images are not supported"
-        );
-        return None;
-    }
-    let size_x = image.get_width();
-    let size_y = image.get_height();
-    if size_x <= 0 || size_y <= 0 {
-        godot_error!("VoxelMesherCubes.generate_mesh_from_image: image is empty");
-        return None;
-    }
-    Some((image, size_x, size_y))
-}
-
 impl VoxelMesherCubesGD {
+    /// A palette color mode is selected but no palette is assigned: upstream
+    /// refuses to mesh then.
+    pub fn palette_is_missing(&self) -> bool {
+        !cubes_palette_mode_satisfied(
+            self.color_mode_value,
+            self.palette_resource
+                .as_ref()
+                .is_some_and(|palette| palette.is_instance_valid()),
+        )
+    }
+
     /// The assigned palette, or the default one.
     pub fn core_palette(&self) -> voxel_core::meshers::cubes::palette::ColorPalette {
         self.palette_resource
@@ -1121,26 +1285,18 @@ impl VoxelMesherCubesGD {
     }
 
     /// The core mesher this resource configures, for terrain paging and
-    /// `build_mesh` alike. `COLOR_SHADER_PALETTE` has no core implementation
-    /// yet and meshes like `COLOR_RAW`.
+    /// `build_mesh` alike.
     pub fn core_mesher(&self) -> voxel_core::meshers::CubesMesher {
-        let color_mode = if self.color_mode_value == Self::COLOR_MESHER_PALETTE {
-            voxel_core::meshers::builtin::CubesColorMode::Palette
-        } else {
-            if self.color_mode_value == Self::COLOR_SHADER_PALETTE {
-                godot_warn!("VoxelMesherCubes: COLOR_SHADER_PALETTE is not implemented yet; meshing as COLOR_RAW");
-            }
-            voxel_core::meshers::builtin::CubesColorMode::Raw
-        };
-        voxel_core::meshers::CubesMesher::new()
-            .with_palette(self.core_palette())
-            .with_color_mode(color_mode)
-            .with_greedy(self.is_greedy_meshing_enabled())
-            .with_type_channel(mesher_channel(
+        cubes_core_mesher_from_config(
+            self.color_mode_value,
+            self.is_greedy_meshing_enabled(),
+            mesher_channel(
                 self.color_channel,
                 voxel_core::storage::ChannelId::Color.index(),
                 "VoxelMesherCubes",
-            ))
+            ),
+            self.core_palette(),
+        )
     }
 }
 
@@ -1192,21 +1348,24 @@ impl VoxelColorPaletteGD {
     /// Set the RGBA `color` of palette entry `index` (0-255).
     #[func]
     fn set_color(&mut self, index: i32, color: Color) {
-        if (0..256).contains(&index) {
-            self.palette.set_color(
-                index as usize,
+        match validate_palette_index(index) {
+            Ok(index) => self.palette.set_color(
+                index,
                 voxel_core::math::Color::new(color.r, color.g, color.b, color.a),
-            );
+            ),
+            Err(error) => godot_error!("VoxelColorPalette.set_color: {error}"),
         }
     }
 
-    /// The RGBA color of palette entry `index`. Out-of-range indices give white.
+    /// The RGBA color of palette entry `index`. Out-of-range indices report
+    /// an error and give Godot's default color, opaque black.
     #[func]
     fn get_color(&self, index: i32) -> Color {
-        let color = match usize::try_from(index).ok().filter(|index| *index < 256) {
-            Some(index) => self.palette.get_color(index),
-            None => voxel_core::math::Color::new(1.0, 1.0, 1.0, 1.0),
+        let Ok(index) = validate_palette_index(index) else {
+            godot_error!("VoxelColorPalette.get_color: index {index} is out of range");
+            return Color::from_rgba(0.0, 0.0, 0.0, 1.0);
         };
+        let color = self.palette.get_color(index);
         Color::from_rgba(color.r, color.g, color.b, color.a)
     }
 
@@ -1243,12 +1402,19 @@ impl VoxelColorPaletteGD {
         PackedColorArray::from(colors.as_slice())
     }
 
-    /// Replace all 256 colors (canonical `colors` property setter). Fewer than
-    /// 256 entries leave the remainder untouched, matching the engine-agnostic
-    /// `set_from_u32_array`. Matches `VoxelColorPalette::set_colors`.
+    /// Replace all 256 colors (canonical `colors` property setter). The
+    /// array must hold exactly 256 entries; another length is refused.
+    /// Matches `VoxelColorPalette::set_colors`.
     #[func]
     fn set_colors(&mut self, colors: PackedColorArray) {
         let raw = colors.as_slice();
+        if raw.len() != 256 {
+            godot_error!(
+                "VoxelColorPalette.set_colors: expected 256 colors, got {}",
+                raw.len()
+            );
+            return;
+        }
         for (i, c) in raw.iter().take(256).enumerate() {
             self.palette
                 .set_color(i, voxel_core::math::Color::new(c.r, c.g, c.b, c.a));
@@ -2343,7 +2509,8 @@ impl VoxelInstanceLibraryGD {
 #[class(base = Resource, tool, rename = VoxelInstanceLibraryItem)]
 pub struct VoxelInstanceLibraryItemGD {
     base: Base<Resource>,
-    #[var(get = get_item_name, set = set_item_name)]
+    // Backing field of the canonical `name` property; not registered on its
+    // own so GDScript sees only the upstream name.
     name_value: GString,
     #[var]
     density: f32,
@@ -2511,9 +2678,160 @@ impl VoxelInstanceLibraryItemGD {
 
 #[cfg(test)]
 mod tests {
+    /// The transvoxel configuration must reach every core mesher field: SDF
+    /// channel, edge-clamp margin (clamped to the 0..=0.5 contract) and the
+    /// transitions gate.
+    #[test]
+    fn transvoxel_core_mesher_from_config_maps_all_fields() {
+        // Pinned defaults (edge_clamp_margin 0.02, transitions on).
+        let mesher = transvoxel_core_mesher_from_config(
+            voxel_core::storage::ChannelId::Sdf.index(),
+            VoxelMesherTransvoxelGD::EDGE_CLAMP_MARGIN_DEFAULT,
+            true,
+        );
+        assert_eq!(mesher.edge_clamp_margin(), 0.02);
+        assert!(mesher.transitions_enabled());
+
+        // Every field round-trips; the margin is clamped to [0, 0.5].
+        let mesher = transvoxel_core_mesher_from_config(3, 0.75, false);
+        assert_eq!(mesher.edge_clamp_margin(), 0.5);
+        assert!(!mesher.transitions_enabled());
+        assert_eq!(mesher.used_channels_mask(), 1u32 << 3);
+
+        // Non-finite margins disable clamping.
+        let mesher = transvoxel_core_mesher_from_config(0, f32::NAN, true);
+        assert_eq!(mesher.edge_clamp_margin(), 0.0);
+    }
+
+    /// The cubes color-mode constants (0/1/2) map onto the core enum
+    /// variants, the palette is forwarded by value, and the greedy toggle +
+    /// color channel reach the core mesher.
+    #[test]
+    fn cubes_config_maps_all_color_modes_and_forwards_palette() {
+        assert_eq!(
+            cubes_color_mode_from_int(VoxelMesherCubesGD::COLOR_RAW),
+            Some(CubesColorMode::Raw)
+        );
+        assert_eq!(
+            cubes_color_mode_from_int(VoxelMesherCubesGD::COLOR_MESHER_PALETTE),
+            Some(CubesColorMode::Palette)
+        );
+        assert_eq!(
+            cubes_color_mode_from_int(VoxelMesherCubesGD::COLOR_SHADER_PALETTE),
+            Some(CubesColorMode::ShaderPalette)
+        );
+        assert_eq!(cubes_color_mode_from_int(3), None);
+        assert_eq!(cubes_color_mode_from_int(-1), None);
+
+        let mut palette = ColorPalette::default();
+        palette.set_color8(7, voxel_core::math::Color8::new(1, 2, 3, 4));
+        let mesher = cubes_core_mesher_from_config(
+            VoxelMesherCubesGD::COLOR_MESHER_PALETTE,
+            false,
+            5,
+            palette.clone(),
+        );
+        assert_eq!(mesher.color_mode(), CubesColorMode::Palette);
+        assert!(!mesher.is_greedy());
+        assert_eq!(mesher.used_channels_mask(), 1u32 << 5);
+        assert_eq!(mesher.palette(), &palette);
+        // Unknown mode values fall back to the upstream default (COLOR_RAW).
+        let fallback = cubes_core_mesher_from_config(99, true, 2, ColorPalette::default());
+        assert_eq!(fallback.color_mode(), CubesColorMode::Raw);
+    }
+
+    /// Upstream parity of the palette-mode guard: `COLOR_RAW` never needs a
+    /// palette; both palette modes do.
+    #[test]
+    fn cubes_palette_mode_guard_mirrors_upstream() {
+        assert!(cubes_palette_mode_satisfied(
+            VoxelMesherCubesGD::COLOR_RAW,
+            false
+        ));
+        assert!(cubes_palette_mode_satisfied(
+            VoxelMesherCubesGD::COLOR_MESHER_PALETTE,
+            true
+        ));
+        assert!(cubes_palette_mode_satisfied(
+            VoxelMesherCubesGD::COLOR_SHADER_PALETTE,
+            true
+        ));
+        assert!(!cubes_palette_mode_satisfied(
+            VoxelMesherCubesGD::COLOR_MESHER_PALETTE,
+            false
+        ));
+        assert!(!cubes_palette_mode_satisfied(
+            VoxelMesherCubesGD::COLOR_SHADER_PALETTE,
+            false
+        ));
+    }
+
+    /// `generate_mesh_from_image` input validation: empty images, compressed
+    /// images, oversized pixel counts and non-finite / too-small voxel sizes
+    /// are all rejected; the pixel packing writes `0xRRGGBBAA`.
+    #[test]
+    fn cubes_generate_mesh_from_image_rejects_invalid_inputs() {
+        let ok = validate_image_mesh_request(16, 16, false, false, 1.0);
+        assert_eq!(ok, Ok(()));
+        // Empty / non-positive dimensions.
+        assert!(validate_image_mesh_request(0, 16, true, false, 1.0).is_err());
+        assert!(validate_image_mesh_request(16, -1, true, false, 1.0).is_err());
+        // Compressed images.
+        assert!(validate_image_mesh_request(16, 16, false, true, 1.0).is_err());
+        // Over the 65536-pixel script workload budget.
+        assert!(validate_image_mesh_request(256, 257, false, false, 1.0).is_err());
+        assert_eq!(
+            validate_image_mesh_request(256, 256, false, false, 1.0),
+            Ok(())
+        );
+        // voxel_size must be finite and greater than 0.001 (upstream bound).
+        assert!(validate_image_mesh_request(16, 16, false, false, 0.0).is_err());
+        assert!(validate_image_mesh_request(16, 16, false, false, 0.001).is_err());
+        assert!(validate_image_mesh_request(16, 16, false, false, f32::NAN).is_err());
+        assert!(validate_image_mesh_request(16, 16, false, false, f32::INFINITY).is_err());
+
+        // Pixel decode packs each float color as 0xRRGGBBAA.
+        let packed = image_pixels_to_raw_u32(&[
+            Color::from_rgba(1.0, 0.0, 0.0, 1.0),
+            Color::from_rgba(0.0, 1.0, 0.0, 0.5),
+        ]);
+        assert_eq!(packed, vec![0xFF00_00FF, 0x00FF_007F]);
+    }
+
+    /// Y-flip/pad indexing for `generate_mesh_from_image`: image rows grow
+    /// downwards while world Y grows upwards, so the top image row maps to
+    /// the highest voxel row; the grid padding shifts everything by one.
+    #[test]
+    fn image_pixel_to_padded_xy_flips_y_and_pads() {
+        // 8x8 image, padding 1: pixel (7, 0) — top-right — → voxel (8, 8).
+        assert_eq!(image_pixel_to_padded_xy(7, 8, 8, 1), (8, 8));
+        // Pixel (0, 7) — bottom-left — → voxel (1, 1).
+        assert_eq!(image_pixel_to_padded_xy(56, 8, 8, 1), (1, 1));
+        // Without padding: the Y flip alone (row 0 of a 3-row image → y 2).
+        assert_eq!(image_pixel_to_padded_xy(0, 4, 3, 0), (0, 2));
+    }
+
+    /// Pinned palette-index contract used by `set_color`/`get_color`.
+    #[test]
+    fn palette_index_validation_covers_the_256_entries() {
+        assert_eq!(validate_palette_index(0), Ok(0));
+        assert_eq!(validate_palette_index(255), Ok(255));
+        assert!(validate_palette_index(-1).is_err());
+        assert!(validate_palette_index(256).is_err());
+        assert!(validate_palette_index(i32::MAX).is_err());
+    }
+
     use super::{
-        validate_enum_int, validate_finite_float, validate_mesher_channel, validate_shadow_side,
+        cubes_color_mode_from_int, cubes_core_mesher_from_config, cubes_palette_mode_satisfied,
+        image_pixel_to_padded_xy, image_pixels_to_raw_u32, transvoxel_core_mesher_from_config,
+        validate_enum_int, validate_finite_float, validate_image_mesh_request,
+        validate_mesher_channel, validate_palette_index, validate_shadow_side, VoxelMesherCubesGD,
+        VoxelMesherTransvoxelGD,
     };
+    use godot::builtin::Color;
+    use voxel_core::meshers::builtin::CubesColorMode;
+    use voxel_core::meshers::cubes::palette::ColorPalette;
+    use voxel_core::meshers::VoxelMesher;
     use voxel_core::storage::voxel_buffer::MAX_CHANNELS;
 
     #[test]

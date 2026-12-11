@@ -17,7 +17,7 @@ use crate::storage::funcs;
 use crate::storage::voxel_buffer::{
     QUANTIZED_SDF_16_BITS_SCALE_INV, QUANTIZED_SDF_8_BITS_SCALE_INV,
 };
-use crate::storage::{ChannelData, ChannelDepth, ChannelId, VoxelBuffer};
+use crate::storage::{ChannelData, ChannelDepth, ChannelId, Compression, VoxelBuffer};
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -33,13 +33,15 @@ thread_local! {
 
 /// Resolved, depth-dispatched SDF sampler over a materialised [`ChannelData`].
 ///
-/// The variant + depth-specific decode are resolved **once** in
+/// This is the **fallback adapter** used when a monomorphized typed input
+/// ([`TypedSdfInput`]) is not available (Bit64 channels, typed-cast misses):
+/// the variant + depth-specific decode are resolved **once** in
 /// [`TransvoxelMesher::build`] before the core loop, so
-/// [`RegularMesherInput::sample_f32`] collapses to a single typed slice index
-/// (`slice[data_index]`) plus one decode — no per-voxel `match` on depth, no
-/// `(x,y,z)` div/mod reconstruction, and no second pass through
-/// `raw_voxel_to_real`. This is the B1 fix (audit §9.6-B1): the C++ mesher
-/// settles data types up-front to rid the hot loop of abstraction layers.
+/// [`RegularMesherInput::sample_f32`] still collapses to a single typed slice
+/// index (`slice[data_index]`) plus one decode — no per-voxel `match` on
+/// depth, no `(x,y,z)` div/mod reconstruction, and no second pass through
+/// `raw_voxel_to_real` (mirroring how the C++ mesher settles data types
+/// up-front to rid the hot loop of abstraction layers).
 ///
 /// The channel must be `Compression::None` (callers guard with `is_uniform`),
 /// so the typed slice is guaranteed non-empty.
@@ -148,6 +150,74 @@ fn checked_regular_collision_prefix_ends(
     ))
 }
 
+/// Per-type SDF sample → float conversion. Mirrors C++ `sdf_as_float` overloads
+/// (`transvoxel.cpp:133-147`), but uses the **clamp** snorm forms to match
+/// `VoxelBuffer::get_voxel_f` → `raw_voxel_to_real` (which clamps) exactly, so
+/// the typed path produces byte-identical output to the dyn-dispatch path.
+///
+/// The conversion is applied once per sample inside [`TypedSdfInput`], with the
+/// depth branch hoisted out of the per-voxel loop by the monomorphized
+/// `build_regular_mesh<TypedSdfInput<T>>`.
+trait SdfSample {
+    /// `f32` equivalent of this raw sample, negated (engine SDF sign convention).
+    fn to_sdf_f32(raw: Self) -> f32;
+}
+
+impl SdfSample for i8 {
+    #[inline]
+    fn to_sdf_f32(raw: Self) -> f32 {
+        -(funcs::s8_to_snorm(raw) * QUANTIZED_SDF_8_BITS_SCALE_INV)
+    }
+}
+
+impl SdfSample for i16 {
+    #[inline]
+    fn to_sdf_f32(raw: Self) -> f32 {
+        -(funcs::s16_to_snorm(raw) * QUANTIZED_SDF_16_BITS_SCALE_INV)
+    }
+}
+
+impl SdfSample for f32 {
+    #[inline]
+    fn to_sdf_f32(raw: Self) -> f32 {
+        -raw
+    }
+}
+
+/// Zero-copy typed SDF input over a flat channel slice. This is the
+/// monomorphization target for [`build_regular_mesh`]: the per-type conversion
+/// and the `block_size` strides are known to the compiler, so the inner cell
+/// loop indexes the slice directly with no vtable call, no div/mod index
+/// re-derivation, and no per-sample depth branch.
+///
+/// Obtained from [`VoxelBuffer::channel_typed_slice`] once per mesh build (the
+/// adapter's depth dispatch). Falls back to [`VoxelBufferTransvoxelInput`] when
+/// a typed slice is unavailable (uniform channel or alignment mismatch).
+struct TypedSdfInput<'a, T: SdfSample> {
+    slice: &'a [T],
+    block_size: Vector3i,
+}
+
+impl<'a, T: SdfSample + bytemuck::Pod> RegularMesherInput for TypedSdfInput<'a, T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.slice.len()
+    }
+
+    #[inline]
+    fn block_size(&self) -> Vector3i {
+        self.block_size
+    }
+
+    #[inline]
+    fn sample_f32(&self, data_index: usize) -> f32 {
+        #[cfg(test)]
+        TRANSVOXEL_SAMPLE_COUNT.with(|samples| samples.set(samples.get() + 1));
+
+        T::to_sdf_f32(self.slice[data_index])
+    }
+}
+
 /// Smooth (SDF) terrain mesher wrapping the transvoxel regular-cell path.
 ///
 /// Produces one [`Surface`] per `build` call (single material, index 0).
@@ -156,7 +226,16 @@ fn checked_regular_collision_prefix_ends(
 /// algorithm's `MIN_PADDING=1` / `MAX_PADDING=2` requirement.
 pub struct TransvoxelMesher {
     sdf_channel: usize,
+    /// Minimum distance from cell corners below which interpolated vertices
+    /// are clamped (0.0 = no clamping, 0.5 = always mid-edge). Mirrors upstream
+    /// `VoxelMesherTransvoxel::edge_clamp_margin` (pinned default 0.02 in the
+    /// Godot class; the **core** default stays 0.0 so the C++ parity goldens,
+    /// which were generated with 0.0, remain byte-identical).
     edge_clamp_margin: f32,
+    /// When `false`, the `MesherInput::lod_hint` transition passes are
+    /// suppressed. Mirrors upstream `VoxelMesherTransvoxel::transitions_enabled`
+    /// (default enabled).
+    transitions_enabled: bool,
 }
 
 impl Default for TransvoxelMesher {
@@ -170,6 +249,7 @@ impl TransvoxelMesher {
         Self {
             sdf_channel: ChannelId::Sdf.index(),
             edge_clamp_margin: 0.0,
+            transitions_enabled: true,
         }
     }
 
@@ -179,27 +259,53 @@ impl TransvoxelMesher {
         self
     }
 
-    /// Keep vertices this far away from the endpoints of the cell edge they
-    /// sit on. Matches `edge_clamp_margin`. Negative values act as zero.
+    /// Set the edge-clamp margin. Values are clamped to `[0.0, 0.5]`, matching
+    /// the upstream property contract (0 = no clamping, 0.5 = mid-edge).
     pub fn with_edge_clamp_margin(mut self, margin: f32) -> Self {
-        self.edge_clamp_margin = margin.max(0.0);
+        self.edge_clamp_margin = if margin.is_finite() {
+            margin.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
         self
     }
 
-    /// Vertices of the transition cells on face `direction` of `voxels`,
-    /// which must include padding 2 on every axis. Matches
-    /// `VoxelMesherTransvoxel::build_transition_mesh`. `direction` is a
-    /// `SIDE_*` index; any other value gives an empty mesh.
-    pub fn build_transition_mesh(&self, voxels: &VoxelBuffer, direction: u8) -> MeshArrays {
+    /// Enable or disable LOD transition-mesh generation (upstream
+    /// `transitions_enabled`).
+    pub fn with_transitions_enabled(mut self, enabled: bool) -> Self {
+        self.transitions_enabled = enabled;
+        self
+    }
+
+    /// The configured edge-clamp margin (already clamped to 0..=0.5).
+    pub fn edge_clamp_margin(&self) -> f32 {
+        self.edge_clamp_margin
+    }
+
+    /// Whether LOD transition meshes are generated.
+    pub fn transitions_enabled(&self) -> bool {
+        self.transitions_enabled
+    }
+
+    /// Build **only** the transition mesh for one `direction` (0..=5, see the
+    /// `SIDE_*` constants), without the regular cells. Mirrors upstream
+    /// `VoxelMesherTransvoxel::build_transition_mesh` (mainly for testing).
+    /// Returns the mesh arrays containing just that transition pass; a uniform
+    /// SDF channel yields empty arrays (matching the regular path's fast-path).
+    pub fn build_transition_mesh_for_direction(
+        &self,
+        input: &MesherInput<'_>,
+        direction: u8,
+    ) -> MeshArrays {
         let mut arrays = MeshArrays::default();
-        if direction >= SIDE_COUNT {
+        if direction >= SIDE_COUNT || input.voxels.is_uniform(self.sdf_channel) {
             return arrays;
         }
-        let transvoxel_input = VoxelBufferTransvoxelInput::new(voxels, self.sdf_channel);
         let params = BuildRegularMeshParams {
-            lod_index: 0,
+            lod_index: u32::from(input.lod_index),
             edge_clamp_margin: self.edge_clamp_margin,
         };
+        let transvoxel_input = VoxelBufferTransvoxelInput::new(input.voxels, self.sdf_channel);
         TRANSVOXEL_CACHE.with(|cache| {
             build_transition_mesh(
                 &transvoxel_input,
@@ -213,6 +319,31 @@ impl TransvoxelMesher {
     }
 }
 
+/// Resolve a typed SDF slice and run the monomorphized transvoxel mesher on it.
+/// Returns `false` (without touching `arrays`) when a zero-copy typed cast is
+/// not possible, so the caller can fall back to the dyn-dispatch adapter. This
+/// is the Rust analogue of C++ `build_regular_mesh_dispatch_sd<T>` +
+/// `Span::reinterpret_cast_to<T>()`: one depth branch + one cast before the
+/// hot loop, no per-sample abstraction.
+fn run_typed_mesher<T: SdfSample + bytemuck::Pod>(
+    voxels: &VoxelBuffer,
+    sdf_channel: usize,
+    params: &BuildRegularMeshParams,
+    arrays: &mut MeshArrays,
+) -> bool {
+    let Some(slice) = voxels.channel_typed_slice::<T>(sdf_channel) else {
+        return false;
+    };
+    let typed_input = TypedSdfInput {
+        slice,
+        block_size: voxels.size(),
+    };
+    TRANSVOXEL_CACHE.with(|cache| {
+        build_regular_mesh(&typed_input, params, &mut cache.borrow_mut(), arrays);
+    });
+    true
+}
+
 impl VoxelMesher for TransvoxelMesher {
     fn build(&self, output: &mut MesherOutput, input: &MesherInput<'_>) {
         if input.voxels.is_uniform(self.sdf_channel) {
@@ -223,11 +354,11 @@ impl VoxelMesher for TransvoxelMesher {
             return;
         }
 
-        let transvoxel_input = VoxelBufferTransvoxelInput::new(input.voxels, self.sdf_channel);
         let params = BuildRegularMeshParams {
             lod_index: u32::from(input.lod_index),
             edge_clamp_margin: self.edge_clamp_margin,
         };
+        let transvoxel_input = VoxelBufferTransvoxelInput::new(input.voxels, self.sdf_channel);
         // B3 (audit §9.6-B3): reuse a pooled `MeshArrays` when the terrain core
         // supplies a free-list. The pool returns a cleared buffer, and
         // `build_regular_mesh` appends into it, so reuse is safe. When no pool
@@ -236,13 +367,38 @@ impl VoxelMesher for TransvoxelMesher {
             Some(pool) => pool.acquire(),
             None => MeshArrays::default(),
         };
+        // B1: depth-dispatch up-front — resolve a typed slice once (mirroring
+        // C++ `build_regular_mesh_dispatch_sd` /
+        // `Span::reinterpret_cast_to<T>()`) and feed it to a monomorphized
+        // `build_regular_mesh`. Falls back to the enum-dispatched typed-slice
+        // adapter (Bit64 / cast miss) when a typed cast isn't available.
+        // Transition meshes stay on that adapter via `&dyn`: they are six
+        // small passes appended after the regular mesh, not the per-voxel hot
+        // loop.
+        let depth = input.voxels.channel_depth(self.sdf_channel);
+        let compression = input.voxels.channel_compression(self.sdf_channel);
+        let typed_ok = compression == Compression::None
+            && match depth {
+                ChannelDepth::Bit8 => {
+                    run_typed_mesher::<i8>(input.voxels, self.sdf_channel, &params, &mut arrays)
+                }
+                ChannelDepth::Bit16 => {
+                    run_typed_mesher::<i16>(input.voxels, self.sdf_channel, &params, &mut arrays)
+                }
+                ChannelDepth::Bit32 => {
+                    run_typed_mesher::<f32>(input.voxels, self.sdf_channel, &params, &mut arrays)
+                }
+                ChannelDepth::Bit64 => false,
+            };
         TRANSVOXEL_CACHE.with(|cache| {
-            build_regular_mesh(
-                &transvoxel_input,
-                &params,
-                &mut cache.borrow_mut(),
-                &mut arrays,
-            );
+            if !typed_ok {
+                build_regular_mesh(
+                    &transvoxel_input,
+                    &params,
+                    &mut cache.borrow_mut(),
+                    &mut arrays,
+                );
+            }
             // Collision uses only the regular mesh prefix. Transition geometry
             // is appended below for rendering, but must never enter physics.
             // Keep the default -1 sentinels if the prefix is empty or cannot be
@@ -257,9 +413,10 @@ impl VoxelMesher for TransvoxelMesher {
                 }
             }
             // M2.2: build transition meshes on all 6 faces when LOD transitions
-            // are needed (lod_hint = true). Transition verts are appended to the
+            // are needed (lod_hint = true) and not disabled via the upstream
+            // `transitions_enabled` knob. Transition verts are appended to the
             // same MeshArrays, producing a watertight surface across LOD seams.
-            if input.lod_hint {
+            if input.lod_hint && self.transitions_enabled {
                 for dir in 0..SIDE_COUNT {
                     build_transition_mesh(
                         &transvoxel_input,
@@ -305,6 +462,13 @@ pub enum CubesColorMode {
     Raw,
     /// Look up each voxel value (low 8 bits) in a [`ColorPalette`].
     Palette,
+    /// Write the raw voxel value into the red component and the palette
+    /// entry's alpha into alpha, leaving green and blue at zero (upstream
+    /// `COLOR_SHADER_PALETTE`). A custom shader reads the palette index back
+    /// with `int(COLOR.r * 255.0)`; the palette is still required so
+    /// transparent entries (alpha < 255) are sorted into the transparent
+    /// material. Its RGB values are unused.
+    ShaderPalette,
 }
 
 /// Blocky colored-cube mesher wrapping the existing greedy-cubes free
@@ -357,6 +521,22 @@ impl CubesMesher {
         self
     }
 
+    /// The configured color mode (upstream `COLOR_*` constant).
+    pub fn color_mode(&self) -> CubesColorMode {
+        self.color_mode
+    }
+
+    /// The configured palette (used by the [`CubesColorMode::Palette`] and
+    /// [`CubesColorMode::ShaderPalette`] modes).
+    pub fn palette(&self) -> &crate::meshers::cubes::palette::ColorPalette {
+        &self.palette
+    }
+
+    /// Whether the greedy rectangle-merging path is active.
+    pub fn is_greedy(&self) -> bool {
+        self.greedy
+    }
+
     /// Extract the typed-channel slice the cubes mesher expects (`&[u32]`). The
     /// C++ runtime packs voxels as `u32` regardless of the on-disk depth.
     ///
@@ -383,12 +563,26 @@ impl CubesMesher {
             ChannelData::U64(v) => v.iter().map(|&x| x as u32).collect(),
         }
     }
+
+    /// Resolve the voxel slice the cubes free function consumes (`&[u32]`).
+    /// When the channel is materialized 32-bit, returns a zero-copy borrow of
+    /// the backing store (mirrors C++ `raw_channel.reinterpret_cast_to<const
+    /// uint32_t>()`, `voxel_mesher_cubes.cpp:844`); otherwise falls back to a
+    /// single-pass widen/copy over the `ChannelData` variants
+    /// ([`Self::extract_voxel_slice`]).
+    fn voxel_slice<'a>(buffer: &'a VoxelBuffer, channel: usize) -> std::borrow::Cow<'a, [u32]> {
+        if let Some(slice) = buffer.channel_typed_slice::<u32>(channel) {
+            std::borrow::Cow::Borrowed(slice)
+        } else {
+            std::borrow::Cow::Owned(Self::extract_voxel_slice(buffer, channel))
+        }
+    }
 }
 
 impl VoxelMesher for CubesMesher {
     fn build(&self, output: &mut MesherOutput, input: &MesherInput<'_>) {
         use crate::meshers::cubes::greedy::MATERIAL_COUNT;
-        let voxels = Self::extract_voxel_slice(input.voxels, self.type_channel);
+        let voxels = Self::voxel_slice(input.voxels, self.type_channel);
         let size = input.voxels.size();
         let block_size = [size.x, size.y, size.z];
 
@@ -404,6 +598,12 @@ impl VoxelMesher for CubesMesher {
                 _ => crate::math::Color8::from_u32(raw),
             },
             CubesColorMode::Palette => palette.get_color8(raw as u8),
+            // Raw index in red, palette alpha in alpha; equal indices (with
+            // equal palette alpha) still greedy-merge, matching upstream.
+            CubesColorMode::ShaderPalette => {
+                let entry = palette.get_color8(raw as u8);
+                crate::math::Color8::new(raw as u8, 0, 0, entry.a)
+            }
         };
 
         let mut arrays: [crate::meshers::cubes::arrays::CubesArrays; MATERIAL_COUNT] =
@@ -498,8 +698,11 @@ impl BlockyMesher {
         self
     }
 
-    /// Extract the typed-channel slice the blocky mesher expects (`&[u16]`).
-    /// Voxels are read as `u64` then narrowed, matching the C++ runtime.
+    /// Fallback per-voxel narrowing (`u64 → u16`) used for the rare Bit32 and
+    /// Bit64 Type channels: `build_blocky_into`'s main path takes zero-copy
+    /// `ChannelData::U8`/`U16` borrows, while these depths narrow through one
+    /// `get_voxel` pass (the blocky mesher only reads the low 16 bits,
+    /// matching C++).
     fn extract_voxel_slice(buffer: &VoxelBuffer, channel: usize) -> Vec<u16> {
         let size = buffer.size();
         let mut out = Vec::with_capacity((size.x as usize) * (size.y as usize) * (size.z as usize));
@@ -694,7 +897,7 @@ fn build_blocky_into(
 mod tests {
     use super::{
         checked_regular_collision_prefix_ends, BlockyMesher, CubesColorMode, CubesMesher,
-        TransvoxelMesher, TRANSVOXEL_SAMPLE_COUNT,
+        MeshArrays, TransvoxelMesher, TRANSVOXEL_SAMPLE_COUNT,
     };
     use crate::constants::cube_tables::{Side, CORNER_POSITION, SIDE_CORNERS, SIDE_QUAD_TRIANGLES};
     use crate::math::{Vector2f, Vector3f, Vector3i};
@@ -730,38 +933,6 @@ mod tests {
             }
         }
         buf
-    }
-
-    #[test]
-    fn standalone_transition_mesh_reaches_every_valid_face() {
-        // A sphere cut by every face of the block: transition cells exist on
-        // all six sides.
-        const SIDE_COUNT: u8 = crate::meshers::transvoxel::SIDE_COUNT;
-        let size = 20;
-        let mut voxels = VoxelBuffer::with_size(Vector3i::splat(size));
-        for x in 0..size {
-            for y in 0..size {
-                for z in 0..size {
-                    let dx = x as f32 - 9.5;
-                    let dy = y as f32 - 9.5;
-                    let dz = z as f32 - 9.5;
-                    let distance = (dx * dx + dy * dy + dz * dz).sqrt() - 12.0;
-                    voxels.set_voxel_f(distance, x, y, z, ChannelId::Sdf.index());
-                }
-            }
-        }
-        let mesher = TransvoxelMesher::new();
-
-        for direction in 0..SIDE_COUNT {
-            let arrays = mesher.build_transition_mesh(&voxels, direction);
-            assert!(
-                !arrays.indices.is_empty(),
-                "face {direction} has no transition triangles"
-            );
-            assert_eq!(arrays.indices.len() % 3, 0);
-        }
-        let invalid = mesher.build_transition_mesh(&voxels, SIDE_COUNT);
-        assert!(invalid.vertices.is_empty());
     }
 
     #[test]
@@ -839,6 +1010,82 @@ mod tests {
         assert_send_sync::<TransvoxelMesher>();
     }
 
+    /// The typed SDF-input path (B1) must produce byte-identical mesh arrays to
+    /// the legacy dyn-dispatch path, for every supported SDF depth. This guards
+    /// against sign-conversion / clamp regressions when the per-type
+    /// `SdfSample::to_sdf_f32` is edited.
+    #[test]
+    fn transvoxel_typed_input_matches_dyn_input_per_depth() {
+        use super::{SdfSample, TypedSdfInput, VoxelBufferTransvoxelInput};
+        use crate::meshers::transvoxel::{build_regular_mesh, BuildRegularMeshParams};
+
+        fn mesh_both<T>(voxels: &VoxelBuffer, channel: usize) -> (MeshArrays, MeshArrays)
+        where
+            T: SdfSample + bytemuck::Pod,
+        {
+            let params = BuildRegularMeshParams::default();
+            let slice = voxels
+                .channel_typed_slice::<T>(channel)
+                .expect("typed slice must be available for a materialized channel");
+            let typed_input = TypedSdfInput {
+                slice,
+                block_size: voxels.size(),
+            };
+            let mut cache_a = crate::meshers::transvoxel::Cache::default();
+            let mut a = MeshArrays::default();
+            build_regular_mesh(&typed_input, &params, &mut cache_a, &mut a);
+
+            let dyn_input = VoxelBufferTransvoxelInput::new(voxels, channel);
+            let mut cache_b = crate::meshers::transvoxel::Cache::default();
+            let mut b = MeshArrays::default();
+            build_regular_mesh(&dyn_input, &params, &mut cache_b, &mut b);
+            (a, b)
+        }
+
+        let channel = ChannelId::Sdf.index();
+        for depth in [ChannelDepth::Bit8, ChannelDepth::Bit16, ChannelDepth::Bit32] {
+            // Build a sphere in a 16³ block (padded) at this depth.
+            let padded = 16 + MIN_PADDING + MAX_PADDING;
+            let mut voxels = VoxelBuffer::with_size(Vector3i::splat(padded));
+            let mut format = VoxelFormat::new();
+            format.depths[channel] = depth;
+            format.configure_buffer(&mut voxels);
+            let centre = 8.0f32;
+            for z in 0..padded {
+                for x in 0..padded {
+                    for y in 0..padded {
+                        let ix = x as f32 - MIN_PADDING as f32;
+                        let iy = y as f32 - MIN_PADDING as f32;
+                        let iz = z as f32 - MIN_PADDING as f32;
+                        let d =
+                            ((ix - centre).powi(2) + (iy - centre).powi(2) + (iz - centre).powi(2))
+                                .sqrt()
+                                - 6.0;
+                        voxels.set_voxel_f(d, x, y, z, channel);
+                    }
+                }
+            }
+            let (typed, dyn_) = match depth {
+                ChannelDepth::Bit8 => mesh_both::<i8>(&voxels, channel),
+                ChannelDepth::Bit16 => mesh_both::<i16>(&voxels, channel),
+                ChannelDepth::Bit32 => mesh_both::<f32>(&voxels, channel),
+                ChannelDepth::Bit64 => unreachable!(),
+            };
+            assert_eq!(
+                typed.vertices, dyn_.vertices,
+                "vertex mismatch at {depth:?}"
+            );
+            assert_eq!(typed.normals, dyn_.normals, "normal mismatch at {depth:?}");
+            assert_eq!(
+                typed.lod_data, dyn_.lod_data,
+                "lod data mismatch at {depth:?}"
+            );
+            assert_eq!(typed.indices, dyn_.indices, "index mismatch at {depth:?}");
+            // And both must produce real geometry (sanity, not empty).
+            assert!(!typed.vertices.is_empty(), "no vertices at {depth:?}");
+        }
+    }
+
     #[test]
     fn transvoxel_lod_hint_produces_transition_geometry() {
         // When lod_hint=true, TransvoxelMesher should build transition meshes
@@ -865,6 +1112,106 @@ mod tests {
             verts_lod > verts_no_lod,
             "lod_hint should produce more vertices (transition geometry): lod={verts_lod} vs no_lod={verts_no_lod}"
         );
+    }
+
+    /// `with_edge_clamp_margin` must reach `BuildRegularMeshParams`: clamping
+    /// moves interpolated vertices away from cell corners, so a clamped build
+    /// produces different vertex positions (same topology) than an unclamped
+    /// one. Out-of-range margins are clamped to the [0, 0.5] contract.
+    #[test]
+    fn transvoxel_edge_clamp_margin_builder_reaches_build_params() {
+        let voxels = sphere_buffer(16, 6.0);
+
+        let build = |margin: f32| -> (f32, Vec<crate::math::Vector3f>) {
+            let mesher = TransvoxelMesher::new().with_edge_clamp_margin(margin);
+            assert_eq!(mesher.edge_clamp_margin(), margin.clamp(0.0, 0.5));
+            let input = MesherInput::new(&voxels, Vector3i::zero(), 0);
+            let mut output = MesherOutput::default();
+            mesher.build(&mut output, &input);
+            match &output.surfaces[0].arrays {
+                SurfaceArrays::Transvoxel(arrays) => {
+                    (mesher.edge_clamp_margin(), arrays.vertices.clone())
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        let unclamped = build(0.0);
+        let clamped = build(0.5);
+        assert!(!unclamped.1.is_empty() && !clamped.1.is_empty());
+        assert_ne!(
+            unclamped.1, clamped.1,
+            "edge clamping must change the mesh (positions and/or reuse-driven count)"
+        );
+        // Values outside [0, 0.5] clamp to the boundaries.
+        let over = build(2.0);
+        assert_eq!(over.0, 0.5);
+        assert_eq!(over.1, clamped.1);
+        let negative = build(-1.0);
+        assert_eq!(negative.0, 0.0);
+        assert_eq!(negative.1, unclamped.1);
+        // Core default stays 0.0 (the parity goldens were generated with it).
+        assert_eq!(TransvoxelMesher::new().edge_clamp_margin(), 0.0);
+    }
+
+    /// `with_transitions_enabled(false)` suppresses the lod_hint transition
+    /// passes: the output must equal a plain regular-only build.
+    #[test]
+    fn transvoxel_transitions_disabled_suppresses_transition_geometry() {
+        let voxels = sphere_buffer(16, 12.0);
+
+        let mut input_regular = MesherInput::new(&voxels, Vector3i::zero(), 0);
+        input_regular.lod_hint = false;
+        let mut out_regular = MesherOutput::default();
+        TransvoxelMesher::new().build(&mut out_regular, &input_regular);
+
+        let mesher = TransvoxelMesher::new().with_transitions_enabled(false);
+        assert!(!mesher.transitions_enabled());
+        let mut input_lod = MesherInput::new(&voxels, Vector3i::zero(), 0);
+        input_lod.lod_hint = true;
+        let mut out_lod = MesherOutput::default();
+        mesher.build(&mut out_lod, &input_lod);
+
+        assert_eq!(
+            out_lod.total_vertex_count(),
+            out_regular.total_vertex_count(),
+            "disabled transitions must reduce lod_hint output to the regular mesh"
+        );
+        // Default stays enabled (parity goldens and the terrain LOD runtime
+        // rely on it).
+        assert!(TransvoxelMesher::new().transitions_enabled());
+    }
+
+    /// `build_transition_mesh_for_direction` produces only the transition
+    /// geometry for one side: fewer vertices than the full lod_hint build, and
+    /// nothing for a uniform (all-air) buffer or an invalid direction.
+    #[test]
+    fn transvoxel_transition_only_build_covers_single_direction() {
+        let mesher = TransvoxelMesher::new();
+        let voxels = sphere_buffer(16, 12.0);
+
+        let input = MesherInput::new(&voxels, Vector3i::zero(), 0);
+        let arrays = mesher.build_transition_mesh_for_direction(&input, 0);
+        assert!(
+            !arrays.vertices.is_empty(),
+            "a boundary-crossing sphere should produce transition vertices on side 0"
+        );
+
+        let mut air = VoxelBuffer::with_size(Vector3i::splat(16));
+        let mut format = VoxelFormat::new();
+        format.depths[ChannelId::Sdf.index()] = ChannelDepth::Bit32;
+        format.configure_buffer(&mut air);
+        let air_input = MesherInput::new(&air, Vector3i::zero(), 0);
+        assert!(mesher
+            .build_transition_mesh_for_direction(&air_input, 0)
+            .vertices
+            .is_empty());
+        // Out-of-range directions yield empty arrays instead of panicking.
+        let bad = MesherInput::new(&voxels, Vector3i::zero(), 0);
+        assert!(mesher
+            .build_transition_mesh_for_direction(&bad, 6)
+            .vertices
+            .is_empty());
     }
 
     #[test]
@@ -1084,6 +1431,65 @@ mod tests {
         assert_send_sync::<CubesMesher>();
     }
 
+    /// Upstream `COLOR_SHADER_PALETTE`: voxel values are written raw into the
+    /// red component (green/blue zero) and the palette entry's alpha is copied
+    /// into alpha, so transparent palette entries sort into the transparent
+    /// material surface.
+    #[test]
+    fn cubes_shader_palette_writes_index_in_red_and_palette_alpha() {
+        let mut palette = crate::meshers::cubes::palette::ColorPalette::default();
+        palette.set_color8(1, crate::math::Color8::new(9, 9, 9, 255));
+        palette.set_color8(2, crate::math::Color8::new(9, 9, 9, 128));
+
+        let build = |voxel_id: u64| -> MesherOutput {
+            let mut voxels = VoxelBuffer::with_size(Vector3i::splat(2 + 2));
+            let channel = ChannelId::Color.index();
+            for z in 1..3 {
+                for x in 1..3 {
+                    for y in 1..3 {
+                        voxels.set_voxel(voxel_id, x, y, z, channel);
+                    }
+                }
+            }
+            let mesher = CubesMesher::new()
+                .with_color_mode(CubesColorMode::ShaderPalette)
+                .with_palette(palette.clone());
+            let input = MesherInput::new(&voxels, Vector3i::zero(), 0);
+            let mut output = MesherOutput::default();
+            mesher.build(&mut output, &input);
+            output
+        };
+
+        let colors_of = |output: &MesherOutput, surface: usize| -> Vec<crate::math::Color> {
+            match &output.surfaces[surface].arrays {
+                SurfaceArrays::Cubes(arrays) => arrays.colors.clone(),
+                _ => unreachable!(),
+            }
+        };
+
+        // Opaque palette entry (alpha 255) → opaque surface, index in red.
+        let opaque = build(1);
+        let opaque_colors = colors_of(&opaque, 0);
+        assert!(!opaque_colors.is_empty());
+        for c in &opaque_colors {
+            assert!((c.r - 1.0 / 255.0).abs() < 1e-4, "red carries the index");
+            assert_eq!(c.g, 0.0);
+            assert_eq!(c.b, 0.0);
+            assert!((c.a - 1.0).abs() < 1e-4, "alpha carries the palette alpha");
+        }
+        assert!(colors_of(&opaque, 1).is_empty());
+
+        // Partial-alpha palette entry → transparent surface.
+        let transparent = build(2);
+        assert!(colors_of(&transparent, 0).is_empty());
+        let transparent_colors = colors_of(&transparent, 1);
+        assert!(!transparent_colors.is_empty());
+        for c in &transparent_colors {
+            assert!((c.r - 2.0 / 255.0).abs() < 1e-4);
+            assert!((c.a - 128.0 / 255.0).abs() < 1e-4);
+        }
+    }
+
     fn empty_blocky_library() -> std::sync::Arc<crate::meshers::blocky::baked_library::BakedLibrary>
     {
         // Default-constructed library is empty (no models), so the mesher
@@ -1186,6 +1592,56 @@ mod tests {
         assert_eq!(mesher.used_channels_mask(), 1u32 << ChannelId::Type.index());
     }
 
+    /// The blocky mesher's two configuration knobs are genuinely honored:
+    /// geometry only appears for models present in the attached library, and
+    /// enabling occlusion darkens corner vertices relative to AO-disabled
+    /// output (same vertex count, different colors).
+    #[test]
+    fn blocky_core_mesher_honors_occlusion_and_library() {
+        let library = full_cube_blocky_library(true);
+        // An L-shaped cluster: the top face of (1,1,1) stays visible (air
+        // above) while (2,2,1) laterally occludes its +x edge, so ambient
+        // occlusion actually darkens something. A lone voxel or a full block
+        // would expose only faces whose occluder ring is entirely air.
+        let mut voxels = VoxelBuffer::with_size(Vector3i::splat(4));
+        for (x, y, z) in [(1, 1, 1), (2, 1, 1), (2, 2, 1), (1, 1, 2)] {
+            voxels.set_voxel(1, x, y, z, ChannelId::Type.index());
+        }
+        let mut input = MesherInput::new(&voxels, Vector3i::zero(), 0);
+        input.collision_hint = false;
+
+        // Library honored: the full-cube library meshes the lone voxel...
+        let mut full = MesherOutput::default();
+        BlockyMesher::new(library.clone()).build(&mut full, &input);
+        assert!(full.total_triangle_count() > 0);
+
+        // ...while an empty (default) library emits nothing.
+        let mut empty = MesherOutput::default();
+        BlockyMesher::new(empty_blocky_library()).build(&mut empty, &input);
+        assert_eq!(empty.total_triangle_count(), 0);
+
+        // Occlusion honored: same topology, but AO darkens some vertices.
+        let colors_with = |occlusion: bool| -> Vec<crate::math::Color> {
+            let mesher = BlockyMesher::new(library.clone()).with_occlusion(occlusion, 0.8);
+            let mut output = MesherOutput::default();
+            mesher.build(&mut output, &input);
+            match &output.surfaces[0].arrays {
+                SurfaceArrays::Blocky(arrays) => arrays.colors.clone(),
+                _ => unreachable!(),
+            }
+        };
+        let ao_off = colors_with(false);
+        let ao_on = colors_with(true);
+        assert_eq!(ao_off.len(), ao_on.len());
+        assert!(
+            ao_on
+                .iter()
+                .zip(&ao_off)
+                .any(|(with, without)| with != without),
+            "enabled occlusion must darken at least one vertex"
+        );
+    }
+
     #[test]
     fn blocky_collision_hint_emits_enabled_surface_geometry() {
         let mesher = BlockyMesher::new(full_cube_blocky_library(true));
@@ -1229,5 +1685,101 @@ mod tests {
     fn blocky_mesher_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<BlockyMesher>();
+    }
+
+    /// The zero-copy Type path (B5) must produce identical mesh output to the
+    /// per-voxel fallback. Bit16 dispatches `ChannelData::U16` directly
+    /// (zero-copy); Bit64 narrows through the `extract_voxel_slice` per-voxel
+    /// fallback. Same logical voxel values must mesh identically.
+    #[test]
+    fn blocky_mesher_zero_copy_path_matches_fallback() {
+        let build = |depth: ChannelDepth| -> MesherOutput {
+            let library = full_cube_blocky_library(true);
+            let channel = ChannelId::Type.index();
+            let mut voxels = VoxelBuffer::with_size(Vector3i::splat(4));
+            let mut format = VoxelFormat::new();
+            format.depths[channel] = depth;
+            format.configure_buffer(&mut voxels);
+            for z in 1..3 {
+                for x in 1..3 {
+                    for y in 1..3 {
+                        voxels.set_voxel(1, x, y, z, channel);
+                    }
+                }
+            }
+            let mesher = BlockyMesher::new(library);
+            let mut input = MesherInput::new(&voxels, Vector3i::zero(), 0);
+            input.collision_hint = true;
+            let mut output = MesherOutput::default();
+            mesher.build(&mut output, &input);
+            output
+        };
+
+        let zero_copy = build(ChannelDepth::Bit16);
+        let fallback = build(ChannelDepth::Bit64);
+        assert!(zero_copy.total_triangle_count() > 0);
+        assert_eq!(zero_copy.surfaces.len(), fallback.surfaces.len());
+        for (a, b) in zero_copy.surfaces.iter().zip(fallback.surfaces.iter()) {
+            match (&a.arrays, &b.arrays) {
+                (SurfaceArrays::Blocky(va), SurfaceArrays::Blocky(vb)) => {
+                    assert_eq!(va.positions, vb.positions);
+                    assert_eq!(va.normals, vb.normals);
+                    assert_eq!(va.colors, vb.colors);
+                    assert_eq!(va.indices, vb.indices);
+                }
+                _ => panic!("expected blocky surfaces"),
+            }
+        }
+        assert_eq!(
+            zero_copy.collision_surface.positions,
+            fallback.collision_surface.positions
+        );
+        assert_eq!(
+            zero_copy.collision_surface.indices,
+            fallback.collision_surface.indices
+        );
+    }
+
+    /// Same guard for the cubes path: a materialized 32-bit channel takes the
+    /// zero-copy `Cow::Borrowed` route via `channel_typed_slice::<u32>`, while
+    /// an 8-bit channel widens through the `extract_voxel_slice` fallback.
+    /// Identical logical voxels must produce identical output (B5).
+    #[test]
+    fn cubes_mesher_zero_copy_path_matches_per_voxel_fallback() {
+        let build = |depth: ChannelDepth| -> MesherOutput {
+            let channel = ChannelId::Color.index();
+            let mut voxels = VoxelBuffer::with_size(Vector3i::splat(4));
+            let mut format = VoxelFormat::new();
+            format.depths[channel] = depth;
+            format.configure_buffer(&mut voxels);
+            for z in 1..3 {
+                for x in 1..3 {
+                    for y in 1..3 {
+                        voxels.set_voxel(1, x, y, z, channel);
+                    }
+                }
+            }
+            let mesher = CubesMesher::new().with_color_mode(CubesColorMode::Palette);
+            let input = MesherInput::new(&voxels, Vector3i::zero(), 0);
+            let mut output = MesherOutput::default();
+            mesher.build(&mut output, &input);
+            output
+        };
+
+        let zero_copy = build(ChannelDepth::Bit32);
+        let fallback = build(ChannelDepth::Bit8);
+        assert!(zero_copy.total_triangle_count() > 0);
+        assert_eq!(zero_copy.surfaces.len(), fallback.surfaces.len());
+        for (a, b) in zero_copy.surfaces.iter().zip(fallback.surfaces.iter()) {
+            match (&a.arrays, &b.arrays) {
+                (SurfaceArrays::Cubes(va), SurfaceArrays::Cubes(vb)) => {
+                    assert_eq!(va.positions, vb.positions);
+                    assert_eq!(va.normals, vb.normals);
+                    assert_eq!(va.colors, vb.colors);
+                    assert_eq!(va.indices, vb.indices);
+                }
+                _ => panic!("expected cubes surfaces"),
+            }
+        }
     }
 }

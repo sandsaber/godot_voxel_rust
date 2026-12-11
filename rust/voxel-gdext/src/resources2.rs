@@ -267,12 +267,18 @@ fn parse_flat_json_object_i32(src: &str) -> Result<Vec<(String, i32)>, String> {
 // VoxelGeneratorGD — abstract base Resource for all generators
 // ---------------------------------------------------------------------------
 /// Abstract base resource for voxel generators. In C++ this is the Godot-facing
-/// wrapper around the engine-agnostic `VoxelGenerator`. Subclasses:
-/// Waves, Flat, Noise, Heightmap, Graph.
+/// wrapper around the engine-agnostic `VoxelGenerator`; upstream subclasses:
+/// Waves, Flat, Noise, Heightmap (→ Image, Waves), Graph.
+///
+/// NOTE: gdext 0.5 (the pinned `godot` crate) cannot inherit user-defined Rust
+/// classes, so the concrete generator bindings are flat `base = Resource`
+/// siblings rather than ClassDB subclasses of `VoxelGenerator`. Each concrete
+/// binding therefore re-declares the inherited pinned members itself, and the
+/// only member pinned on this base is `generate_block`.
 ///
 /// The pinned `generate_block` method mirrors upstream `VoxelGenerator`
-/// (5828cbeb). The abstract base cannot produce data, so it is a faithful
-/// no-op stub.
+/// (5828cbeb; `origin_in_voxels` is bound as `Vector3`). The abstract base
+/// cannot produce data, so it is a faithful no-op stub.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelGenerator)]
 pub struct VoxelGeneratorGD {
@@ -459,11 +465,18 @@ impl VoxelStreamGD {
 // ---------------------------------------------------------------------------
 // VoxelMesherGD — abstract base Resource for all meshers
 // ---------------------------------------------------------------------------
+/// Upstream `VoxelMesher` base padding defaults: the abstract class reports 0
+/// for both paddings; only concrete meshers know their real requirements.
+pub(crate) const MESHER_BASE_MINIMUM_PADDING: i32 = 0;
+pub(crate) const MESHER_BASE_MAXIMUM_PADDING: i32 = 0;
+
 /// Abstract base resource for voxel meshers. Subclasses: Transvoxel, Blocky, Cubes.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelMesher)]
 pub struct VoxelMesherGD {
     base: Base<Resource>,
+    /// Extra legacy knob, not part of the pinned upstream surface: the base
+    /// class has no `padding` property upstream (its `get_*_padding` report 0).
     #[var]
     padding: i32,
 }
@@ -485,19 +498,21 @@ impl VoxelMesherGD {
     // ----- Canonical pinned methods (upstream 5828cbeb: VoxelMesher.xml) -----
 
     /// Minimum padding the mesher needs before the lower corner of the build
-    /// region. The abstract base reports `0`; concrete meshers override this.
-    /// Matches `VoxelMesher::get_minimum_padding`.
+    /// region. The abstract base reports `0`; concrete meshers override this
+    /// with their algorithm-specific requirement. Matches
+    /// `VoxelMesher::get_minimum_padding`.
     #[func]
     fn get_minimum_padding(&self) -> i32 {
-        self.padding.max(0)
+        MESHER_BASE_MINIMUM_PADDING
     }
 
     /// Maximum padding the mesher needs after the upper corner of the build
-    /// region. The abstract base reports its `padding` field; concrete meshers
-    /// may override this. Matches `VoxelMesher::get_maximum_padding`.
+    /// region. The abstract base reports `0`; concrete meshers override this
+    /// with their algorithm-specific requirement. Matches
+    /// `VoxelMesher::get_maximum_padding`.
     #[func]
     fn get_maximum_padding(&self) -> i32 {
-        self.padding.max(0)
+        MESHER_BASE_MAXIMUM_PADDING
     }
 
     /// The abstract base has no mesher, so this reports an error and returns
@@ -654,7 +669,7 @@ impl VoxelModifierSphereGD {
                     let pz = origin_z + z as f32;
                     let shape = ((px - cx).powi(2) + (py - cy).powi(2) + (pz - cz).powi(2)).sqrt()
                         - self.radius;
-                    let blended = sdf_blend_inline(sdf, shape, op, self.smoothness);
+                    let blended = voxel_core::modifiers::sdf_blend(sdf, shape, op, self.smoothness);
                     if (blended - sdf).abs() > 1e-6 {
                         core.set_voxel_f(blended, x, y, z, SDF_CHANNEL);
                         changed += 1;
@@ -663,30 +678,6 @@ impl VoxelModifierSphereGD {
             }
         }
         changed
-    }
-}
-
-/// Smooth SDF blending, mirroring `voxel_core::modifiers::sdf_blend` (which is
-/// private). Used inline by [`VoxelModifierSphereGD::apply_to_buffer`] since
-/// the core API is SoA-oriented (slice in, slice out).
-fn sdf_blend_inline(
-    existing: f32,
-    shape: f32,
-    op: voxel_core::modifiers::SdfOperation,
-    smoothness: f32,
-) -> f32 {
-    use voxel_core::modifiers::SdfOperation;
-    if smoothness <= 0.0 {
-        return match op {
-            SdfOperation::Add => existing.min(shape),
-            SdfOperation::Subtract => existing.max(-shape),
-        };
-    }
-    let h = (smoothness - (shape - existing).abs()).max(0.0) / smoothness;
-    let m = shape + (existing - shape) * h; // lerp factor
-    match op {
-        SdfOperation::Add => m - smoothness * h * h,
-        SdfOperation::Subtract => m + smoothness * h * h,
     }
 }
 
@@ -855,6 +846,8 @@ pub struct VoxelLodTerrainGD {
     core: Option<voxel_core::terrain::VoxelTerrainCore>,
     mesh_instances: HashMap<crate::terrain::MeshBlockRenderId, crate::terrain::RenderedMeshBlock>,
     render_state: crate::terrain::RenderState,
+    /// See `VoxelTerrain::mesh_revision` — same contract for the LOD node.
+    mesh_revision: u64,
     generator_resource: Option<Gd<Resource>>,
     mesher_resource: Option<Gd<Resource>>,
     #[export]
@@ -895,7 +888,7 @@ pub struct VoxelLodTerrainGD {
     process_callback_value: i32,
     normalmap_enabled_value: bool,
     normalmap_begin_lod_index_value: i32,
-    normalmax_deviation_degrees_value: i32,
+    normalmap_max_deviation_degrees_value: i32,
     normalmap_tile_resolution_min_value: i32,
     normalmap_tile_resolution_max_value: i32,
     normalmap_octahedral_encoding_enabled_value: bool,
@@ -1037,6 +1030,7 @@ impl INode3D for VoxelLodTerrainGD {
             base,
             core: None,
             mesh_instances: HashMap::new(),
+            mesh_revision: 0,
             render_state: crate::terrain::RenderState::default(),
             generator_resource: None,
             mesher_resource: None,
@@ -1063,7 +1057,7 @@ impl INode3D for VoxelLodTerrainGD {
             process_callback_value: 0,
             normalmap_enabled_value: false,
             normalmap_begin_lod_index_value: 2,
-            normalmax_deviation_degrees_value: 60,
+            normalmap_max_deviation_degrees_value: 60,
             normalmap_tile_resolution_min_value: 4,
             normalmap_tile_resolution_max_value: 8,
             normalmap_octahedral_encoding_enabled_value: false,
@@ -1237,42 +1231,63 @@ impl INode3D for VoxelLodTerrainGD {
     }
 
     fn process(&mut self, _delta: f64) {
-        // Collect viewer updates BEFORE borrowing the core (avoids borrow conflict).
-        let mut viewers = Vec::new();
-        let mut id = 1u32;
-        for child in self.base().get_children().iter_shared() {
-            if let Ok(viewer) = child.try_cast::<crate::terrain::VoxelViewer>() {
-                let viewer = viewer.bind();
-                let pos = viewer.get_world_position();
-                let Ok(world_position_voxels) = crate::terrain::world_to_voxel_position(pos) else {
-                    godot_error!(
-                        "VoxelLodTerrain.process: viewer position must be finite and within i32 range"
-                    );
-                    continue;
-                };
-                viewers.push(voxel_core::terrain::ViewerUpdate {
-                    id,
-                    world_position_voxels,
-                    horizontal_view_distance_voxels: paging_view_distance(
-                        viewer.view_distance_voxels(),
-                        self.view_distance_value,
-                    ),
-                    vertical_view_distance_voxels: paging_view_distance(
-                        viewer.view_distance_voxels(),
-                        self.view_distance_value,
-                    ),
-                    demand: crate::terrain::fixed_viewer_demand(self.generate_collision),
-                });
-                id += 1;
-            }
-        }
+        let view_cap = self.view_distance_value;
+        let viewers = crate::terrain::collect_child_viewers(
+            self.base().get_children().iter_shared(),
+            self.base().get_global_transform(),
+            "VoxelLodTerrain",
+            |viewer_distance| paging_view_distance(viewer_distance, view_cap),
+            self.generate_collision,
+        );
 
+        let mut mesh_revision_delta = 0u64;
         let pending_ops = {
             let Some(core) = self.core.as_mut() else {
                 return;
             };
             let events = match core.try_process(&viewers) {
-                Ok(events) => events,
+                Ok(events) => {
+                    let data_block_size = core.data().block_size() as i32;
+                    for event in &events {
+                        if matches!(
+                            event,
+                            voxel_core::terrain::VoxelTerrainEvent::MeshBlockEntered(_)
+                                | voxel_core::terrain::VoxelTerrainEvent::MeshBlockUpdated(_)
+                                | voxel_core::terrain::VoxelTerrainEvent::MeshBlockBecameEmpty(_)
+                                | voxel_core::terrain::VoxelTerrainEvent::MeshBlockExited(_)
+                        ) {
+                            mesh_revision_delta = mesh_revision_delta.wrapping_add(1);
+                        }
+                        match event {
+                            voxel_core::terrain::VoxelTerrainEvent::DataBlockLoaded(loc) => {
+                                let p = loc.position * data_block_size;
+                                self.signals()
+                                    .block_loaded()
+                                    .emit(godot::builtin::Vector3i::new(p.x, p.y, p.z));
+                            }
+                            voxel_core::terrain::VoxelTerrainEvent::DataBlockUnloaded(loc) => {
+                                let p = loc.position * data_block_size;
+                                self.signals()
+                                    .block_unloaded()
+                                    .emit(godot::builtin::Vector3i::new(p.x, p.y, p.z));
+                            }
+                            voxel_core::terrain::VoxelTerrainEvent::MeshBlockEntered(upload) => {
+                                let p = upload.key().location.position_in_blocks;
+                                self.signals()
+                                    .mesh_block_entered()
+                                    .emit(godot::builtin::Vector3i::new(p.x, p.y, p.z));
+                            }
+                            voxel_core::terrain::VoxelTerrainEvent::MeshBlockExited(loc) => {
+                                let p = loc.position_in_blocks;
+                                self.signals()
+                                    .mesh_block_exited()
+                                    .emit(godot::builtin::Vector3i::new(p.x, p.y, p.z));
+                            }
+                            _ => {}
+                        }
+                    }
+                    events
+                }
                 Err(error) => {
                     godot_error!(
                         "VoxelLodTerrain.process: core rejected the viewer update: {error}"
@@ -1282,11 +1297,13 @@ impl INode3D for VoxelLodTerrainGD {
             };
             crate::terrain::reduce_render_events(&mut self.render_state, events)
         };
+        self.mesh_revision = self.mesh_revision.wrapping_add(mesh_revision_delta);
 
         // Godot nodes are mutated only after the terrain core borrow ends.
         for op in pending_ops {
             self.apply_render_op(op);
         }
+        self.refresh_debug_draw();
     }
 
     fn exit_tree(&mut self) {
@@ -1311,12 +1328,34 @@ impl INode3D for VoxelLodTerrainGD {
         for (_, mut rendered) in self.mesh_instances.drain() {
             rendered.instance.queue_free();
         }
+        crate::debug_draw::refresh_debug_overlay(
+            &mut self.to_gd().upcast::<Node3D>(),
+            None,
+            false,
+            crate::debug_draw::DebugDrawFlags::default(),
+        );
         self.render_state.reset();
     }
 }
 
 #[godot_api]
 impl VoxelLodTerrainGD {
+    /// Emitted when a new data block is loaded from stream.
+    #[signal]
+    fn block_loaded(position: godot::builtin::Vector3i);
+
+    /// Emitted when a data block is unloaded due to being outside view distance.
+    #[signal]
+    fn block_unloaded(position: godot::builtin::Vector3i);
+
+    /// Emitted when a mesh block receives its first update since it was added
+    /// in the range of viewers.
+    #[signal]
+    fn mesh_block_entered(position: godot::builtin::Vector3i);
+
+    /// Emitted when a mesh block gets unloaded.
+    #[signal]
+    fn mesh_block_exited(position: godot::builtin::Vector3i);
     /// The paging core, once the node is ready.
     pub(crate) fn core(&self) -> Option<&voxel_core::terrain::VoxelTerrainCore> {
         self.core.as_ref()
@@ -1342,6 +1381,18 @@ impl VoxelLodTerrainGD {
     #[func]
     fn get_mesh_block_count(&self) -> i32 {
         i32::try_from(self.mesh_instances.len()).unwrap_or(i32::MAX)
+    }
+
+    /// See `VoxelTerrain.get_mesh_revision` — same contract.
+    #[func]
+    pub(crate) fn get_mesh_revision(&self) -> i64 {
+        i64::try_from(self.mesh_revision).unwrap_or(i64::MAX)
+    }
+
+    /// Packed `x,y,z,lod` for every resident mesh block.
+    #[func]
+    pub(crate) fn get_mesh_block_locations(&self) -> PackedInt32Array {
+        crate::terrain::pack_mesh_block_locations(self.mesh_instances.keys().copied())
     }
 
     /// Returns the voxel-core version string (diagnostic).
@@ -1505,6 +1556,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_generate_collision(&mut self, enabled: bool) {
         self.generate_collision = enabled;
+        self.refresh_collision_bodies();
     }
 
     // -----------------------------------------------------------------
@@ -1582,11 +1634,16 @@ impl VoxelLodTerrainGD {
         let Some(core) = self.core.as_ref() else {
             return 0;
         };
-        let lod_count = core.data().lod_count();
-        let count: usize = (0..lod_count)
-            .map(|lod| core.data().resident_block_count(lod))
-            .sum();
-        i32::try_from(count).unwrap_or(i32::MAX)
+        i32::try_from(core.debug_snapshot().data_block_count).unwrap_or(i32::MAX)
+    }
+
+    /// Clipbox "leaf" count — resident mesh blocks across every LOD.
+    #[func]
+    fn get_octree_node_count(&self) -> i32 {
+        let Some(core) = self.core.as_ref() else {
+            return 0;
+        };
+        i32::try_from(core.debug_snapshot().mesh_blocks.len()).unwrap_or(i32::MAX)
     }
 
     /// Gets how many meshes the terrain currently has (alias of
@@ -1659,11 +1716,34 @@ impl VoxelLodTerrainGD {
         })
     }
 
-    /// The core streams with block maps rather than octrees, so there are
-    /// none to report: the array is empty.
+    /// Resident mesh-block leaves of the clipbox planner. Each entry is a
+    /// Dictionary `{position, lod, size, visual_active, collision_active}`.
     #[func]
     fn debug_get_octrees_detailed(&self) -> VarArray {
-        VarArray::new()
+        let Some(core) = self.core.as_ref() else {
+            return VarArray::new();
+        };
+        let snapshot = core.debug_snapshot();
+        let mut out = VarArray::new();
+        for block in snapshot.mesh_blocks {
+            let mut dict = VarDictionary::new();
+            dict.set(
+                "position",
+                Vector3i::new(block.position.x, block.position.y, block.position.z),
+            );
+            dict.set("lod", i32::from(block.lod));
+            dict.set(
+                "size",
+                snapshot
+                    .mesh_block_size
+                    .checked_shl(u32::from(block.lod))
+                    .unwrap_or(i32::MAX),
+            );
+            dict.set("visual_active", block.visual_active);
+            dict.set("collision_active", block.collision_active);
+            out.push(&dict.to_variant());
+        }
+        out
     }
 
     /// One LA8 image per LOD: the SDF sliced along Y through `center`, over
@@ -1814,7 +1894,7 @@ impl VoxelLodTerrainGD {
     /// Mesh block size in voxels (read-only). Matches the core's data block
     /// size when one exists, otherwise the inspector default of 16.
     #[func]
-    fn get_mesh_block_size(&self) -> i32 {
+    pub(crate) fn get_mesh_block_size(&self) -> i32 {
         self.mesh_block_size_value
     }
 
@@ -1892,8 +1972,7 @@ impl VoxelLodTerrainGD {
         self.material_override = value;
     }
 
-    /// Physics collision layer. Stubbed: not surfaced to voxel-core; stored
-    /// faithfully so GDScript reads round-trip.
+    /// Physics collision layer applied to every block `StaticBody3D`.
     #[func]
     fn get_collision_layer(&self) -> i32 {
         self.collision_layer_value
@@ -1902,9 +1981,10 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_collision_layer(&mut self, layer: i32) {
         self.collision_layer_value = layer;
+        self.refresh_collision_bodies();
     }
 
-    /// Physics collision mask. Stubbed: stored faithfully.
+    /// Physics collision mask applied to every block `StaticBody3D`.
     #[func]
     fn get_collision_mask(&self) -> i32 {
         self.collision_mask_value
@@ -1913,9 +1993,10 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_collision_mask(&mut self, mask: i32) {
         self.collision_mask_value = mask;
+        self.refresh_collision_bodies();
     }
 
-    /// Collision margin (in voxels). Stubbed: stored faithfully.
+    /// Collision shape margin applied to every block collider.
     #[func]
     fn get_collision_margin(&self) -> f32 {
         self.collision_margin_value
@@ -1930,6 +2011,7 @@ impl VoxelLodTerrainGD {
                 "VoxelLodTerrain.set_collision_margin: margin must be non-negative and finite"
             );
         }
+        self.refresh_collision_bodies();
     }
 
     /// How many LOD levels generate colliders (0 = all LODs).
@@ -2025,6 +2107,11 @@ impl VoxelLodTerrainGD {
 
     #[func]
     fn set_normalmap_enabled(&mut self, enabled: bool) {
+        if enabled {
+            godot_error!(
+                "VoxelLodTerrain.normalmap_enabled: detail rendering (normalmap baking pipeline) is deferred in this build; the value is stored faithfully"
+            );
+        }
         self.normalmap_enabled_value = enabled;
     }
 
@@ -2042,12 +2129,12 @@ impl VoxelLodTerrainGD {
     /// Maximum deviation (degrees) beyond which a normalmap is generated.
     #[func]
     fn get_normalmap_max_deviation_degrees(&self) -> i32 {
-        self.normalmax_deviation_degrees_value
+        self.normalmap_max_deviation_degrees_value
     }
 
     #[func]
     fn set_normalmap_max_deviation_degrees(&mut self, degrees: i32) {
-        self.normalmax_deviation_degrees_value = degrees.max(0);
+        self.normalmap_max_deviation_degrees_value = degrees.max(0);
     }
 
     /// Minimum resolution of tiles in distant normalmaps.
@@ -2092,11 +2179,15 @@ impl VoxelLodTerrainGD {
 
     #[func]
     fn set_normalmap_use_gpu(&mut self, enabled: bool) {
+        if enabled {
+            godot_error!(
+                "VoxelLodTerrain.normalmap_use_gpu: GPU generation is deferred in this build; the value is stored faithfully"
+            );
+        }
         self.normalmap_use_gpu_value = enabled;
     }
 
-    /// Master toggle for debug drawing. Stubbed: no debug rendering is
-    /// performed in the headless binding.
+    /// Master toggle for the wireframe debug overlay.
     #[func]
     fn debug_is_draw_enabled(&self) -> bool {
         self.debug_draw_enabled_value
@@ -2105,6 +2196,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn debug_set_draw_enabled(&mut self, enabled: bool) {
         self.debug_draw_enabled_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Debug-draw flag for shadow occluders. Stubbed.
@@ -2118,8 +2210,7 @@ impl VoxelLodTerrainGD {
         self.debug_draw_shadow_occluders_value = enabled;
     }
 
-    /// Toggles a `DebugDrawFlag`. No debug rendering is performed in the
-    /// headless binding; the flag is stored faithfully.
+    /// Toggles a `DebugDrawFlag` and refreshes the wireframe overlay.
     #[func]
     fn debug_set_draw_flag(&mut self, flag_index: i64, enabled: bool) {
         match flag_index {
@@ -2158,6 +2249,7 @@ impl VoxelLodTerrainGD {
                 );
             }
         }
+        self.refresh_debug_draw();
     }
 
     /// Returns the current value of a `DebugDrawFlag`. No debug rendering is
@@ -2370,6 +2462,11 @@ impl VoxelLodTerrainGD {
     fn apply_render_op(&mut self, op: crate::terrain::PendingRenderOp) {
         let material_override = self.material_override.clone();
         let generate_collision = self.generate_collision;
+        let collision_settings = crate::terrain::CollisionBodySettings::from_inspector(
+            self.collision_layer_value,
+            self.collision_mask_value,
+            self.collision_margin_value,
+        );
         let mut base_node = self.to_gd().upcast::<Node3D>();
         crate::terrain::apply_pending_render_op(
             op,
@@ -2377,7 +2474,58 @@ impl VoxelLodTerrainGD {
             &mut base_node,
             material_override.as_ref(),
             generate_collision,
+            collision_settings,
         );
+    }
+
+    fn refresh_debug_draw(&mut self) {
+        if !self.debug_draw_enabled_value {
+            // Building the snapshot walks every resident block; skip it
+            // entirely when the overlay is off (the default).
+            return;
+        }
+        let snapshot = self.core.as_ref().map(|core| core.debug_snapshot());
+        let flags = crate::debug_draw::DebugDrawFlags {
+            octree_nodes: self.debug_draw_octree_nodes_value,
+            octree_bounds: self.debug_draw_octree_bounds_value,
+            volume_bounds: self.debug_draw_volume_bounds_value,
+            active_mesh_blocks: self.debug_draw_active_mesh_blocks_value,
+            viewer_clipboxes: self.debug_draw_viewer_clipboxes_value,
+            loaded_visual_collision: self.debug_draw_loaded_visual_and_collision_blocks_value,
+            active_visual_collision: self.debug_draw_active_visual_and_collision_blocks_value,
+            edited_blocks: self.debug_draw_edited_blocks_value,
+        };
+        crate::debug_draw::refresh_debug_overlay(
+            &mut self.to_gd().upcast::<Node3D>(),
+            snapshot.as_ref(),
+            self.debug_draw_enabled_value,
+            flags,
+        );
+    }
+
+    pub(crate) fn surface_points_for_block(
+        &self,
+        position: voxel_core::math::Vector3i,
+        block_size: i32,
+    ) -> (
+        Vec<voxel_core::math::Vector3f>,
+        Vec<voxel_core::math::Vector3f>,
+    ) {
+        let Some(core) = self.core.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        crate::terrain::surface_points_from_core(core, position, block_size)
+    }
+
+    fn refresh_collision_bodies(&mut self) {
+        let settings = crate::terrain::CollisionBodySettings::from_inspector(
+            self.collision_layer_value,
+            self.collision_mask_value,
+            self.collision_margin_value,
+        );
+        for rendered in self.mesh_instances.values_mut() {
+            crate::terrain::apply_render_activity(rendered, self.generate_collision, settings);
+        }
     }
 }
 
@@ -2429,6 +2577,44 @@ impl VoxelBlockRaycastResultGD {
 // ---------------------------------------------------------------------------
 // VoxelBlockSerializerGD — RefCounted for block save/load
 // ---------------------------------------------------------------------------
+
+/// Engine-free codec path shared by the pinned `VoxelBlockSerializer`
+/// `#[func]`s (and their tests): resolve the GDScript `Compression` enum
+/// (0 = none, 1 = LZ4, 2 = ZSTD), then run the core v4 block codec, optionally
+/// wrapped in a compression envelope. Errors carry the core `Display` string
+/// so the Godot-side wrappers can report them loudly.
+pub(crate) fn serialize_core_buffer(
+    buffer: &voxel_core::storage::VoxelBuffer,
+    compress: i64,
+) -> Result<Vec<u8>, String> {
+    let compression = VoxelBlockSerializerGD::resolve_compression(compress)
+        .map_err(|()| format!("invalid compression mode ({compress})"))?;
+    let mut data = Vec::new();
+    let result = match compression {
+        Some(mode) => {
+            voxel_core::streams::block_serializer::serialize_and_compress(buffer, &mut data, mode)
+        }
+        None => voxel_core::streams::block_serializer::serialize(buffer, &mut data),
+    };
+    result.map(|_| data).map_err(|e| e.to_string())
+}
+
+/// Engine-free codec path shared by the pinned `VoxelBlockSerializer`
+/// `#[func]`s (and their tests): load `bytes` into `buffer`, decompressing the
+/// envelope first when `decompress` is set.
+pub(crate) fn deserialize_bytes_into(
+    buffer: &mut voxel_core::storage::VoxelBuffer,
+    bytes: &[u8],
+    decompress: bool,
+) -> Result<(), String> {
+    let result = if decompress {
+        voxel_core::streams::block_serializer::decompress_and_deserialize(bytes, buffer)
+    } else {
+        voxel_core::streams::block_serializer::deserialize(bytes, buffer)
+    };
+    result.map_err(|e| e.to_string())
+}
+
 /// Utility for serializing/deserializing voxel blocks to/from bytes.
 /// Wraps [`voxel_core::streams::block_serializer`] with a real VoxelBuffer.
 #[derive(GodotClass)]
@@ -2574,36 +2760,15 @@ impl VoxelBlockSerializerGD {
         compress: i64,
     ) -> PackedByteArray {
         let bound = voxel_buffer.bind();
-        let core = bound.core_buffer();
-        let compression = match Self::resolve_compression(compress) {
-            Ok(mode) => mode,
-            Err(()) => {
-                drop(bound);
-                godot_error!(
-                    "VoxelBlockSerializer.serialize_to_byte_array: invalid compression mode ({compress})"
-                );
-                return PackedByteArray::new();
-            }
-        };
-        if let Some(compression) = compression {
-            let mut data = Vec::new();
-            let result = voxel_core::streams::block_serializer::serialize_and_compress(
-                core,
-                &mut data,
-                compression,
-            );
-            drop(bound);
-            match result {
-                Ok(_) => PackedByteArray::from(data.as_slice()),
-                Err(_) => PackedByteArray::new(),
-            }
-        } else {
-            let mut data = Vec::new();
-            let result = voxel_core::streams::block_serializer::serialize(core, &mut data);
-            drop(bound);
-            match result {
-                Ok(_) => PackedByteArray::from(data.as_slice()),
-                Err(_) => PackedByteArray::new(),
+        let result = serialize_core_buffer(bound.core_buffer(), compress);
+        drop(bound);
+        // Errors (including ZSTD without the cargo feature) must surface in the
+        // Godot console — never a silently empty array.
+        match result {
+            Ok(data) => PackedByteArray::from(data.as_slice()),
+            Err(message) => {
+                godot_error!("VoxelBlockSerializer.serialize_to_byte_array: {message}");
+                PackedByteArray::new()
             }
         }
     }
@@ -2618,17 +2783,10 @@ impl VoxelBlockSerializerGD {
     ) {
         let raw = bytes.as_slice();
         let mut bound = voxel_buffer.bind_mut();
-        let core = bound.core_buffer_mut();
-        let result = if decompress {
-            voxel_core::streams::block_serializer::decompress_and_deserialize(raw, core)
-        } else {
-            voxel_core::streams::block_serializer::deserialize(raw, core)
-        };
-        if result.is_err() {
-            drop(bound);
-            godot_error!(
-                "VoxelBlockSerializer.deserialize_from_byte_array: failed to deserialize VoxelBuffer"
-            );
+        let result = deserialize_bytes_into(bound.core_buffer_mut(), raw, decompress);
+        drop(bound);
+        if let Err(message) = result {
+            godot_error!("VoxelBlockSerializer.deserialize_from_byte_array: {message}");
         }
     }
 
@@ -2641,34 +2799,15 @@ impl VoxelBlockSerializerGD {
         compress: i64,
     ) -> i64 {
         let bound = voxel_buffer.bind();
-        let core = bound.core_buffer();
-        let compression = match Self::resolve_compression(compress) {
-            Ok(mode) => mode,
-            Err(()) => {
-                drop(bound);
-                godot_error!(
-                    "VoxelBlockSerializer.serialize_to_stream_peer: invalid compression mode ({compress})"
-                );
+        let result = serialize_core_buffer(bound.core_buffer(), compress);
+        drop(bound);
+        let data = match result {
+            Ok(data) => data,
+            Err(message) => {
+                godot_error!("VoxelBlockSerializer.serialize_to_stream_peer: {message}");
                 return -1;
             }
         };
-        let mut data = Vec::new();
-        let result = if let Some(compression) = compression {
-            voxel_core::streams::block_serializer::serialize_and_compress(
-                core,
-                &mut data,
-                compression,
-            )
-        } else {
-            voxel_core::streams::block_serializer::serialize(core, &mut data)
-        };
-        drop(bound);
-        if result.is_err() {
-            godot_error!(
-                "VoxelBlockSerializer.serialize_to_stream_peer: failed to serialize VoxelBuffer"
-            );
-            return -1;
-        }
         let written = data.len();
         let payload = PackedByteArray::from(data.as_slice());
         let mut peer = peer;
@@ -2721,17 +2860,10 @@ impl VoxelBlockSerializerGD {
         };
         let bytes = payload.as_slice();
         let mut bound = voxel_buffer.bind_mut();
-        let core = bound.core_buffer_mut();
-        let result = if decompress {
-            voxel_core::streams::block_serializer::decompress_and_deserialize(bytes, core)
-        } else {
-            voxel_core::streams::block_serializer::deserialize(bytes, core)
-        };
-        if result.is_err() {
-            drop(bound);
-            godot_error!(
-                "VoxelBlockSerializer.deserialize_from_stream_peer: failed to deserialize VoxelBuffer"
-            );
+        let result = deserialize_bytes_into(bound.core_buffer_mut(), bytes, decompress);
+        drop(bound);
+        if let Err(message) = result {
+            godot_error!("VoxelBlockSerializer.deserialize_from_stream_peer: {message}");
         }
     }
 
@@ -2750,6 +2882,141 @@ impl VoxelBlockSerializerGD {
             )),
             _ => Err(()),
         }
+    }
+}
+
+/// Engine-free tests for the pinned `VoxelBlockSerializer` surface. The
+/// helpers under test (`serialize_core_buffer`, `deserialize_bytes_into`,
+/// `VoxelBlockSerializerGD::resolve_compression`) are the exact codec path the
+/// `#[func]` wrappers run; they only touch voxel-core types, so no Godot
+/// runtime is needed.
+#[cfg(test)]
+mod block_serializer_tests {
+    use super::{deserialize_bytes_into, serialize_core_buffer, VoxelBlockSerializerGD};
+    use voxel_core::math::Vector3i;
+    use voxel_core::storage::{ChannelId, VoxelBuffer, VoxelFormat};
+    use voxel_core::streams::block_serializer::BLOCK_FORMAT_VERSION;
+    use voxel_core::streams::compressed_data::Compression;
+
+    /// A 16³ buffer configured the way the engine configures runtime blocks
+    /// (`VoxelFormat`: 16-bit Type/SDF, 8-bit Color): a solid half-space in the
+    /// Type channel plus a distinct SDF value along the diagonal. The Type runs
+    /// make the block compressible; the diagonal keeps it non-uniform.
+    fn core_block() -> VoxelBuffer {
+        let mut buffer = VoxelBuffer::with_size(Vector3i::splat(16));
+        VoxelFormat::new().configure_buffer(&mut buffer);
+        for y in 0..8 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    buffer.set_voxel(3, x, y, z, ChannelId::Type.index());
+                }
+            }
+        }
+        for i in 0..16 {
+            buffer.set_voxel(i as u64, i, i, i, ChannelId::Sdf.index());
+        }
+        buffer
+    }
+
+    /// Every voxel of the Type and SDF channels must match between two blocks.
+    fn assert_same_voxels(a: &VoxelBuffer, b: &VoxelBuffer) {
+        assert_eq!(a.size(), b.size(), "restored size must match");
+        for channel in [ChannelId::Type, ChannelId::Sdf] {
+            let ci = channel.index();
+            for z in 0..a.size().z {
+                for y in 0..a.size().y {
+                    for x in 0..a.size().x {
+                        assert_eq!(
+                            a.get_voxel(x, y, z, ci),
+                            b.get_voxel(x, y, z, ci),
+                            "{channel:?} voxel at ({x},{y},{z}) differs"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_serializer_compression_mapping_is_canonical() {
+        // Pinned XML: COMPRESSION_NONE = 0, COMPRESSION_LZ4 = 1,
+        // COMPRESSION_ZSTD = 2; anything else is invalid.
+        assert_eq!(VoxelBlockSerializerGD::COMPRESSION_NONE, 0);
+        assert_eq!(VoxelBlockSerializerGD::COMPRESSION_LZ4, 1);
+        assert_eq!(VoxelBlockSerializerGD::COMPRESSION_ZSTD, 2);
+
+        assert_eq!(
+            VoxelBlockSerializerGD::resolve_compression(VoxelBlockSerializerGD::COMPRESSION_NONE),
+            Ok(None)
+        );
+        assert_eq!(
+            VoxelBlockSerializerGD::resolve_compression(VoxelBlockSerializerGD::COMPRESSION_LZ4),
+            Ok(Some(Compression::Lz4))
+        );
+        assert_eq!(
+            VoxelBlockSerializerGD::resolve_compression(VoxelBlockSerializerGD::COMPRESSION_ZSTD),
+            Ok(Some(Compression::Zstd))
+        );
+        for bad in [3, -1, i64::MAX] {
+            assert_eq!(VoxelBlockSerializerGD::resolve_compression(bad), Err(()));
+        }
+    }
+
+    #[test]
+    fn block_serializer_round_trips_none_and_lz4() {
+        let source = core_block();
+
+        // NONE: the raw v4 stream. Its first byte is the block format version
+        // (canonical version 4, same as upstream C++ 5828cbeb).
+        let none_bytes = serialize_core_buffer(&source, VoxelBlockSerializerGD::COMPRESSION_NONE)
+            .expect("uncompressed serialize succeeds");
+        assert_eq!(none_bytes.first(), Some(&BLOCK_FORMAT_VERSION));
+        assert_eq!(none_bytes[0], 4);
+
+        let mut restored = VoxelBuffer::with_size(Vector3i::splat(1));
+        deserialize_bytes_into(&mut restored, &none_bytes, false)
+            .expect("uncompressed deserialize succeeds");
+        assert_same_voxels(&source, &restored);
+
+        // LZ4: the envelope round-trips and actually shrinks the run-heavy
+        // block below the uncompressed size.
+        let lz4_bytes = serialize_core_buffer(&source, VoxelBlockSerializerGD::COMPRESSION_LZ4)
+            .expect("lz4 serialize succeeds");
+        let mut restored_lz4 = VoxelBuffer::with_size(Vector3i::splat(1));
+        deserialize_bytes_into(&mut restored_lz4, &lz4_bytes, true)
+            .expect("lz4 deserialize succeeds");
+        assert_same_voxels(&source, &restored_lz4);
+        assert!(
+            lz4_bytes.len() < none_bytes.len(),
+            "lz4 ({} bytes) should beat none ({} bytes) on a run-heavy block",
+            lz4_bytes.len(),
+            none_bytes.len()
+        );
+
+        // Compression mode errors are surfaced, not swallowed: an invalid mode
+        // never reaches the codec.
+        assert_eq!(
+            serialize_core_buffer(&source, 7),
+            Err("invalid compression mode (7)".to_string())
+        );
+    }
+
+    #[test]
+    fn block_serializer_rejects_zstd_without_feature() {
+        // Lead policy: the default pure-Rust build keeps ZSTD unavailable (the
+        // zstd crate bundles a C library, breaking the no-C-deps cross-compile
+        // story), and voxel-gdext never forwards the voxel-core feature — so
+        // every build produced from this workspace has it off. The codec must
+        // fail LOUDLY with the missing-feature error, never return silently
+        // empty bytes. (This test is deliberately not `#[cfg]`-gated: the
+        // feature is not declared on this crate, so gating on it would trip
+        // `unexpected_cfgs`.)
+        let error = serialize_core_buffer(&core_block(), VoxelBlockSerializerGD::COMPRESSION_ZSTD)
+            .expect_err("zstd must fail when the feature is disabled");
+        assert!(
+            error.contains("zstd not compiled in"),
+            "error must name the missing feature, got: {error}"
+        );
     }
 }
 
@@ -3866,8 +4133,9 @@ impl IResource for VoxelBlockyModelGD {
 
 impl VoxelBlockyModelGD {
     /// Engine-agnostic model carrying this resource's flags. The base model
-    /// has no geometry of its own; subclasses such as the cube provide it.
-    pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
+    /// has no geometry of its own (upstream `VoxelBlockyModel` bakes with no
+    /// surface); subclasses such as the cube provide it.
+    pub(crate) fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
         let color = voxel_core::math::Color::new(
             self.color_value.r,
             self.color_value.g,
@@ -3935,7 +4203,7 @@ impl VoxelBlockyModelGD {
 
     /// Getter for the canonical `color` property.
     #[func]
-    fn get_color_prop(&self) -> Color {
+    pub(crate) fn get_color_prop(&self) -> Color {
         self.color_value
     }
 
@@ -5379,5 +5647,19 @@ fn astar_report(error: voxel_core::terrain::SearchError) {
                 "VoxelAStarGrid3D: an endpoint is outside the region, no path will be found"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MESHER_BASE_MAXIMUM_PADDING, MESHER_BASE_MINIMUM_PADDING};
+
+    /// Pinned `VoxelMesher` base contract: the abstract base reports 0 for
+    /// both paddings; concrete meshers override these with their
+    /// algorithm-specific requirement.
+    #[test]
+    fn mesher_base_padding_defaults_are_zero() {
+        assert_eq!(MESHER_BASE_MINIMUM_PADDING, 0);
+        assert_eq!(MESHER_BASE_MAXIMUM_PADDING, 0);
     }
 }

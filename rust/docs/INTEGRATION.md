@@ -49,7 +49,7 @@ Then open the Godot project — the editor loads the library on startup, and the
 | Profile | Command | Size (Linux x86_64) | When to use |
 |---|---|---|---|
 | debug | `cargo build -p voxel-gdext` | ~225 MB | Development (fast compile, has debug symbols, asserts on) |
-| **release** | `cargo build -p voxel-gdext --release` | ~5.5 MB | **Production / actual use** (LTO=fat, opt-level 3, panic=abort) |
+| **release** | `cargo build -p voxel-gdext --release` | ~5.5 MB | **Production / actual use** (LTO=fat, opt-level 3, panic=unwind) |
 
 For distribution or real gameplay, **always use `--release`** — debug builds are
 huge and slow.
@@ -203,14 +203,17 @@ The repo includes a runnable Godot project that verifies the binding:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 5 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 8 checks
 ```
 
-It builds the library, copies it next to the `.gdextension`, and runs
-`api_test.gd` (class registration + `#[func]` surface), `runtime_scene.tscn`
-(paging, generation and editing), `smoke_test.tscn`, and
+It builds the library, copies it next to the `.gdextension`, and runs the
+eight checks: `api_test.gd` (class registration + `#[func]` surface),
+`runtime_scene.tscn` (paging, generation and editing), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
-persistence). Requires `godot` (4.7+) on `PATH`.
+persistence), 3-LOD variable LOD, blocky terrain, instancer streaming, and
+the mesher API (canonical mesher surface: paddings, build paths, palette
+modes, generate_mesh_from_image, raycast-result members). Requires `godot`
+(4.7+) on `PATH`.
 
 ### Manual check
 

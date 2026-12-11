@@ -24,7 +24,7 @@ use voxel_core::meshers::{
 };
 use voxel_core::storage::{ChannelDepth, ChannelId, VoxelData, VoxelDataBlock, VoxelFormat};
 use voxel_core::terrain::{
-    MeshDemand, SaveFlushError, TransitionMask, ViewerUpdate, VoxelTerrainCore,
+    CoverageFeature, MeshDemand, SaveFlushError, TransitionMask, ViewerUpdate, VoxelTerrainCore,
     VoxelTerrainDataView, VoxelTerrainEvent, VoxelTerrainRuntimeError,
 };
 
@@ -109,17 +109,23 @@ impl MeshBlockRenderId {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenderActivity {
+    pub(crate) visuals: bool,
+    pub(crate) collisions: bool,
+}
+
 /// Pure version bookkeeping for the Godot renderer. Keeping this separate
 /// from node ownership makes stale-event handling unit-testable.
 ///
 /// In addition to per-block mesh revisions, the state tracks the latest
 /// renderer topology (C2: feature activations/deactivations and per-block LOD
-/// transition masks). Topology updates never produce a mesh upload — they only
-/// advance the topology revision and refresh the stored transition mask for a
-/// block — so a topology-only event is observably distinct from a remesh.
+/// transition masks). Payload residency is independent from the active
+/// coverage frontier: topology changes visibility/physics without a remesh.
 #[derive(Debug, Default)]
 pub(crate) struct RenderState {
     revisions: HashMap<MeshBlockRenderId, u64>,
+    activity: HashMap<MeshBlockRenderId, RenderActivity>,
     /// Monotonic topology revision, advanced whenever a
     /// [`VoxelTerrainEvent::RenderTopologyChanged`] event is consumed.
     topology_revision: u64,
@@ -183,6 +189,8 @@ impl RenderState {
     }
 
     pub(crate) fn remove(&mut self, location: MeshBlockLocation) -> bool {
+        self.activity
+            .remove(&MeshBlockRenderId::from_location(location));
         self.transition_masks
             .remove(&MeshBlockRenderId::from_location(location));
         self.revisions
@@ -192,6 +200,7 @@ impl RenderState {
 
     pub(crate) fn reset(&mut self) {
         self.revisions.clear();
+        self.activity.clear();
         self.transition_masks.clear();
         self.topology_revision = 0;
     }
@@ -210,6 +219,7 @@ impl RenderState {
 pub(crate) struct RenderedMeshBlock {
     pub(crate) revision: u64,
     pub(crate) instance: Gd<MeshInstance3D>,
+    pub(crate) activity: RenderActivity,
 }
 
 /// Owned render data copied while the core is borrowed, then uploaded only
@@ -429,9 +439,14 @@ pub(crate) enum PendingRenderOp {
         /// Regular-only collision geometry (C4). Empty when collision is not
         /// requested or the mesher produced no collision surface.
         collision: PendingCollisionGeometry,
+        activity: RenderActivity,
     },
     Remove {
         id: MeshBlockRenderId,
+    },
+    SetActivity {
+        id: MeshBlockRenderId,
+        activity: RenderActivity,
     },
     /// Refreshes the LOD transition mask of an already-rendered block without
     /// re-uploading its mesh (C3). A topology-only event produces this op
@@ -769,19 +784,28 @@ pub(crate) fn reduce_render_events(
                     continue;
                 }
 
-                if upload.visual_state() != PayloadState::NonEmpty {
-                    if state.remove(key.location) {
+                if upload.visual_state() != PayloadState::NonEmpty
+                    && upload.collision_state() != PayloadState::NonEmpty
+                {
+                    if state.revisions.remove(&id).is_some() {
                         pending.push(PendingRenderOp::Remove { id });
                     }
                     continue;
                 }
                 let output = upload.output();
-                let surfaces: Vec<PendingRenderSurface> = output
+                let mut surfaces: Vec<PendingRenderSurface> = output
                     .surfaces
                     .iter()
                     .map(PendingRenderSurface::from_surface)
                     .collect();
-                let collision = PendingCollisionGeometry::from_output(output, &surfaces);
+                let collision = if upload.features().collisions {
+                    PendingCollisionGeometry::from_output(output, &surfaces)
+                } else {
+                    PendingCollisionGeometry::default()
+                };
+                if upload.visual_state() != PayloadState::NonEmpty {
+                    surfaces.clear();
+                }
                 if state.accept(key) {
                     // C3: apply the latest stored transition mask (defaulting
                     // to NONE) for this block at upload time so the instance is
@@ -793,6 +817,7 @@ pub(crate) fn reduce_render_events(
                         surfaces,
                         transition_mask,
                         collision,
+                        activity: state.activity.get(&id).copied().unwrap_or_default(),
                     });
                 }
             }
@@ -805,7 +830,7 @@ pub(crate) fn reduce_render_events(
                 {
                     continue;
                 }
-                if state.remove(key.location) {
+                if state.revisions.remove(&id).is_some() {
                     pending.push(PendingRenderOp::Remove { id });
                 }
             }
@@ -822,6 +847,29 @@ pub(crate) fn reduce_render_events(
             // only already-rendered blocks receive a mask refresh.
             VoxelTerrainEvent::RenderTopologyChanged(batch) => {
                 if state.accept_topology(batch.revision, &batch.transition_masks) {
+                    for group in &batch.groups {
+                        // A payload can be ready well before it is active.
+                        // Keep inactive parents/children resident for later
+                        // split/join, and switch visuals and physics separately.
+                        for (locations, active) in
+                            [(&group.deactivate, false), (&group.activate, true)]
+                        {
+                            for location in locations {
+                                let id = MeshBlockRenderId::from_location(*location);
+                                let activity = state.activity.entry(id).or_default();
+                                match group.feature {
+                                    CoverageFeature::Visual => activity.visuals = active,
+                                    CoverageFeature::Collision => activity.collisions = active,
+                                }
+                                if state.revisions.contains_key(&id) {
+                                    pending.push(PendingRenderOp::SetActivity {
+                                        id,
+                                        activity: *activity,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     for (location, mask) in &batch.transition_masks {
                         let id = MeshBlockRenderId::from_location(*location);
                         if state.revision(id).is_some() {
@@ -919,6 +967,10 @@ pub struct VoxelTerrain {
     core: Option<VoxelTerrainCore>,
     mesh_instances: HashMap<MeshBlockRenderId, RenderedMeshBlock>,
     render_state: RenderState,
+    /// Monotonic counter bumped whenever a mesh block is created, updated,
+    /// or removed. The instancer uses it to detect terrain edits (remeshes
+    /// reuse the same mesh-block keys) and rescatter its instances.
+    mesh_revision: u64,
     generator_resource: Option<Gd<Resource>>,
     mesher_resource: Option<Gd<Resource>>,
     #[export]
@@ -971,13 +1023,13 @@ pub struct VoxelTerrain {
     /// The pinned GDScript-facing `max_view_distance` property.
     #[var(get = get_max_view_distance, set = set_max_view_distance)]
     max_view_distance: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_layer` property (stubbed).
+    /// The pinned GDScript-facing `collision_layer` property.
     #[var(get = get_collision_layer, set = set_collision_layer)]
     collision_layer: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_mask` property (stubbed).
+    /// The pinned GDScript-facing `collision_mask` property.
     #[var(get = get_collision_mask, set = set_collision_mask)]
     collision_mask: PhantomVar<i32>,
-    /// The pinned GDScript-facing `collision_margin` property (stubbed).
+    /// The pinned GDScript-facing `collision_margin` property.
     #[var(get = get_collision_margin, set = set_collision_margin)]
     collision_margin: PhantomVar<f32>,
     /// The pinned GDScript-facing read-only `mesh_block_size` property.
@@ -1019,6 +1071,7 @@ impl INode3D for VoxelTerrain {
             base,
             core: None,
             mesh_instances: HashMap::new(),
+            mesh_revision: 0,
             render_state: RenderState::default(),
             generator_resource: None,
             mesher_resource: None,
@@ -1068,7 +1121,6 @@ impl INode3D for VoxelTerrain {
             godot_print!("VoxelTerrain ready — reusing retained terrain core");
             return;
         }
-
         let mut data = VoxelData::new();
         data.set_bounds(voxel_core::math::Box3i::new(
             self.bounds_min,
@@ -1126,32 +1178,18 @@ impl INode3D for VoxelTerrain {
     }
 
     fn process(&mut self, _delta: f64) {
-        // Collect viewer updates BEFORE borrowing core (avoids borrow conflict).
-        let mut viewers = Vec::new();
-        let mut id = 1u32;
-        for child in self.base().get_children().iter_shared() {
-            if let Ok(viewer) = child.try_cast::<VoxelViewer>() {
-                let viewer = viewer.bind();
-                let pos = viewer.get_world_position();
-                let Ok(world_position_voxels) = world_to_voxel_position(pos) else {
-                    godot_error!(
-                        "VoxelTerrain.process: viewer position must be finite and within i32 range"
-                    );
-                    continue;
-                };
-                viewers.push(ViewerUpdate {
-                    id,
-                    world_position_voxels,
-                    horizontal_view_distance_voxels: clamp_view_distance(
-                        viewer.view_distance as i64,
-                    ),
-                    vertical_view_distance_voxels: clamp_view_distance(viewer.view_distance as i64),
-                    demand: fixed_viewer_demand(self.generate_collision),
-                });
-                id += 1;
-            }
+        if self.core.is_none() {
+            return;
         }
+        let viewers = collect_child_viewers(
+            self.base().get_children().iter_shared(),
+            self.base().get_global_transform(),
+            "VoxelTerrain",
+            |viewer_distance| clamp_view_distance(i64::from(viewer_distance)),
+            self.generate_collision,
+        );
 
+        let mut mesh_revision_delta = 0u64;
         let (pending_ops, edited_areas) = {
             let Some(core) = self.core.as_mut() else {
                 return;
@@ -1179,6 +1217,15 @@ impl INode3D for VoxelTerrain {
                         Vec::new()
                     };
                     for event in &events {
+                        if matches!(
+                            event,
+                            voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockEntered(_)
+                                | voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockUpdated(_)
+                                | voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockBecameEmpty(_)
+                                | voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::MeshBlockExited(_)
+                        ) {
+                            mesh_revision_delta = mesh_revision_delta.wrapping_add(1);
+                        }
                         match event {
                             voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::DataBlockLoaded(loc) => {
                                 self.signals().block_loaded().emit(godot::builtin::Vector3i::new(loc.position.x, loc.position.y, loc.position.z));
@@ -1225,6 +1272,7 @@ impl INode3D for VoxelTerrain {
                 edited_areas,
             )
         };
+        self.mesh_revision = self.mesh_revision.wrapping_add(mesh_revision_delta);
 
         // Scripts run only after the terrain core borrow ends.
         if self.area_edit_notification_enabled_value {
@@ -1379,6 +1427,39 @@ mod stream_selection_tests {
                 collisions: true,
             }
         );
+    }
+
+    #[test]
+    fn viewer_mesh_demand_honors_per_viewer_flags() {
+        assert_eq!(
+            viewer_mesh_demand(true, false, true),
+            MeshDemand {
+                visuals: false,
+                collisions: true,
+            }
+        );
+        assert_eq!(
+            viewer_mesh_demand(true, true, false),
+            MeshDemand {
+                visuals: true,
+                collisions: false,
+            }
+        );
+        assert_eq!(
+            viewer_mesh_demand(false, true, true),
+            MeshDemand {
+                visuals: true,
+                collisions: false,
+            }
+        );
+    }
+
+    #[test]
+    fn viewer_vertical_distance_applies_ratio() {
+        assert_eq!(viewer_vertical_distance(100, 0.5), 50);
+        assert_eq!(viewer_vertical_distance(100, 2.0), 200);
+        assert_eq!(viewer_vertical_distance(100, f32::NAN), 100);
+        assert_eq!(viewer_vertical_distance(-4, 2.0), 0);
     }
 }
 
@@ -1839,16 +1920,14 @@ mod render_state_tests {
     }
 
     #[test]
-    fn fixed_topology_event_is_not_reduced_as_geometry_before_renderer_composition() {
+    fn fixed_topology_activation_changes_activity_without_reupload() {
         let position = Vector3i::zero();
         let location = MeshBlockLocation::new(position, 0);
         let mut state = RenderState::default();
         assert!(state.accept(key(position, 0, 7)));
         assert_eq!(state.topology_revision(), 0);
 
-        // A topology batch with no transition masks is consumed (advances the
-        // stored topology revision) but produces zero renderer operations — it
-        // must never become a geometry upload.
+        // Activation must reach the renderer without uploading geometry again.
         let operations = reduce_render_events(
             &mut state,
             vec![VoxelTerrainEvent::RenderTopologyChanged(
@@ -1866,7 +1945,16 @@ mod render_state_tests {
             )],
         );
 
-        assert!(operations.is_empty());
+        assert!(matches!(
+            operations.as_slice(),
+            [PendingRenderOp::SetActivity {
+                activity: RenderActivity {
+                    visuals: true,
+                    collisions: false
+                },
+                ..
+            }]
+        ));
         // C2: the topology batch is no longer dropped silently — the stored
         // topology revision advanced to at least the batch's revision.
         assert!(state.topology_revision() >= 3);
@@ -2032,6 +2120,7 @@ mod render_state_tests {
                     surfaces,
                     transition_mask: _,
                     collision: _,
+                    activity: _,
                 } if *id == MeshBlockRenderId::new(position, 0) && *revision == key.revision => {
                     Some(surfaces)
                 }
@@ -2068,10 +2157,93 @@ pub(crate) fn clamp_view_distance(distance: i64) -> i32 {
     distance.clamp(0, i64::from(i32::MAX)) as i32
 }
 
+#[cfg(test)]
 pub(crate) const fn fixed_viewer_demand(generate_collision: bool) -> MeshDemand {
+    viewer_mesh_demand(generate_collision, true, true)
+}
+
+pub(crate) fn pack_mesh_block_locations(
+    ids: impl IntoIterator<Item = MeshBlockRenderId>,
+) -> PackedInt32Array {
+    let mut packed = PackedInt32Array::new();
+    for id in ids {
+        packed.push(id.position_in_blocks.x);
+        packed.push(id.position_in_blocks.y);
+        packed.push(id.position_in_blocks.z);
+        packed.push(i32::from(id.lod_index));
+    }
+    packed
+}
+
+pub(crate) fn surface_points_from_core(
+    core: &VoxelTerrainCore,
+    position: Vector3i,
+    block_size: i32,
+) -> (
+    Vec<voxel_core::math::Vector3f>,
+    Vec<voxel_core::math::Vector3f>,
+) {
+    let Some(block) = core.data().block_snapshot(position, 0) else {
+        return (Vec::new(), Vec::new());
+    };
+    if !block.has_voxels() {
+        return (Vec::new(), Vec::new());
+    }
+    let origin = voxel_core::math::Vector3f::new(
+        (position.x * block_size) as f32,
+        (position.y * block_size) as f32,
+        (position.z * block_size) as f32,
+    );
+    voxel_core::instancing::extract_surface_points(
+        block.voxels(),
+        origin,
+        voxel_core::storage::ChannelId::Type.index(),
+    )
+}
+
+/// Combine the terrain-wide collision toggle with the viewer's own demand
+/// flags. A collision-only viewer (`requires_visuals = false`) must not force
+/// visual meshes; a visual-only viewer must not force colliders.
+pub(crate) const fn viewer_mesh_demand(
+    generate_collision: bool,
+    requires_visuals: bool,
+    requires_collisions: bool,
+) -> MeshDemand {
     MeshDemand {
-        visuals: true,
-        collisions: generate_collision,
+        visuals: requires_visuals,
+        collisions: generate_collision && requires_collisions,
+    }
+}
+
+/// Vertical view distance from the inspector ratio. Non-finite ratios fall
+/// back to the horizontal distance so a bad property cannot reject the tick.
+pub(crate) fn viewer_vertical_distance(horizontal: i32, ratio: f32) -> i32 {
+    if !ratio.is_finite() {
+        return horizontal.max(0);
+    }
+    let scaled = f64::from(horizontal.max(0)) * f64::from(ratio);
+    scaled.round().clamp(0.0, f64::from(i32::MAX)) as i32
+}
+
+/// Physics bits applied to each block `StaticBody3D`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CollisionBodySettings {
+    pub layer: u32,
+    pub mask: u32,
+    pub margin: f32,
+}
+
+impl CollisionBodySettings {
+    pub(crate) fn from_inspector(layer: i32, mask: i32, margin: f32) -> Self {
+        Self {
+            layer: layer as u32,
+            mask: mask as u32,
+            margin: if margin.is_finite() && margin >= 0.0 {
+                margin
+            } else {
+                0.04
+            },
+        }
     }
 }
 
@@ -2163,6 +2335,35 @@ impl VoxelTerrain {
         i32::try_from(self.mesh_instances.len()).unwrap_or(i32::MAX)
     }
 
+    /// Packed `x,y,z,lod` for every resident mesh block. Used by the instancer
+    /// to stream per-block MultiMeshes in lockstep with paging.
+    /// Monotonic counter that advances whenever any mesh block is created,
+    /// updated, or removed. The instancer uses it to detect edits and
+    /// rescatter instances; scripts can use it as a cheap change signal.
+    #[func]
+    pub(crate) fn get_mesh_revision(&self) -> i64 {
+        i64::try_from(self.mesh_revision).unwrap_or(i64::MAX)
+    }
+
+    #[func]
+    pub(crate) fn get_mesh_block_locations(&self) -> PackedInt32Array {
+        pack_mesh_block_locations(self.mesh_instances.keys().copied())
+    }
+
+    pub(crate) fn surface_points_for_block(
+        &self,
+        position: Vector3i,
+        block_size: i32,
+    ) -> (
+        Vec<voxel_core::math::Vector3f>,
+        Vec<voxel_core::math::Vector3f>,
+    ) {
+        let Some(core) = self.core.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        surface_points_from_core(core, position, block_size)
+    }
+
     /// Returns the voxel-core version string (diagnostic).
     #[func]
     fn get_version(&self) -> GString {
@@ -2249,6 +2450,11 @@ impl VoxelTerrain {
 
     #[func]
     fn set_stream(&mut self, value: Option<Gd<Resource>>) {
+        if self.core.is_some() {
+            godot_error!(
+                "VoxelTerrain.stream: the stream is resolved once in _ready; assign it before adding the terrain to the tree"
+            );
+        }
         self.stream_resource = value;
     }
 
@@ -2290,6 +2496,7 @@ impl VoxelTerrain {
     #[func]
     fn set_generate_collision(&mut self, enabled: bool) {
         self.generate_collision = enabled;
+        self.refresh_collision_bodies();
     }
 
     /// Set a voxel's SDF value at world position. Triggers a re-mesh of the
@@ -2807,8 +3014,7 @@ impl VoxelTerrain {
         }
     }
 
-    /// Physics collision layer. Stubbed: not surfaced to voxel-core; the
-    /// value is stored faithfully so GDScript reads round-trip.
+    /// Physics collision layer applied to every block `StaticBody3D`.
     #[func]
     fn get_collision_layer(&self) -> i32 {
         self.collision_layer_value
@@ -2817,10 +3023,10 @@ impl VoxelTerrain {
     #[func]
     fn set_collision_layer(&mut self, layer: i32) {
         self.collision_layer_value = layer;
+        self.refresh_collision_bodies();
     }
 
-    /// Physics collision Mask. Stubbed: not surfaced to voxel-core; the
-    /// value is stored faithfully so GDScript reads round-trip.
+    /// Physics collision mask applied to every block `StaticBody3D`.
     #[func]
     fn get_collision_mask(&self) -> i32 {
         self.collision_mask_value
@@ -2829,10 +3035,10 @@ impl VoxelTerrain {
     #[func]
     fn set_collision_mask(&mut self, mask: i32) {
         self.collision_mask_value = mask;
+        self.refresh_collision_bodies();
     }
 
-    /// Collision shape margin (in voxels). Stubbed: not surfaced to
-    /// voxel-core; the value is stored faithfully so GDScript reads round-trip.
+    /// Collision shape margin applied to every block collider.
     #[func]
     fn get_collision_margin(&self) -> f32 {
         self.collision_margin_value
@@ -2848,12 +3054,13 @@ impl VoxelTerrain {
             );
             self.collision_margin_value
         };
+        self.refresh_collision_bodies();
     }
 
     /// Mesh block size in voxels (read-only). Reflects the live core's data
     /// block size when one exists, otherwise the inspector default of 16.
     #[func]
-    fn get_mesh_block_size(&self) -> i32 {
+    pub(crate) fn get_mesh_block_size(&self) -> i32 {
         match self.core.as_ref() {
             Some(core) => core.data().block_size() as i32,
             None => self.mesh_block_size_value,
@@ -2974,11 +3181,28 @@ impl VoxelTerrain {
     fn resolve_mesher(&self) -> Arc<dyn voxel_core::meshers::VoxelMesher> {
         resolve_core_mesher(self.mesher_resource.as_ref())
     }
+
+    fn collision_settings(&self) -> CollisionBodySettings {
+        CollisionBodySettings::from_inspector(
+            self.collision_layer_value,
+            self.collision_mask_value,
+            self.collision_margin_value,
+        )
+    }
+
+    fn refresh_collision_bodies(&mut self) {
+        let settings = self.collision_settings();
+        for rendered in self.mesh_instances.values_mut() {
+            apply_render_activity(rendered, self.generate_collision, settings);
+        }
+    }
 }
 
 /// Resolve a Godot generator resource into a voxel-core generator shared
 /// handle. Shared between `VoxelTerrain` and `VoxelLodTerrain`. If no resource
-/// is set (or an unknown resource type), defaults to Waves(60, 128).
+/// is set, defaults to Waves(60, 128). An assigned but unrecognised type logs
+/// an error and still falls back to Waves. `VoxelGeneratorGraph` is resolved
+/// to a real [`GraphGenerator`] — it must never silently become Waves.
 pub(crate) fn resolve_core_generator(
     resource: Option<&Gd<Resource>>,
 ) -> voxel_core::storage::SharedVoxelGenerator {
@@ -2986,6 +3210,7 @@ pub(crate) fn resolve_core_generator(
         VoxelGeneratorFlat, VoxelGeneratorHeightmap, VoxelGeneratorImage, VoxelGeneratorNoise,
         VoxelGeneratorWaves,
     };
+    use crate::voxel_buffer::VoxelGeneratorGraphGD;
 
     if let Some(res) = resource {
         if let Ok(waves) = res.clone().try_cast::<VoxelGeneratorWaves>() {
@@ -3003,8 +3228,16 @@ pub(crate) fn resolve_core_generator(
         if let Ok(img) = res.clone().try_cast::<VoxelGeneratorImage>() {
             return img.bind().create_core_generator();
         }
+        if let Ok(graph) = res.clone().try_cast::<VoxelGeneratorGraphGD>() {
+            return graph.bind().create_core_generator();
+        }
+        godot_error!(
+            "generator must be VoxelGeneratorWaves, Flat, Noise, Heightmap, Image or Graph; \
+             falling back to Waves"
+        );
     }
-    // Default: Waves with sensible parameters.
+    // Default: Waves with sensible parameters — only when nothing was assigned
+    // (or the assigned resource is not a supported generator).
     let mut waves = voxel_core::generators::simple::Waves::default();
     waves.set_pattern_size(voxel_core::math::Vector2f::new(128.0, 128.0));
     waves.heightmap.height_range = 60.0;
@@ -3049,7 +3282,12 @@ pub(crate) fn resolve_core_mesher(
             return Arc::new(mesher.bind().core_mesher());
         }
         if let Ok(mesher) = res.clone().try_cast::<VoxelMesherCubesGD>() {
-            return Arc::new(mesher.bind().core_mesher());
+            let bound = mesher.bind();
+            if bound.palette_is_missing() {
+                godot_error!("VoxelMesherCubes: palette mode is used but no palette was specified");
+            }
+            let core = bound.core_mesher();
+            return Arc::new(core);
         }
         if let Ok(mesher) = res.clone().try_cast::<VoxelMesherBlockyGD>() {
             return Arc::new(mesher.bind().core_mesher());
@@ -3065,6 +3303,7 @@ impl VoxelTerrain {
     fn apply_render_op(&mut self, op: PendingRenderOp) {
         let material_override = self.material_override_value.clone();
         let generate_collision = self.generate_collision;
+        let collision_settings = self.collision_settings();
         let mut base_node = self.to_gd().upcast::<Node3D>();
         apply_pending_render_op(
             op,
@@ -3072,6 +3311,7 @@ impl VoxelTerrain {
             &mut base_node,
             material_override.as_ref(),
             generate_collision,
+            collision_settings,
         );
     }
 }
@@ -3079,12 +3319,90 @@ impl VoxelTerrain {
 /// Apply one reduced render operation to the Godot-side mesh instance map.
 /// Shared between `VoxelTerrain` and `VoxelLodTerrain` so both runtimes keep
 /// identical upload/remove semantics without duplicating logic.
+fn viewer_in_terrain_space(
+    terrain_transform: Transform3D,
+    world_position: Vector3,
+    horizontal: i32,
+    vertical: i32,
+) -> Result<(Vector3i, i32, i32), &'static str> {
+    let determinant = terrain_transform.basis.determinant();
+    if !terrain_transform.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+        return Err("terrain transform is singular or non-finite");
+    }
+    let inverse = terrain_transform.affine_inverse();
+    if !inverse.is_finite() {
+        return Err("terrain inverse is non-finite");
+    }
+    let position = world_to_voxel_position(inverse * world_position)?;
+    // Transform the world-space viewer box conservatively into the terrain
+    // axes. This covers rotation, nonuniform scale and reflected terrain.
+    let extents = Vector3::new(
+        horizontal.max(0) as f32,
+        vertical.max(0) as f32,
+        horizontal.max(0) as f32,
+    );
+    let extents = inverse.basis.rows.map(|row| row.abs().dot(extents));
+    if extents.iter().any(|v| !v.is_finite()) {
+        return Err("viewer extents are non-finite");
+    }
+    let horizontal = clamp_view_distance(extents[0].max(extents[2]).ceil() as i64);
+    let vertical = clamp_view_distance(extents[1].ceil() as i64);
+    Ok((position, horizontal, vertical))
+}
+
+pub(crate) fn collect_child_viewers<I>(
+    children: I,
+    terrain_transform: Transform3D,
+    log_prefix: &str,
+    mut distance: impl FnMut(i32) -> i32,
+    generate_collision: bool,
+) -> Vec<ViewerUpdate>
+where
+    I: IntoIterator<Item = Gd<Node>>,
+{
+    let mut viewers = Vec::new();
+    let mut id = 1u32;
+    for child in children {
+        if let Ok(viewer) = child.try_cast::<VoxelViewer>() {
+            let viewer = viewer.bind();
+            let horizontal = viewer.view_distance_voxels();
+            let vertical =
+                viewer_vertical_distance(horizontal, viewer.get_view_distance_vertical_ratio());
+            let Ok((world_position_voxels, horizontal, vertical)) = viewer_in_terrain_space(
+                terrain_transform,
+                viewer.get_world_position(),
+                horizontal,
+                vertical,
+            ) else {
+                godot_error!("{log_prefix}.process: terrain transform/viewer must be finite, invertible and within coordinate range");
+                continue;
+            };
+            let view_distance = distance(horizontal);
+            let vertical = distance(vertical);
+            viewers.push(ViewerUpdate {
+                id,
+                world_position_voxels,
+                horizontal_view_distance_voxels: view_distance,
+                vertical_view_distance_voxels: vertical,
+                demand: viewer_mesh_demand(
+                    generate_collision,
+                    viewer.is_requiring_visuals(),
+                    viewer.is_requiring_collisions(),
+                ),
+            });
+            id += 1;
+        }
+    }
+    viewers
+}
+
 pub(crate) fn apply_pending_render_op(
     op: PendingRenderOp,
     mesh_instances: &mut HashMap<MeshBlockRenderId, RenderedMeshBlock>,
     base: &mut Gd<Node3D>,
     material_override: Option<&Gd<Material>>,
     generate_collision: bool,
+    collision_settings: CollisionBodySettings,
 ) {
     match op {
         PendingRenderOp::Upload {
@@ -3093,36 +3411,82 @@ pub(crate) fn apply_pending_render_op(
             surfaces,
             transition_mask,
             collision,
+            activity,
         } => {
-            if let Some(mut old) = mesh_instances.remove(&id) {
-                debug_assert!(old.revision < revision);
-                old.instance.queue_free();
+            let rendered = mesh_instances.entry(id).or_insert_with(|| {
+                // A MeshInstance3D without a mesh remains a valid parent for
+                // collision-only blocks. Geometry and physics have separate
+                // activity; neither owns the lifetime of the other feature.
+                let mut instance = MeshInstance3D::new_alloc();
+                let stride = 16i32 * (1i32 << id.lod_index);
+                let p = id.position_in_blocks * stride;
+                instance.set_position(Vector3::new(p.x as f32, p.y as f32, p.z as f32));
+                instance.set_name(&format!(
+                    "mesh_lod{}_{}_{}_{}",
+                    id.lod_index,
+                    id.position_in_blocks.x,
+                    id.position_in_blocks.y,
+                    id.position_in_blocks.z
+                ));
+                instance.set_visible(false);
+                base.add_child(&instance);
+                RenderedMeshBlock {
+                    revision: 0,
+                    instance,
+                    activity,
+                }
+            });
+            let mesh = build_array_mesh(&surfaces);
+            if let Some(mesh) = mesh {
+                rendered.instance.set_mesh(&mesh);
+            } else {
+                rendered
+                    .instance
+                    .set_mesh(Gd::<godot::classes::Mesh>::null_arg());
             }
-            if let Some(instance) = upload_mesh_block(
-                id,
-                &surfaces,
-                base,
-                material_override,
-                generate_collision,
-                transition_mask,
-                &collision,
-            ) {
-                mesh_instances.insert(id, RenderedMeshBlock { revision, instance });
+            if let Some(material) = material_override {
+                rendered.instance.set_material_override(material);
             }
+            apply_transition_mask(&mut rendered.instance, transition_mask);
+            clear_block_collision(&mut rendered.instance);
+            if !collision.is_empty() {
+                create_block_collision(&mut rendered.instance, &collision, &id, collision_settings);
+            }
+            rendered.revision = revision;
+            rendered.activity = activity;
+            apply_render_activity(rendered, generate_collision, collision_settings);
         }
         PendingRenderOp::Remove { id } => {
             if let Some(mut old) = mesh_instances.remove(&id) {
                 old.instance.queue_free();
             }
         }
-        // C3: refresh the LOD transition mask of an already-rendered block
-        // without re-uploading its mesh. Mesh/node identity is preserved.
+        PendingRenderOp::SetActivity { id, activity } => {
+            if let Some(rendered) = mesh_instances.get_mut(&id) {
+                rendered.activity = activity;
+                apply_render_activity(rendered, generate_collision, collision_settings);
+            }
+        }
         PendingRenderOp::UpdateTransitionMask { id, mask } => {
             if let Some(rendered) = mesh_instances.get_mut(&id) {
                 apply_transition_mask(&mut rendered.instance, mask);
             }
         }
     }
+}
+
+pub(crate) fn apply_render_activity(
+    rendered: &mut RenderedMeshBlock,
+    generate_collision: bool,
+    collision_settings: CollisionBodySettings,
+) {
+    let visible = rendered.activity.visuals && rendered.instance.get_mesh().is_some();
+    rendered.instance.set_visible(visible);
+    apply_collision_settings_to_instance(
+        &mut rendered.instance,
+        collision_settings,
+        generate_collision && rendered.activity.collisions,
+    );
 }
 
 /// Shader-side name of the per-instance LOD transition mask uniform (C3). The
@@ -3193,89 +3557,29 @@ pub(crate) fn array_mesh_from_surfaces(surfaces: &[PendingRenderSurface]) -> Gd<
         add_surface.done();
         array_mesh.surface_set_name(
             surface_index,
-            &format!("material_{}", surface.material_index),
+            &format!("material_{}", surface.material_index()),
         );
     }
 
     array_mesh
 }
 
-/// Upload all material-grouped arrays as one `ArrayMesh` child at the matching
-/// block and LOD position. Shared between the fixed-LOD and Variable-LOD
-/// terrain nodes.
-///
-/// `transition_mask` (C3) is applied as the instance's CUSTOM1 shader
-/// parameter at upload time so the block is born with the correct LOD mask.
-/// `collision` (C4) carries the regular-only collision geometry; when non-empty
-/// it is turned into a dedicated `StaticBody3D`+`ConcavePolygonShape3D` child
-/// instead of deriving collision from the visual mesh (which would include LOD
-/// transition triangles).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn upload_mesh_block(
-    id: MeshBlockRenderId,
-    surfaces: &[PendingRenderSurface],
-    base: &mut Gd<Node3D>,
-    material_override: Option<&Gd<Material>>,
-    generate_collision: bool,
-    transition_mask: TransitionMask,
-    collision: &PendingCollisionGeometry,
-) -> Option<Gd<MeshInstance3D>> {
-    let array_mesh = array_mesh_from_surfaces(surfaces);
-    let block_size = 16i32;
-    let lod_stride = 1i32 << id.lod_index;
-    let origin = Vector3::new(
-        (id.position_in_blocks.x * block_size * lod_stride) as f32,
-        (id.position_in_blocks.y * block_size * lod_stride) as f32,
-        (id.position_in_blocks.z * block_size * lod_stride) as f32,
-    );
-
-    if array_mesh.get_surface_count() == 0 {
-        return None;
-    }
-
-    // Create MeshInstance3D child.
-    let mut instance = MeshInstance3D::new_alloc();
-    instance.set_mesh(&array_mesh);
-    instance.set_position(origin);
-    // Apply material override if set.
-    if let Some(mat) = material_override {
-        instance.set_material_override(mat);
-    }
-    // C3: stamp the latest LOD transition mask onto the new instance.
-    apply_transition_mask(&mut instance, transition_mask);
-    // C4: build collisions from the regular-only collision surface instead of
-    // the visual mesh so LOD transition triangles never become colliders.
-    if generate_collision {
-        create_block_collision(&mut instance, base, collision, &id);
-    }
-    let instance_name = format!(
-        "mesh_lod{}_{}_{}_{}",
-        id.lod_index, id.position_in_blocks.x, id.position_in_blocks.y, id.position_in_blocks.z
-    );
-    instance.set_name(&instance_name);
-    base.add_child(&instance);
-    Some(instance)
+/// The mesh of `surfaces`, or `None` when none carries a triangle.
+fn build_array_mesh(surfaces: &[PendingRenderSurface]) -> Option<Gd<ArrayMesh>> {
+    let mesh = array_mesh_from_surfaces(surfaces);
+    (mesh.get_surface_count() > 0).then_some(mesh)
 }
 
-/// Builds a trimesh collision body for one block from its regular-only
-/// collision geometry (C4). When the mesher produced an explicit collision
-/// surface (or a regular prefix of the first visual surface) the body is
-/// backed by a `ConcavePolygonShape3D` fed from that geometry — never from the
-/// full visual `ArrayMesh`, which would include LOD transition triangles. When
-/// no collision surface was produced, the helper falls back to Godot's visual
-/// `create_trimesh_collision` so a collision-enabled fixed-LOD terrain whose
-/// mesher does not separate collision still gets a collider.
+/// Builds a physics body from the collision payload, independently of
+/// whether this block has a visual mesh. Transvoxel payloads contain only
+/// regular triangles, never LOD transition skirts.
 pub(crate) fn create_block_collision(
     instance: &mut Gd<MeshInstance3D>,
-    base: &mut Gd<Node3D>,
     collision: &PendingCollisionGeometry,
     id: &MeshBlockRenderId,
+    settings: CollisionBodySettings,
 ) {
     if collision.is_empty() {
-        // No separate collision surface: keep the legacy visual-derived
-        // trimesh so collision-enabled terrain without a dedicated collision
-        // surface remains functional.
-        instance.create_trimesh_collision();
         return;
     }
     let mut shape = ConcavePolygonShape3D::new_gd();
@@ -3289,6 +3593,7 @@ pub(crate) fn create_block_collision(
         }
     }
     shape.set_faces(&faces);
+    shape.set_margin(settings.margin);
     let mut collision_shape = CollisionShape3D::new_alloc();
     collision_shape.set_shape(&shape);
     let mut body = StaticBody3D::new_alloc();
@@ -3297,9 +3602,48 @@ pub(crate) fn create_block_collision(
         id.lod_index, id.position_in_blocks.x, id.position_in_blocks.y, id.position_in_blocks.z
     );
     body.set_name(&body_name);
-    body.set_position(instance.get_position());
+    body.set_collision_layer(settings.layer);
+    body.set_collision_mask(settings.mask);
     body.add_child(&collision_shape);
-    base.add_child(&body);
+    // Parent under the mesh instance so a Remove op that queue_free's the
+    // mesh also drops the collider. Local origin: the instance is already
+    // placed at the block origin.
+    instance.add_child(&body);
+}
+
+fn clear_block_collision(instance: &mut Gd<MeshInstance3D>) {
+    let children = instance.get_children();
+    for child in children.iter_shared() {
+        if child.clone().try_cast::<StaticBody3D>().is_ok() {
+            let mut node = child;
+            instance.remove_child(&node);
+            node.queue_free();
+        }
+    }
+}
+
+pub(crate) fn apply_collision_settings_to_instance(
+    instance: &mut Gd<MeshInstance3D>,
+    settings: CollisionBodySettings,
+    active: bool,
+) {
+    let children = instance.get_children();
+    for child in children.iter_shared() {
+        let Ok(mut body) = child.try_cast::<StaticBody3D>() else {
+            continue;
+        };
+        body.set_collision_layer(if active { settings.layer } else { 0 });
+        body.set_collision_mask(if active { settings.mask } else { 0 });
+        let body_children = body.get_children();
+        for body_child in body_children.iter_shared() {
+            let Ok(shape_node) = body_child.try_cast::<CollisionShape3D>() else {
+                continue;
+            };
+            if let Some(mut shape) = shape_node.get_shape() {
+                shape.set_margin(settings.margin);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3439,5 +3783,499 @@ impl VoxelViewer {
     /// The configured view distance in voxels (horizontal and vertical).
     pub(crate) fn view_distance_voxels(&self) -> i32 {
         self.view_distance
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VoxelTerrainReplicatorGD — R3 transport-agnostic replication bridge
+// ---------------------------------------------------------------------------
+
+/// A `Node` bridging the voxel-core replication protocol (see
+/// `doc/source/multiplayer.md`) to any Godot transport. It owns **no
+/// sockets**: scripts move byte frames between peers using whatever they
+/// prefer (MultiplayerAPI RPCs, ENet, WebSocket, UDP…).
+///
+/// Server role (child of the authoritative `VoxelTerrain`):
+/// ```gdscript
+/// var replicator := VoxelTerrainReplicator.new()
+/// replicator.role = replicator.ROLE_SERVER
+/// terrain.add_child(replicator)
+/// replicator.set_peer_area(peer_id, center, radius_blocks)
+/// # every frame / tick:
+/// for frame in replicator.poll_outbound(peer_id):
+///     rpc_id(peer_id, receive_frame.bind(frame))
+/// ```
+///
+/// Client role (child of the local `VoxelTerrain`):
+/// ```gdscript
+/// func receive_frame(frame: PackedByteArray) -> void:
+///     replicator.receive_frame(frame)
+/// ```
+#[derive(GodotClass)]
+#[class(base = Node, tool, rename = VoxelTerrainReplicator)]
+pub struct VoxelTerrainReplicatorGD {
+    base: Base<Node>,
+    /// 0 = server, 1 = client.
+    #[var]
+    role: u32,
+    server: voxel_core::terrain::replication::ReplicationServer,
+    client: voxel_core::terrain::replication::ReplicationClient,
+}
+
+#[godot_api]
+impl INode for VoxelTerrainReplicatorGD {
+    fn init(base: Base<Node>) -> Self {
+        Self {
+            base,
+            role: Self::ROLE_SERVER,
+            server: voxel_core::terrain::replication::ReplicationServer::new(8),
+            client: voxel_core::terrain::replication::ReplicationClient::new(),
+        }
+    }
+}
+
+#[godot_api]
+impl VoxelTerrainReplicatorGD {
+    /// Server role: produce snapshots for the authoritative parent terrain.
+    #[allow(dead_code)] // script-facing documentation constants
+    pub const ROLE_SERVER: u32 = 0;
+    /// Client role: apply received snapshots to the local parent terrain.
+    #[allow(dead_code)] // script-facing documentation constants
+    pub const ROLE_CLIENT: u32 = 1;
+
+    /// Server: set (or move) a peer's interest box. `center` is in world
+    /// voxels; `radius_blocks` is half the box extent in data blocks.
+    #[func]
+    fn set_peer_area(&mut self, peer_id: i64, center: Vector3, radius_blocks: i32) {
+        let Ok(peer) = u32::try_from(peer_id.max(0)) else {
+            godot_error!("VoxelTerrainReplicator.set_peer_area: peer id must fit u32");
+            return;
+        };
+        let Some(terrain) = self.parent_terrain() else {
+            godot_error!("VoxelTerrainReplicator.set_peer_area: parent must be a VoxelTerrain");
+            return;
+        };
+        let bound = terrain.bind();
+        let block_size = bound.get_data_block_size().max(1);
+        drop(bound);
+        let center_blocks = Vector3i::new(
+            (center.x as i32).div_euclid(block_size),
+            (center.y as i32).div_euclid(block_size),
+            (center.z as i32).div_euclid(block_size),
+        );
+        let radius = radius_blocks.clamp(0, 1 << 20);
+        let area = voxel_core::math::Box3i::new(
+            center_blocks - Vector3i::splat(radius),
+            Vector3i::splat(2 * radius + 1),
+        );
+        if let Err(error) = self.server.set_peer_area(peer, area) {
+            godot_error!("VoxelTerrainReplicator.set_peer_area: rejected ({error:?})");
+        }
+    }
+
+    /// Server: forget a peer (on disconnect).
+    #[func]
+    fn remove_peer(&mut self, peer_id: i64) {
+        let Ok(peer) = u32::try_from(peer_id.max(0)) else {
+            return;
+        };
+        self.server.remove_peer(peer);
+    }
+
+    /// Server: poll the parent terrain and return outbound frames for the
+    /// given peer as an array of byte arrays. Call periodically (e.g. every
+    /// `_process`); only newly-changed edited blocks are produced.
+    #[func]
+    fn poll_outbound(&mut self, peer_id: i64) -> Array<PackedByteArray> {
+        let mut out = Array::new();
+        let Ok(peer) = u32::try_from(peer_id.max(0)) else {
+            return out;
+        };
+        let Some(terrain) = self.parent_terrain() else {
+            return out;
+        };
+        let bound = terrain.bind();
+        let Some(core) = bound.core() else {
+            return out;
+        };
+        // Per-peer computation: the all-peers poll marks every peer's
+        // frames sent on the first call, starving everyone else.
+        for snapshot in self.server.poll_outbound_for_peer(core, peer) {
+            let mut frame = Vec::new();
+            snapshot.encode(&mut frame);
+            let packed = PackedByteArray::from(frame.as_slice());
+            out.push(&packed);
+        }
+        out
+    }
+
+    /// Client: drop the revision table. MUST be called on rejoin or server
+    /// restart — server revisions are per-process (see multiplayer.md), so
+    /// stale table entries would silently drop every snapshot of the new
+    /// session.
+    #[func]
+    fn reset_client(&mut self) {
+        self.client.reset();
+    }
+
+    /// Client: apply one received frame to the local parent terrain.
+    /// Returns `true` when the snapshot was installed (newer revision).
+    #[func]
+    fn receive_frame(&mut self, frame: PackedByteArray) -> bool {
+        let Some(mut terrain) = self.parent_terrain() else {
+            godot_error!("VoxelTerrainReplicator.receive_frame: parent must be a VoxelTerrain");
+            return false;
+        };
+        let mut bound = terrain.bind_mut();
+        let Some(core) = bound.core_mut() else {
+            return false;
+        };
+        self.client.apply_frame(core, frame.as_slice())
+    }
+
+    fn parent_terrain(&self) -> Option<Gd<VoxelTerrain>> {
+        let parent = self.base().get_parent()?;
+        parent.try_cast::<VoxelTerrain>().ok()
+    }
+}
+
+#[cfg(test)]
+mod review_probes {
+    use super::*;
+    use voxel_core::terrain::{
+        CoverageFeature, FeatureTopologyGroup, RenderTopologyBatch, TopologyOperation,
+    };
+
+    #[test]
+    fn review_deactivation_must_change_renderer_state() {
+        let location = MeshBlockLocation::new(Vector3i::zero(), 0);
+        let mut state = RenderState::default();
+        state.accept(MeshBlockKey {
+            location,
+            revision: 1,
+        });
+        let ops = reduce_render_events(
+            &mut state,
+            vec![VoxelTerrainEvent::RenderTopologyChanged(
+                RenderTopologyBatch {
+                    revision: 1,
+                    groups: vec![FeatureTopologyGroup {
+                        feature: CoverageFeature::Visual,
+                        operation: TopologyOperation::RootDeactivate,
+                        anchor: location,
+                        activate: vec![],
+                        deactivate: vec![location],
+                    }],
+                    transition_masks: vec![],
+                },
+            )],
+        );
+        assert!(
+            !ops.is_empty(),
+            "deactivation of uploaded geometry must hide or remove its renderer instance"
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_collision_probe {
+    use super::*;
+    use voxel_core::meshers::{
+        BlockMeshOutput, MeshArraysPool, MeshBuildFeatures, MesherInput, MesherOutput, VoxelMesher,
+    };
+    struct Empty;
+    impl VoxelMesher for Empty {
+        fn build(&self, _: &mut MesherOutput, _: &MesherInput<'_>) {}
+    }
+    #[test]
+    fn review_collision_only_payload_must_reach_godot() {
+        let mut data = VoxelData::new();
+        data.set_bounds(voxel_core::math::Box3i::new(
+            Vector3i::splat(-128),
+            Vector3i::splat(256),
+        ));
+        data.set_streaming_enabled(false);
+        data.set_full_load_completed(true);
+        let mut core = VoxelTerrainCore::new_generator_only(
+            data,
+            MeshingDependency::new(Arc::new(Empty), None),
+        );
+        let viewer = ViewerUpdate {
+            id: 1,
+            world_position_voxels: Vector3i::zero(),
+            horizontal_view_distance_voxels: 16,
+            vertical_view_distance_voxels: 16,
+            demand: MeshDemand {
+                visuals: false,
+                collisions: true,
+            },
+        };
+        core.try_process(&[viewer]).unwrap();
+        let position = *core.mesh_blocks().keys().next().unwrap();
+        let key = MeshBlockKey {
+            location: MeshBlockLocation::new(position, 0),
+            revision: core.mesh_blocks()[&position].requested_revision.unwrap(),
+        };
+        let mut output = MesherOutput::default();
+        output.collision_surface.positions = vec![
+            voxel_core::math::Vector3f::new(0.0, 0.0, 0.0),
+            voxel_core::math::Vector3f::new(1.0, 0.0, 0.0),
+            voxel_core::math::Vector3f::new(0.0, 0.0, 1.0),
+        ];
+        output.collision_surface.indices = vec![0, 1, 2];
+        core.try_apply_mesh_output(BlockMeshOutput::new(
+            key,
+            MeshBuildFeatures {
+                visuals: false,
+                collisions: true,
+                variable_lod: false,
+            },
+            output,
+            Arc::new(MeshArraysPool::new()),
+            false,
+        ))
+        .unwrap();
+        let events: Vec<_> = core
+            .try_process(&[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    VoxelTerrainEvent::MeshBlockEntered(_) | VoxelTerrainEvent::MeshBlockUpdated(_)
+                )
+            })
+            .collect();
+        assert!(
+            events.iter().any(|e| match e {
+                VoxelTerrainEvent::MeshBlockEntered(u) | VoxelTerrainEvent::MeshBlockUpdated(u) =>
+                    u.collision_state() == PayloadState::NonEmpty,
+                _ => false,
+            }),
+            "test setup must carry a nonempty collision payload"
+        );
+        let ops = reduce_render_events(&mut RenderState::default(), events);
+        assert!(
+            !ops.is_empty(),
+            "nonempty collision-only payload was dropped by the renderer bridge"
+        );
+    }
+}
+
+#[cfg(test)]
+mod topology_and_transform_regressions {
+    use super::*;
+    use voxel_core::terrain::{FeatureTopologyGroup, RenderTopologyBatch, TopologyOperation};
+
+    fn group(
+        feature: CoverageFeature,
+        operation: TopologyOperation,
+        parent: MeshBlockLocation,
+        activate: Vec<MeshBlockLocation>,
+        deactivate: Vec<MeshBlockLocation>,
+    ) -> FeatureTopologyGroup {
+        FeatureTopologyGroup {
+            feature,
+            operation,
+            anchor: parent,
+            activate,
+            deactivate,
+        }
+    }
+
+    #[test]
+    fn split_join_switches_features_independently_without_reupload() {
+        let parent = MeshBlockLocation::new(Vector3i::zero(), 1);
+        let children: Vec<_> = (0..8)
+            .map(|i| MeshBlockLocation::new(Vector3i::new(i & 1, (i >> 1) & 1, (i >> 2) & 1), 0))
+            .collect();
+        let mut state = RenderState::default();
+        for location in std::iter::once(parent).chain(children.iter().copied()) {
+            state.accept(MeshBlockKey {
+                location,
+                revision: 1,
+            });
+        }
+        let mut send = |revision, groups| {
+            reduce_render_events(
+                &mut state,
+                vec![VoxelTerrainEvent::RenderTopologyChanged(
+                    RenderTopologyBatch {
+                        revision,
+                        groups,
+                        transition_masks: vec![],
+                    },
+                )],
+            )
+        };
+        send(
+            1,
+            vec![
+                group(
+                    CoverageFeature::Visual,
+                    TopologyOperation::RootActivate,
+                    parent,
+                    vec![parent],
+                    vec![],
+                ),
+                group(
+                    CoverageFeature::Collision,
+                    TopologyOperation::RootActivate,
+                    parent,
+                    vec![parent],
+                    vec![],
+                ),
+            ],
+        );
+        let split = send(
+            2,
+            vec![group(
+                CoverageFeature::Visual,
+                TopologyOperation::Split,
+                parent,
+                children.clone(),
+                vec![parent],
+            )],
+        );
+        assert_eq!(split.len(), 9);
+        assert!(split
+            .iter()
+            .all(|op| matches!(op, PendingRenderOp::SetActivity { .. })));
+        assert!(matches!(
+            split.first(),
+            Some(PendingRenderOp::SetActivity {
+                activity: RenderActivity {
+                    visuals: false,
+                    collisions: true
+                },
+                ..
+            })
+        ));
+        assert!(split.iter().skip(1).all(|op| matches!(
+            op,
+            PendingRenderOp::SetActivity {
+                activity: RenderActivity {
+                    visuals: true,
+                    collisions: false
+                },
+                ..
+            }
+        )));
+        let join = send(
+            3,
+            vec![group(
+                CoverageFeature::Visual,
+                TopologyOperation::Join,
+                parent,
+                vec![parent],
+                children.clone(),
+            )],
+        );
+        assert_eq!(join.len(), 9);
+        assert!(matches!(
+            join.last(),
+            Some(PendingRenderOp::SetActivity {
+                activity: RenderActivity {
+                    visuals: true,
+                    collisions: true
+                },
+                ..
+            })
+        ));
+        // A late split cannot reactivate the children after the join.
+        assert!(send(
+            2,
+            vec![group(
+                CoverageFeature::Visual,
+                TopologyOperation::Split,
+                parent,
+                children.clone(),
+                vec![parent]
+            )]
+        )
+        .is_empty());
+        assert!(state.activity[&MeshBlockRenderId::from_location(parent)].visuals);
+        for child in children {
+            assert!(!state.activity[&MeshBlockRenderId::from_location(child)].visuals);
+            assert_eq!(
+                state.revision(MeshBlockRenderId::from_location(child)),
+                Some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn activation_before_payload_is_kept_until_exit() {
+        let location = MeshBlockLocation::new(Vector3i::zero(), 0);
+        let id = MeshBlockRenderId::from_location(location);
+        let mut state = RenderState::default();
+        let ops = reduce_render_events(
+            &mut state,
+            vec![VoxelTerrainEvent::RenderTopologyChanged(
+                RenderTopologyBatch {
+                    revision: 1,
+                    groups: vec![group(
+                        CoverageFeature::Collision,
+                        TopologyOperation::RootActivate,
+                        location,
+                        vec![location],
+                        vec![],
+                    )],
+                    transition_masks: vec![],
+                },
+            )],
+        );
+        assert!(ops.is_empty());
+        assert_eq!(
+            state.activity[&id],
+            RenderActivity {
+                visuals: false,
+                collisions: true
+            }
+        );
+        state.accept(MeshBlockKey {
+            location,
+            revision: 1,
+        });
+        assert!(state.activity[&id].collisions);
+        reduce_render_events(
+            &mut state,
+            vec![VoxelTerrainEvent::MeshBlockExited(location)],
+        );
+        assert!(!state.activity.contains_key(&id));
+    }
+
+    #[test]
+    fn viewer_coordinates_and_extents_follow_terrain_transform() {
+        let transform = Transform3D {
+            basis: Basis::from_diagonal(2.0, 4.0, -2.0),
+            origin: Vector3::new(1000.0, 20.0, -500.0),
+        };
+        let local = Vector3::new(-3.5, 2.5, 4.5);
+        let (position, horizontal, vertical) =
+            viewer_in_terrain_space(transform, transform * local, 64, 32).unwrap();
+        assert_eq!(position, Vector3i::new(-4, 2, 4));
+        assert_eq!((horizontal, vertical), (32, 8));
+        let rotation = Transform3D {
+            basis: Basis::from_rows(
+                Vector3::new(0.0, -1.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+            ),
+            origin: Vector3::new(15.0, 20.0, 25.0),
+        };
+        let (position, h, v) = viewer_in_terrain_space(rotation, rotation * local, 64, 16).unwrap();
+        assert_eq!(position, Vector3i::new(-4, 2, 4));
+        assert_eq!((h, v), (64, 64));
+        assert!(viewer_in_terrain_space(
+            Transform3D {
+                basis: Basis::from_diagonal(0.0, 1.0, 1.0),
+                origin: Vector3::ZERO
+            },
+            Vector3::ZERO,
+            1,
+            1
+        )
+        .is_err());
     }
 }

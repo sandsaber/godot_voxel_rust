@@ -9,5 +9,8 @@ pub mod raycast;
 pub mod voxel_tool;
 pub mod voxel_tool_terrain;
 
-pub use ops::{box_blur, do_box, do_sphere, run_blocky_random_tick, EditMode, VoxelToolBuffer};
+pub use ops::{
+    blend_sdf, box_blur, do_box, do_hemisphere, do_smooth, do_sphere, hemisphere_sdf,
+    run_blocky_random_tick, EditMode, SdfBlendMode, VoxelToolBuffer,
+};
 pub use raycast::{voxel_raycast, VoxelRaycastHit, VoxelRaycastState};

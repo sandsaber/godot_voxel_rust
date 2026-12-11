@@ -24,16 +24,21 @@
 pub mod bake;
 pub mod baked_library;
 pub mod lod_skirts;
+pub mod mesh_geometry;
 pub mod mesher;
 pub mod shadow_occluders;
 
 pub use bake::bake_library;
 pub use baked_library::{
-    Aabb, BakedFluid, BakedLibrary, BakedModel, BakedModelMesh, DynamicBitset, FluidSurface,
-    ModelSurface, SideSurface, AIR_ID, FLUID_BOTTOM_HEIGHT, FLUID_TOP_HEIGHT, MAX_FLUIDS,
-    MAX_MATERIALS, MAX_MODELS, MAX_SURFACES, NULL_FLUID_INDEX,
+    full_cube_side_surface, solid_cube_model, Aabb, BakedFluid, BakedLibrary, BakedModel,
+    BakedModelMesh, DynamicBitset, FluidSurface, ModelSurface, SideSurface, AIR_ID,
+    FLUID_BOTTOM_HEIGHT, FLUID_TOP_HEIGHT, MAX_FLUIDS, MAX_MATERIALS, MAX_MODELS, MAX_SURFACES,
+    NULL_FLUID_INDEX,
 };
 pub use lod_skirts::append_skirts;
+pub use mesh_geometry::{
+    apply_ortho_rotation, bake_mesh_model, MeshGeometry, DEFAULT_SIDE_VERTEX_TOLERANCE,
+};
 pub use mesher::{generate_mesh, BlockyArrays};
 pub use shadow_occluders::{
     generate_occluders_geometry, generate_shadow_occluders, ShadowOccluderArrays,

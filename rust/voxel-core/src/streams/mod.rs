@@ -38,6 +38,7 @@ pub mod region;
 pub mod save_block_data_task;
 pub mod stream_cache;
 pub mod stream_memory;
+pub mod variant_wire;
 pub mod voxel_stream;
 
 pub use block_data_output::{BlockDataOutput, BlockDataOutputKind};
@@ -49,9 +50,7 @@ pub use load_block_data_task::{
 pub use persistence_task::{
     FlushTaskTerminal, PersistenceAcknowledgement, PersistenceIoPhase, SaveTaskTerminal,
 };
-pub use region::{
-    RegionFilesLayout, RegionFilesLayoutError, RegionFilesStream, DEFAULT_REGION_SIZE_PO2,
-};
+pub use region::RegionFilesStream;
 pub use save_block_data_task::SaveBlockDataTask;
 pub use stream_cache::BlockCache;
 pub use stream_memory::MemoryStream;

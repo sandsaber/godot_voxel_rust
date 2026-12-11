@@ -103,6 +103,12 @@ run_godot_check() {
 		echo "smoke check '$label' emitted a fatal Rust runtime diagnostic" >&2
 		return 1
 	fi
+	# A GDScript error aborts the function it is in: the assertions after it
+	# never run, so the scene would still report "0 failure(s)".
+	if grep -E -q '^SCRIPT ERROR:|Parse Error:' "$log_file"; then
+		echo "smoke check '$label' hit a GDScript error; later assertions were skipped" >&2
+		return 1
+	fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -125,37 +131,53 @@ EXT="so"; [[ "$(uname -s)" == "Darwin" ]] && EXT="dylib"
 SRC="$REPO_RUST/target/$PROFILE/libvoxel_gdext.$EXT"
 DST="$SCRIPT_DIR/libvoxel_gdext.$EXT"
 cp -f "$SRC" "$DST"
-echo ">> copied $SRC -> $DST"
+echo ">> copied $SRC -> $DST ($(wc -c < "$DST") bytes)"
+ls -l "$DST" "$SCRIPT_DIR/voxel_gdext.gdextension"
 
 echo
-echo ">> [1/6] API test (class registration + func surface)..."
+echo ">> [1/9] API test (class registration + func surface)..."
 run_godot_check "API" \
-	"$GODOT" --headless --path "$SCRIPT_DIR" --script api_test.gd
+	"$GODOT" --headless --path "$SCRIPT_DIR" --verbose api_test.tscn
 
 echo
-echo ">> [2/6] runtime paging test (terrain + generator + viewer, real frames)..."
+echo ">> [2/9] runtime paging test (terrain + generator + viewer, real frames)..."
 run_godot_check "runtime paging" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_scene.tscn
 
 echo
-echo ">> [3/6] smoke scene (VoxelTerrain node in a scene)..."
+echo ">> [3/9] smoke scene (VoxelTerrain node in a scene)..."
 run_godot_check "smoke scene" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" smoke_test.tscn
 
 echo
-echo ">> [4/6] runtime correctness (remesh + unload + safety + persistence)..."
+echo ">> [4/9] runtime correctness (remesh + unload + safety + persistence)..."
 run_godot_check "runtime correctness" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_correctness.tscn
 
 echo
-echo ">> [5/6] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
+echo ">> [5/9] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
 run_godot_check "variable lod 3" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" variable_lod_3.tscn
 
 echo
-echo ">> [6/6] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
+echo ">> [6/9] blocky library on terrain (type channel + baked cube)..."
+run_godot_check "blocky terrain" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" blocky_terrain.tscn
+
+echo
+echo ">> [7/9] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
 run_godot_check "voxel tools" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" voxel_tool.tscn
+
+echo
+echo ">> [8/9] instancer streaming on terrain (per-block spawn + unload)..."
+run_godot_check "instancer streaming" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_streaming.tscn
+
+echo
+echo ">> [9/9] mesher API (base paddings, transvoxel, cubes, blocky, palette)..."
+run_godot_check "mesher api" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" mesher_api.tscn
 
 echo
 echo ">> all smoke tests complete"

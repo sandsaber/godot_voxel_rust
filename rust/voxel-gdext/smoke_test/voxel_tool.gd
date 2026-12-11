@@ -483,7 +483,9 @@ func _exercise_terrain_tool(lod: bool) -> void:
 			int(tool.get_raycast_binary_search_iterations()) == 8
 			and refined != null
 			and is_finite(float(refined.distance))
-			and float(refined.distance) < 200.0,
+			# The ray starts 200 units up: the refined distance lands within
+			# two voxels of the surface voxel it was cast onto.
+			and absf((200.0 - float(refined.distance)) - float(probe.y)) <= 2.0,
 			"binary-search refinement stays on the ray"
 		)
 		_ok(

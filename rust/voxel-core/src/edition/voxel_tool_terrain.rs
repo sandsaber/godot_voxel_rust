@@ -13,7 +13,9 @@ use crate::meshers::blocky::BakedLibrary;
 use crate::storage::voxel_buffer::{
     channel_id_from_index, get_default_raw_value, raw_voxel_to_real, MAX_CHANNELS, SDF_FAR_OUTSIDE,
 };
-use crate::storage::{ChannelDepth, ChannelId, VoxelAreaEditor, VoxelBuffer, VoxelFormat};
+use crate::storage::{
+    ChannelDepth, ChannelId, MetadataValue, VoxelAreaEditor, VoxelBuffer, VoxelFormat,
+};
 use crate::terrain::{VoxelTerrainCore, VoxelTerrainDataView, VoxelTerrainRuntimeError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -233,12 +235,9 @@ impl<'a> VoxelTerrainToolAccess<'a> {
             let holds_values = |access: &Self| {
                 access.draft_index(block_pos).is_some()
                     || access.with_resident_block(block_pos, |voxels| {
-                        voxels.metadata().is_some_and(|metadata| {
-                            metadata
-                                .voxels
-                                .keys()
-                                .any(|position| inside.contains_point(*position))
-                        })
+                        voxels
+                            .voxel_metadata_entries()
+                            .any(|(position, _)| inside.contains_point(position))
                     }) == Some(true)
             };
             if !holds_values(self) {
@@ -266,18 +265,18 @@ impl<'a> VoxelTerrainToolAccess<'a> {
     /// `dst_origin` (`dst = src position + dst_origin`). Only blocks a value
     /// lands in get a copy.
     fn copy_values_from(&mut self, src: &VoxelBuffer, src_box: Box3i, dst_origin: Vector3i) {
-        let Some((block_size, values)) = self
-            .block_size()
-            .zip(src.metadata().map(|metadata| &metadata.voxels))
-        else {
+        let Some(block_size) = self.block_size() else {
             return;
         };
+        if !src.has_voxel_metadata() {
+            return;
+        }
         let mut landings: Vec<(Vector3i, Box3i)> = Vec::new();
-        for position in values.keys() {
-            if !src_box.contains_point(*position) {
+        for (position, _) in src.voxel_metadata_entries() {
+            if !src_box.contains_point(position) {
                 continue;
             }
-            let Some(dst) = add_checked(*position, dst_origin) else {
+            let Some(dst) = add_checked(position, dst_origin) else {
                 continue;
             };
             if !self.bounds.contains_point(dst) {
@@ -426,7 +425,7 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
         true
     }
 
-    fn get_voxel_metadata(&mut self, pos: Vector3i) -> Option<Vec<u8>> {
+    fn get_voxel_metadata(&mut self, pos: Vector3i) -> Option<MetadataValue> {
         if !self.bounds.contains_point(pos) {
             return None;
         }
@@ -434,18 +433,13 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
         // Reads see the writes of the operation in progress.
         if let Some(index) = self.draft_index_hinted(block_pos) {
             self.recent_draft = index;
-            return self.drafts[index]
-                .voxels
-                .get_voxel_metadata(local)
-                .map(<[u8]>::to_vec);
+            return self.drafts[index].voxels.voxel_metadata(local).cloned();
         }
-        self.with_resident_block(block_pos, |voxels| {
-            voxels.get_voxel_metadata(local).map(<[u8]>::to_vec)
-        })
-        .flatten()
+        self.with_resident_block(block_pos, |voxels| voxels.voxel_metadata(local).cloned())
+            .flatten()
     }
 
-    fn set_voxel_metadata(&mut self, pos: Vector3i, value: Option<Vec<u8>>) -> bool {
+    fn set_voxel_metadata(&mut self, pos: Vector3i, value: Option<MetadataValue>) -> bool {
         if !self.bounds.contains_point(pos) {
             return false;
         }
@@ -453,12 +447,12 @@ impl VoxelToolAccess for VoxelTerrainToolAccess<'_> {
         let Some(index) = self.writable_draft(block_pos) else {
             return false;
         };
-        let written = self.drafts[index].voxels.set_voxel_metadata(local, value);
-        if written {
-            self.drafts[index].metadata_dirty = true;
-            self.extend_pending_area(Box3i::new(pos, Vector3i::splat(1)));
-        }
-        written
+        self.drafts[index]
+            .voxels
+            .set_voxel_metadata(local, value.unwrap_or(MetadataValue::Nil));
+        self.drafts[index].metadata_dirty = true;
+        self.extend_pending_area(Box3i::new(pos, Vector3i::splat(1)));
+        true
     }
 
     fn erase_voxel_metadata_in_area(&mut self, area: &Box3i) {
@@ -1175,11 +1169,11 @@ mod tests {
         let mut with_metadata = VoxelBuffer::with_size(Vector3i::splat(block_size));
         core.data().format().configure_buffer(&mut with_metadata);
         with_metadata.fill(5, channel);
-        with_metadata.set_voxel_metadata(Vector3i::new(1, 2, 3), Some(vec![1]));
+        with_metadata.set_voxel_metadata(Vector3i::new(1, 2, 3), MetadataValue::Int(1));
         assert!(core.try_set_block_data(origin, &with_metadata).unwrap());
         assert_eq!(
             resident_metadata(&core, Vector3i::new(1, 2, 3)),
-            Some(vec![1])
+            Some(MetadataValue::Int(1))
         );
 
         // A block streaming never loaded is refused and storage is untouched.
@@ -1189,13 +1183,11 @@ mod tests {
         assert_eq!(storage_picture(&core, 6), picture);
     }
 
-    fn resident_metadata(core: &VoxelTerrainCore, position: Vector3i) -> Option<Vec<u8>> {
+    fn resident_metadata(core: &VoxelTerrainCore, position: Vector3i) -> Option<MetadataValue> {
         let shift = u32::from(core.data().block_size_po2());
         let (block_pos, local) = (position >> shift, position & ((1 << shift) - 1));
         core.data()
-            .with_resident_voxels(block_pos, 0, |voxels| {
-                voxels.get_voxel_metadata(local).map(<[u8]>::to_vec)
-            })
+            .with_resident_voxels(block_pos, 0, |voxels| voxels.voxel_metadata(local).cloned())
             .flatten()
     }
 
@@ -1211,12 +1203,21 @@ mod tests {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
             let mut ops = VoxelToolOps::new(&state, &mut access);
             assert_eq!(ops.get_voxel_metadata(position), None);
-            assert!(ops.set_voxel_metadata(unloaded, Some(vec![1])).is_err());
-            ops.set_voxel_metadata(position, Some(vec![7, 7])).unwrap();
+            assert!(ops
+                .set_voxel_metadata(unloaded, Some(MetadataValue::Int(1)))
+                .is_err());
+            ops.set_voxel_metadata(position, Some(MetadataValue::Bytes(vec![7, 7])))
+                .unwrap();
             // A read sees the write of the operation in progress.
-            assert_eq!(ops.get_voxel_metadata(position), Some(vec![7, 7]));
+            assert_eq!(
+                ops.get_voxel_metadata(position),
+                Some(MetadataValue::Bytes(vec![7, 7]))
+            );
         }
-        assert_eq!(resident_metadata(&core, position), Some(vec![7, 7]));
+        assert_eq!(
+            resident_metadata(&core, position),
+            Some(MetadataValue::Bytes(vec![7, 7]))
+        );
         // A metadata-only edit is an edit: the block must be saved again.
         assert!(core
             .data()
@@ -1225,10 +1226,13 @@ mod tests {
             .is_edited());
         {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
-            assert_eq!(access.get_voxel_metadata(position), Some(vec![7, 7]));
+            assert_eq!(
+                access.get_voxel_metadata(position),
+                Some(MetadataValue::Bytes(vec![7, 7]))
+            );
             assert_eq!(access.get_voxel_metadata(unloaded), None);
             // Removing is a write too.
-            assert!(access.set_voxel_metadata(position, Some(vec![8])));
+            assert!(access.set_voxel_metadata(position, Some(MetadataValue::Int(8))));
             assert!(access.set_voxel_metadata(position, None));
             assert_eq!(access.get_voxel_metadata(position), None);
             // Writes reach the storage when the operation publishes them.
@@ -1242,33 +1246,35 @@ mod tests {
         {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
             let mut ops = VoxelToolOps::new(&state, &mut access);
-            ops.set_voxel_metadata(position, Some(vec![3])).unwrap();
+            ops.set_voxel_metadata(position, Some(MetadataValue::Int(3)))
+                .unwrap();
             ops.copy(position, &mut clipboard, 0, true);
         }
         assert_eq!(
-            clipboard.get_voxel_metadata(Vector3i::zero()),
-            Some(&[3][..])
+            clipboard.voxel_metadata(Vector3i::zero()),
+            Some(&MetadataValue::Int(3))
         );
         // Without the flag the clipboard keeps its values.
-        clipboard.clear_voxel_metadata();
+        clipboard.clear_all_voxel_metadata();
         {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
             let mut ops = VoxelToolOps::new(&state, &mut access);
             ops.copy(position, &mut clipboard, 0, false);
         }
-        assert_eq!(clipboard.get_voxel_metadata(Vector3i::zero()), None);
+        assert_eq!(clipboard.voxel_metadata(Vector3i::zero()), None);
         {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
             let mut ops = VoxelToolOps::new(&state, &mut access);
             // The source has no value: the target's own is erased.
             let target = Vector3i::new(17, 18, 19);
-            ops.set_voxel_metadata(target, Some(vec![9])).unwrap();
+            ops.set_voxel_metadata(target, Some(MetadataValue::Int(9)))
+                .unwrap();
             ops.paste(target, &clipboard, 0);
         }
         // The pasted area had a value and the source has none: it is erased.
         assert_eq!(resident_metadata(&core, Vector3i::new(17, 18, 19)), None);
         let mut source = VoxelBuffer::with_size(Vector3i::splat(4));
-        source.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![5, 5]));
+        source.set_voxel_metadata(Vector3i::new(1, 1, 1), MetadataValue::Bytes(vec![5, 5]));
         let pasted = Vector3i::new(-9, 3, 12);
         {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
@@ -1277,7 +1283,7 @@ mod tests {
         }
         assert_eq!(
             resident_metadata(&core, pasted + Vector3i::splat(1)),
-            Some(vec![5, 5])
+            Some(MetadataValue::Bytes(vec![5, 5]))
         );
         assert_eq!(resident_metadata(&core, pasted), None);
     }
@@ -1292,9 +1298,11 @@ mod tests {
         {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
             let mut ops = VoxelToolOps::new(&state, &mut access);
-            ops.set_voxel_metadata(kept, Some(vec![1])).unwrap();
+            ops.set_voxel_metadata(kept, Some(MetadataValue::Int(1)))
+                .unwrap();
             for position in removed {
-                ops.set_voxel_metadata(position, Some(vec![2])).unwrap();
+                ops.set_voxel_metadata(position, Some(MetadataValue::Int(2)))
+                    .unwrap();
             }
         }
         {
@@ -1312,7 +1320,7 @@ mod tests {
         for position in removed {
             assert_eq!(resident_metadata(&core, position), None);
         }
-        assert_eq!(resident_metadata(&core, kept), Some(vec![1]));
+        assert_eq!(resident_metadata(&core, kept), Some(MetadataValue::Int(1)));
         // A block without values in the area keeps its values elsewhere.
         {
             let mut access = VoxelTerrainToolAccess::new(&mut core);
@@ -1323,7 +1331,7 @@ mod tests {
             access.post_edit(&Box3i::new(Vector3i::splat(-16), Vector3i::splat(4)));
             assert_eq!(access.take_edit_error(), None);
         }
-        assert_eq!(resident_metadata(&core, kept), Some(vec![1]));
+        assert_eq!(resident_metadata(&core, kept), Some(MetadataValue::Int(1)));
     }
 
     #[test]

@@ -44,6 +44,42 @@ pub const SDF_FAR_OUTSIDE: f32 = 100.0;
 /// Matches `constants::SDF_FAR_INSIDE`.
 pub const SDF_FAR_INSIDE: f32 = -100.0;
 
+/// Opaque metadata attached to one voxel or to the whole [`VoxelBuffer`].
+/// The variants mirror the payload types the binding accepts: `Nil` is "no
+/// value" (setting it clears an entry), `Int` is a full `i64`, `Float` an
+/// `f64`, `Text` UTF-8, `Bytes` arbitrary binary. Entries live with the
+/// buffer: one buffer-wide value plus a sparse map keyed by local voxel
+/// position; both survive copy/paste/edit transactions and persist through
+/// the v4 block serializer. C++ saves carrying Godot `Variant` payloads
+/// (Dictionary/Object) cannot be represented until the wide codec lands.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum MetadataValue {
+    /// Empty / cleared entry. Matches a Godot `nil` Variant.
+    #[default]
+    Nil,
+    /// Signed integer payload.
+    Int(i64),
+    /// Floating-point payload.
+    Float(f64),
+    /// UTF-8 text payload.
+    Text(String),
+    /// Opaque byte payload.
+    Bytes(Vec<u8>),
+    /// Wide Godot Variant payload (C++ `VoxelMetadataVariant`, custom tag
+    /// 32): dictionaries, arrays, vectors, colors, packed arrays. Encoded
+    /// in Godot's Variant wire format — see
+    /// [`crate::streams::variant_wire`].
+    Variant(crate::streams::variant_wire::VariantWireValue),
+}
+
+impl MetadataValue {
+    /// True when this value is the empty sentinel.
+    #[inline]
+    pub fn is_nil(&self) -> bool {
+        matches!(self, Self::Nil)
+    }
+}
+
 /// Matches `mixel4::encode_indices_to_packed_u16(0, 1, 2, 3)`.
 pub const MIXEL4_DEFAULT_INDICES: u64 = 0x3210;
 /// Matches `mixel4::encode_weights_to_packed_u16_lossy(255, 0, 0, 0)`.
@@ -399,32 +435,16 @@ impl Channel {
 /// Owned storage. Channels start in `Compression::Uniform` and allocate on first
 /// write. When the `pool` allocator is chosen, fresh allocations route through
 /// the shared [`VoxelMemoryPool`] (if one is attached).
-///
-/// A buffer can also carry [`VoxelMetadata`]: one value for the whole buffer
-/// and a sparse set of per-voxel values.
 pub struct VoxelBuffer {
     size: Vector3i,
     channels: [Channel; MAX_CHANNELS],
     allocator: Allocator,
     /// Optional pool used when `allocator == Pool`.
     pool: Option<Arc<VoxelMemoryPool>>,
-    /// Allocated on first write, so buffers without metadata stay as small
-    /// as before.
-    metadata: Option<Box<VoxelMetadata>>,
-}
-
-/// User data attached to a [`VoxelBuffer`]: one value for the whole block and
-/// a sparse map of per-voxel values, expected to hold few items.
-///
-/// Values are opaque byte blobs. The engine-agnostic core never interprets
-/// them; a host engine encodes its own value types (for Godot, Variants).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct VoxelMetadata {
-    /// Value describing the whole buffer, or `None`.
-    pub block: Option<Box<[u8]>>,
-    /// Voxel position (relative to the buffer origin) to value. Absent
-    /// positions carry none.
-    pub voxels: HashMap<Vector3i, Box<[u8]>>,
+    /// Opaque metadata attached to the whole buffer (C++ block metadata).
+    block_metadata: MetadataValue,
+    /// Sparse per-voxel metadata keyed by local buffer coordinates.
+    voxel_metadata: HashMap<Vector3i, MetadataValue>,
 }
 
 impl std::fmt::Debug for VoxelBuffer {
@@ -446,7 +466,8 @@ impl VoxelBuffer {
             channels: std::array::from_fn(default_channel_for_index),
             allocator,
             pool: None,
-            metadata: None,
+            block_metadata: MetadataValue::Nil,
+            voxel_metadata: HashMap::new(),
         }
     }
 
@@ -470,7 +491,6 @@ impl VoxelBuffer {
     /// `new_format` is null: channel depths are preserved unless a caller
     /// explicitly applies a [`VoxelFormat`](crate::storage::VoxelFormat).
     pub fn create(&mut self, size: Vector3i) {
-        self.metadata = None;
         debug_assert!(size.x >= 0 && size.y >= 0 && size.z >= 0);
         debug_assert!(
             (size.x as u32) <= MAX_SIZE
@@ -483,6 +503,8 @@ impl VoxelBuffer {
             ch.compression = Compression::Uniform;
             ch.defval = get_default_raw_value(channel_id_from_index(i).unwrap(), ch.depth);
         }
+        self.block_metadata = MetadataValue::Nil;
+        self.voxel_metadata.clear();
     }
 
     /// Size in voxels.
@@ -577,185 +599,6 @@ impl VoxelBuffer {
     pub fn set_voxel_f(&mut self, value: f32, x: i32, y: i32, z: i32, channel_index: usize) {
         let depth = self.channels[channel_index].depth;
         self.set_voxel(real_to_raw_voxel(value, depth), x, y, z, channel_index);
-    }
-
-    // -----------------------------------------------------------------
-    // Metadata
-    // -----------------------------------------------------------------
-
-    /// Metadata attached to this buffer, or `None` while it carries none.
-    pub fn metadata(&self) -> Option<&VoxelMetadata> {
-        self.metadata.as_deref()
-    }
-
-    /// Value describing the whole buffer, or `None`.
-    pub fn block_metadata(&self) -> Option<&[u8]> {
-        self.metadata.as_deref().and_then(|m| m.block.as_deref())
-    }
-
-    /// Set the value describing the whole buffer; `None` removes it.
-    pub fn set_block_metadata(&mut self, value: Option<Vec<u8>>) {
-        match value {
-            Some(bytes) => {
-                let metadata = Self::metadata_mut(&mut self.metadata);
-                metadata.block = Some(bytes.into_boxed_slice());
-            }
-            None => {
-                if let Some(metadata) = &mut self.metadata {
-                    metadata.block = None;
-                    self.drop_metadata_if_empty();
-                }
-            }
-        }
-    }
-
-    fn metadata_mut(slot: &mut Option<Box<VoxelMetadata>>) -> &mut VoxelMetadata {
-        slot.get_or_insert_with(|| Box::new(VoxelMetadata::default()))
-    }
-
-    fn drop_metadata_if_empty(&mut self) {
-        if self
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.block.is_none() && metadata.voxels.is_empty())
-        {
-            self.metadata = None;
-        }
-    }
-
-    /// Value attached to the voxel at `pos`, or `None` when it carries none
-    /// or lies outside the buffer.
-    pub fn get_voxel_metadata(&self, pos: Vector3i) -> Option<&[u8]> {
-        let metadata = self.metadata.as_deref()?;
-        if !self.contains_position(pos) {
-            return None;
-        }
-        metadata.voxels.get(&pos).map(|bytes| bytes.as_ref())
-    }
-
-    /// Attach `value` to the voxel at `pos`, or remove it when `value` is
-    /// `None`. Returns `false` when `pos` lies outside the buffer, in which
-    /// case nothing changes.
-    pub fn set_voxel_metadata(&mut self, pos: Vector3i, value: Option<Vec<u8>>) -> bool {
-        if !self.contains_position(pos) {
-            return false;
-        }
-        match value {
-            Some(bytes) => {
-                let metadata = Self::metadata_mut(&mut self.metadata);
-                metadata.voxels.insert(pos, bytes.into_boxed_slice());
-            }
-            None => {
-                self.erase_voxel_metadata(pos);
-            }
-        }
-        true
-    }
-
-    /// Remove the value attached to the voxel at `pos`. Returns whether there
-    /// was one.
-    pub fn erase_voxel_metadata(&mut self, pos: Vector3i) -> bool {
-        let removed = self
-            .metadata
-            .as_mut()
-            .is_some_and(|metadata| metadata.voxels.remove(&pos).is_some());
-        self.drop_metadata_if_empty();
-        removed
-    }
-
-    /// Remove every per-voxel value. The block value is kept.
-    pub fn clear_voxel_metadata(&mut self) {
-        if let Some(metadata) = &mut self.metadata {
-            metadata.voxels.clear();
-        }
-        self.drop_metadata_if_empty();
-    }
-
-    /// Remove the per-voxel values whose position lies inside `area`.
-    pub fn clear_voxel_metadata_in_area(&mut self, area: &Box3i) {
-        if let Some(metadata) = &mut self.metadata {
-            metadata
-                .voxels
-                .retain(|position, _| !area.contains_point(*position));
-        }
-        self.drop_metadata_if_empty();
-    }
-
-    /// Remove the per-voxel values for which `predicate` returns `true`.
-    pub fn erase_voxel_metadata_if(&mut self, mut predicate: impl FnMut(Vector3i, &[u8]) -> bool) {
-        if let Some(metadata) = &mut self.metadata {
-            metadata
-                .voxels
-                .retain(|position, bytes| !predicate(*position, bytes));
-        }
-        self.drop_metadata_if_empty();
-    }
-
-    /// Positions carrying a per-voxel value, in sorted order.
-    pub fn voxel_metadata_positions(&self) -> Vec<Vector3i> {
-        let mut positions: Vec<Vector3i> = self
-            .metadata
-            .iter()
-            .flat_map(|metadata| metadata.voxels.keys().copied())
-            .collect();
-        positions.sort_by_key(|position| (position.x, position.y, position.z));
-        positions
-    }
-
-    /// Make this buffer's metadata a copy of `src`'s, replacing its own:
-    /// the whole-buffer value and every per-voxel value alike.
-    pub fn clone_metadata_from(&mut self, src: &VoxelBuffer) {
-        self.metadata = src.metadata.clone();
-    }
-
-    /// Adopt every per-voxel value and the block value of `src`, overwriting
-    /// this buffer's own at the same positions.
-    pub fn copy_voxel_metadata_from(&mut self, src: &VoxelBuffer) {
-        let Some(source) = &src.metadata else {
-            return;
-        };
-        let metadata = Self::metadata_mut(&mut self.metadata);
-        metadata.block = source.block.clone();
-        for (position, bytes) in &source.voxels {
-            metadata.voxels.insert(*position, bytes.clone());
-        }
-    }
-
-    /// Adopt the per-voxel values of `src` that lie inside `src_box`, moved
-    /// by `dst_origin` (`dst = src position + dst_origin`). Positions that
-    /// land outside this buffer are dropped.
-    pub fn copy_voxel_metadata_in_area(
-        &mut self,
-        src: &VoxelBuffer,
-        src_box: Box3i,
-        dst_origin: Vector3i,
-    ) {
-        let Some(source) = &src.metadata else {
-            return;
-        };
-        let size = self.size;
-        let metadata = Self::metadata_mut(&mut self.metadata);
-        for (position, bytes) in &source.voxels {
-            if !src_box.contains_point(*position) {
-                continue;
-            }
-            let dst = *position + dst_origin;
-            if dst.x >= 0
-                && dst.y >= 0
-                && dst.z >= 0
-                && dst.x < size.x
-                && dst.y < size.y
-                && dst.z < size.z
-            {
-                metadata.voxels.insert(dst, bytes.clone());
-            }
-        }
-        self.drop_metadata_if_empty();
-    }
-
-    fn contains_position(&self, pos: Vector3i) -> bool {
-        let size = self.size;
-        pos.x >= 0 && pos.y >= 0 && pos.z >= 0 && pos.x < size.x && pos.y < size.y && pos.z < size.z
     }
 
     /// Fill an entire channel with a raw value. Matches `fill`.
@@ -1144,20 +987,18 @@ impl VoxelBuffer {
         for channel in 0..MAX_CHANNELS {
             self.mirror(channel, axis);
         }
-        if let Some(metadata) = &mut self.metadata {
-            let size = self.size;
-            metadata.voxels = std::mem::take(&mut metadata.voxels)
-                .into_iter()
-                .map(|(mut position, bytes)| {
-                    match axis {
-                        0 => position.x = size.x - 1 - position.x,
-                        1 => position.y = size.y - 1 - position.y,
-                        _ => position.z = size.z - 1 - position.z,
-                    }
-                    (position, bytes)
-                })
-                .collect();
-        }
+        let size = self.size;
+        self.voxel_metadata = std::mem::take(&mut self.voxel_metadata)
+            .into_iter()
+            .map(|(mut position, value)| {
+                match axis {
+                    0 => position.x = size.x - 1 - position.x,
+                    1 => position.y = size.y - 1 - position.y,
+                    _ => position.z = size.z - 1 - position.z,
+                }
+                (position, value)
+            })
+            .collect();
     }
 
     /// Rotate the whole buffer by `turns` quarter turns around `axis` (0=X,
@@ -1247,12 +1088,10 @@ impl VoxelBuffer {
                 Channel::size_in_bytes_for_volume(new_size, channel.depth) as u32;
         }
         self.size = new_size;
-        if let Some(metadata) = &mut self.metadata {
-            metadata.voxels = std::mem::take(&mut metadata.voxels)
-                .into_iter()
-                .map(|(position, bytes)| (map(position), bytes))
-                .collect();
-        }
+        self.voxel_metadata = std::mem::take(&mut self.voxel_metadata)
+            .into_iter()
+            .map(|(position, value)| (map(position), value))
+            .collect();
     }
 
     /// Buffer-level op: add another buffer's values to this one (per-channel).
@@ -1505,6 +1344,7 @@ impl VoxelBuffer {
                 }
             }
         }
+        self.copy_voxel_metadata_from(src, src_min, dst_min);
     }
 
     /// Raw bytes of a channel (decompressed). Matches `get_channel_as_bytes`.
@@ -1540,6 +1380,39 @@ impl VoxelBuffer {
         self.channels[channel_index].defval
     }
 
+    /// Zero-copy typed view of a channel's backing store, when the channel is
+    /// materialized (`Compression::None`) and `T` matches the channel's bit
+    /// depth. Mirrors C++ `get_channel_as_bytes_read_only` +
+    /// `Span::reinterpret_cast_to<T>()`.
+    ///
+    /// Returns `None` (so the caller can fall back to a slower per-voxel path)
+    /// when the channel is uniform (no backing array) or the depth does not
+    /// match `size_of::<T>()`. Since D7 the backing store is a typed
+    /// [`ChannelData`] variant, so alignment is guaranteed by the `Vec` itself
+    /// and `bytemuck` is only a checked bit-pattern cast.
+    #[inline]
+    pub fn channel_typed_slice<T: bytemuck::Pod>(&self, channel_index: usize) -> Option<&[T]> {
+        let ch = &self.channels[channel_index];
+        if ch.compression != Compression::None {
+            return None;
+        }
+        match &ch.data {
+            ChannelData::U8(v) if std::mem::size_of::<T>() == 1 => bytemuck::try_cast_slice(v).ok(),
+            ChannelData::U16(v) if std::mem::size_of::<T>() == 2 => {
+                bytemuck::try_cast_slice(v).ok()
+            }
+            ChannelData::U32(v) if std::mem::size_of::<T>() == 4 => {
+                bytemuck::try_cast_slice(v).ok()
+            }
+            ChannelData::U64(v) if std::mem::size_of::<T>() == 8 => {
+                bytemuck::try_cast_slice(v).ok()
+            }
+            // Uniform channel (empty backing array) or depth mismatch: no
+            // typed view for this `T`.
+            _ => None,
+        }
+    }
+
     /// Copy an entire channel from `other`. Matches `copy_channel_from`.
     pub fn copy_channel_from(&mut self, other: &VoxelBuffer, channel_index: usize) {
         assert_eq!(
@@ -1570,15 +1443,15 @@ impl VoxelBuffer {
         dst.compression = Compression::Uniform;
     }
 
-    /// Copy all voxel data and channel depths into `dst`. Metadata is not part
-    /// of the Rust storage port yet, so this matches the voxel-data half of C++
-    /// `copy_to`.
+    /// Copy all voxel data, channel depths, and in-memory metadata into `dst`.
     pub fn copy_to(&self, dst: &mut VoxelBuffer) {
         dst.create(self.size);
         for ci in 0..MAX_CHANNELS {
             dst.set_channel_depth(ci, self.channels[ci].depth);
         }
         dst.copy_channels_from(self);
+        dst.block_metadata = self.block_metadata.clone();
+        dst.voxel_metadata.clone_from(&self.voxel_metadata);
     }
 
     pub fn copy_to_owned(&self) -> VoxelBuffer {
@@ -1587,7 +1460,6 @@ impl VoxelBuffer {
             dst = dst.with_pool(pool.clone());
         }
         self.copy_to(&mut dst);
-        dst.metadata = self.metadata.clone();
         dst
     }
 
@@ -1608,35 +1480,9 @@ impl VoxelBuffer {
             target.compression = source.compression;
             target.size_in_bytes = source.size_in_bytes;
         }
-        dst.metadata = self.try_clone_metadata()?;
+        dst.block_metadata = self.block_metadata.clone();
+        dst.voxel_metadata.clone_from(&self.voxel_metadata);
         Ok(dst)
-    }
-
-    /// Fallible deep copy of the metadata, so transactional copies keep it.
-    fn try_clone_metadata(
-        &self,
-    ) -> Result<Option<Box<VoxelMetadata>>, std::collections::TryReserveError> {
-        let Some(source) = &self.metadata else {
-            return Ok(None);
-        };
-        let block = match &source.block {
-            Some(bytes) => {
-                let mut copy = Vec::new();
-                copy.try_reserve_exact(bytes.len())?;
-                copy.extend_from_slice(bytes);
-                Some(copy.into_boxed_slice())
-            }
-            None => None,
-        };
-        let mut voxels: HashMap<Vector3i, Box<[u8]>> = HashMap::new();
-        voxels.try_reserve(source.voxels.len())?;
-        for (position, bytes) in &source.voxels {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(bytes.len())?;
-            copy.extend_from_slice(bytes);
-            voxels.insert(*position, copy.into_boxed_slice());
-        }
-        Ok(Some(Box::new(VoxelMetadata { block, voxels })))
     }
 
     /// Copy a rectangular area of one channel from `other`. Matches the C++
@@ -1761,6 +1607,133 @@ impl VoxelBuffer {
         }
     }
 
+    /// Replace the buffer-wide (block) metadata entry.
+    pub fn set_block_metadata(&mut self, metadata: MetadataValue) {
+        self.block_metadata = metadata;
+    }
+
+    /// Buffer-wide metadata. `Nil` when none is set.
+    pub fn block_metadata(&self) -> &MetadataValue {
+        &self.block_metadata
+    }
+
+    /// Set or clear metadata for one local voxel. `Nil` removes the entry.
+    pub fn set_voxel_metadata(&mut self, position: Vector3i, metadata: MetadataValue) {
+        if metadata.is_nil() {
+            self.voxel_metadata.remove(&position);
+            return;
+        }
+        self.voxel_metadata.insert(position, metadata);
+    }
+
+    /// Metadata for one local voxel, if any.
+    pub fn voxel_metadata(&self, position: Vector3i) -> Option<&MetadataValue> {
+        self.voxel_metadata.get(&position)
+    }
+
+    /// Remove metadata for one local voxel.
+    pub fn clear_voxel_metadata(&mut self, position: Vector3i) {
+        self.voxel_metadata.remove(&position);
+    }
+
+    /// Drop every per-voxel metadata entry. Block metadata is left untouched.
+    pub fn clear_all_voxel_metadata(&mut self) {
+        self.voxel_metadata.clear();
+    }
+
+    /// Iterate over every per-voxel metadata entry.
+    pub fn voxel_metadata_entries(&self) -> impl Iterator<Item = (Vector3i, &MetadataValue)> {
+        self.voxel_metadata
+            .iter()
+            .map(|(position, value)| (*position, value))
+    }
+
+    /// True when at least one voxel carries metadata.
+    pub fn has_voxel_metadata(&self) -> bool {
+        !self.voxel_metadata.is_empty()
+    }
+
+    /// Visit every per-voxel metadata entry.
+    pub fn for_each_voxel_metadata(&self, mut f: impl FnMut(Vector3i, &MetadataValue)) {
+        for (position, value) in &self.voxel_metadata {
+            f(*position, value);
+        }
+    }
+
+    /// Visit metadata whose local position is in `[min, max)` (max exclusive).
+    pub fn for_each_voxel_metadata_in_area(
+        &self,
+        min: Vector3i,
+        max: Vector3i,
+        mut f: impl FnMut(Vector3i, &MetadataValue),
+    ) {
+        let (lo, hi) = sorted_half_open_box(min, max);
+        for (position, value) in &self.voxel_metadata {
+            if point_in_half_open_box(*position, lo, hi) {
+                f(*position, value);
+            }
+        }
+    }
+
+    /// Next metadata position in `[min, max)` strictly after `start` in ZXY
+    /// order. Used by the GDScript iterator helper.
+    pub fn next_voxel_metadata_pos_in_area(
+        &self,
+        min: Vector3i,
+        max: Vector3i,
+        start: Vector3i,
+    ) -> Option<Vector3i> {
+        let (lo, hi) = sorted_half_open_box(min, max);
+        let mut best: Option<Vector3i> = None;
+        for position in self.voxel_metadata.keys().copied() {
+            if !point_in_half_open_box(position, lo, hi) {
+                continue;
+            }
+            if !metadata_pos_after(position, start) {
+                continue;
+            }
+            if best.is_none_or(|current| metadata_pos_after(current, position)) {
+                best = Some(position);
+            }
+        }
+        best
+    }
+
+    /// Copy overlapping per-voxel metadata from `src` using the same
+    /// `src_min`/`dst_min` convention as [`paste`](Self::paste).
+    pub fn copy_voxel_metadata_from(
+        &mut self,
+        src: &VoxelBuffer,
+        src_min: Vector3i,
+        dst_min: Vector3i,
+    ) {
+        if src.voxel_metadata.is_empty() {
+            return;
+        }
+        let src_size = src.size;
+        let dst_size = self.size;
+        for (src_pos, value) in &src.voxel_metadata {
+            if src_pos.x < src_min.x || src_pos.y < src_min.y || src_pos.z < src_min.z {
+                continue;
+            }
+            if src_pos.x >= src_size.x || src_pos.y >= src_size.y || src_pos.z >= src_size.z {
+                continue;
+            }
+            let dst_pos = Vector3i::new(
+                dst_min.x + (src_pos.x - src_min.x),
+                dst_min.y + (src_pos.y - src_min.y),
+                dst_min.z + (src_pos.z - src_min.z),
+            );
+            if dst_pos.x < 0 || dst_pos.y < 0 || dst_pos.z < 0 {
+                continue;
+            }
+            if dst_pos.x >= dst_size.x || dst_pos.y >= dst_size.y || dst_pos.z >= dst_size.z {
+                continue;
+            }
+            self.voxel_metadata.insert(dst_pos, value.clone());
+        }
+    }
+
     /// Copy channel `channel_index` of `other` (same size) into this buffer,
     /// which keeps its own depth for that channel. Signed distance values keep
     /// their meaning across depths; other channels keep their raw value,
@@ -1799,6 +1772,46 @@ impl VoxelBuffer {
             }
         }
         true
+    }
+    /// Make this buffer's metadata a copy of `src`'s, replacing its own:
+    /// the whole-buffer value and every per-voxel value alike.
+    pub fn clone_metadata_from(&mut self, src: &VoxelBuffer) {
+        self.block_metadata.clone_from(&src.block_metadata);
+        self.voxel_metadata.clone_from(&src.voxel_metadata);
+    }
+
+    /// Remove the per-voxel values whose position lies inside `area`. The
+    /// whole-buffer value is kept.
+    pub fn clear_voxel_metadata_in_area(&mut self, area: &Box3i) {
+        self.voxel_metadata
+            .retain(|position, _| !area.contains_point(*position));
+    }
+
+    /// Adopt the per-voxel values of `src` that lie inside `src_box`, moved
+    /// by `dst_origin` (`dst = src position + dst_origin`). Positions that
+    /// land outside this buffer are dropped.
+    pub fn copy_voxel_metadata_in_area(
+        &mut self,
+        src: &VoxelBuffer,
+        src_box: Box3i,
+        dst_origin: Vector3i,
+    ) {
+        let size = self.size;
+        for (position, value) in &src.voxel_metadata {
+            if !src_box.contains_point(*position) {
+                continue;
+            }
+            let dst = *position + dst_origin;
+            if dst.x >= 0
+                && dst.y >= 0
+                && dst.z >= 0
+                && dst.x < size.x
+                && dst.y < size.y
+                && dst.z < size.z
+            {
+                self.voxel_metadata.insert(dst, value.clone());
+            }
+        }
     }
 
     // ---- internal helpers ----
@@ -1859,6 +1872,32 @@ fn clipped_area(size: Vector3i, min: Vector3i, max: Vector3i) -> Option<(Vector3
         return None;
     }
     Some((lo, hi))
+}
+
+fn sorted_half_open_box(min: Vector3i, max: Vector3i) -> (Vector3i, Vector3i) {
+    // An inverted [min, max) interval is empty, not normalized: sorting the
+    // ends would silently turn a caller error into a valid non-empty box.
+    // The returned (lo, lo) pair matches nothing (half-open test is strict).
+    if min.x > max.x || min.y > max.y || min.z > max.z {
+        return (Vector3i::zero(), Vector3i::zero());
+    }
+    let mut lo = min;
+    let mut hi = max;
+    Vector3i::sort_min_max(&mut lo, &mut hi);
+    (lo, hi)
+}
+
+fn point_in_half_open_box(position: Vector3i, lo: Vector3i, hi: Vector3i) -> bool {
+    position.x >= lo.x
+        && position.y >= lo.y
+        && position.z >= lo.z
+        && position.x < hi.x
+        && position.y < hi.y
+        && position.z < hi.z
+}
+
+fn metadata_pos_after(position: Vector3i, start: Vector3i) -> bool {
+    (position.z, position.x, position.y) > (start.z, start.x, start.y)
 }
 
 #[inline]
@@ -2189,6 +2228,40 @@ mod tests {
     }
 
     #[test]
+    fn channel_typed_slice_returns_matching_slice_when_materialized() {
+        // 16-bit SDF channel, 2x2x2 = 8 voxels → 16 bytes backing store.
+        let mut vb = VoxelBuffer::with_size(Vector3i::new(2, 2, 2));
+        vb.set_voxel_f(1.0, 0, 0, 0, ChannelId::Sdf.index());
+        vb.set_voxel_f(-1.0, 1, 1, 1, ChannelId::Sdf.index());
+        // Materialized (non-uniform) after the writes.
+        assert_eq!(
+            vb.channel_compression(ChannelId::Sdf.index()),
+            Compression::None
+        );
+        let slice: &[i16] = vb
+            .channel_typed_slice::<i16>(ChannelId::Sdf.index())
+            .expect("materialized 16-bit channel must cast");
+        assert_eq!(slice.len(), 8);
+        // Index 0 raw value decodes to ~1.0 via clamp snorm × scale_inv.
+        let back0 = crate::storage::funcs::s16_to_snorm(slice[0]) * QUANTIZED_SDF_16_BITS_SCALE_INV;
+        assert!((back0 - 1.0).abs() < 0.02, "got {back0}");
+    }
+
+    #[test]
+    fn channel_typed_slice_none_for_uniform_or_wrong_depth() {
+        let mut vb = VoxelBuffer::with_size(Vector3i::new(2, 2, 2));
+        // Uniform by default → no typed slice.
+        assert!(vb
+            .channel_typed_slice::<i16>(ChannelId::Sdf.index())
+            .is_none());
+        // Materialize, but ask for the wrong depth.
+        vb.set_voxel_f(1.0, 0, 0, 0, ChannelId::Sdf.index());
+        assert!(vb
+            .channel_typed_slice::<f32>(ChannelId::Sdf.index())
+            .is_none());
+    }
+
+    #[test]
     fn fill_makes_uniform() {
         let mut vb = VoxelBuffer::with_size(Vector3i::new(4, 4, 4));
         vb.set_voxel(1, 0, 0, 0, ChannelId::Type.index()); // decompress
@@ -2212,222 +2285,6 @@ mod tests {
         );
         assert_eq!(vb.get_voxel(1, 1, 1, ChannelId::Type.index()), 9);
         assert_eq!(vb.get_voxel(0, 0, 0, ChannelId::Type.index()), 0);
-    }
-
-    #[test]
-    fn whole_buffer_rotations_handle_non_cubic_sizes() {
-        let channel = ChannelId::Type.index();
-        // 1 x 2 x 4: x in 0..1, y in 0..2, z in 0..4.
-        let mut buffer = VoxelBuffer::with_size(Vector3i::new(1, 2, 4));
-        buffer.set_channel_depth(channel, ChannelDepth::Bit16);
-        for z in 0..4 {
-            for y in 0..2 {
-                // Encode (y, z) so a misplaced voxel is detectable.
-                buffer.set_voxel(u64::from((y * 16 + z) as u16), 0, y, z, channel);
-            }
-        }
-        assert!(buffer.set_voxel_metadata(Vector3i::new(0, 0, 3), Some(vec![1])));
-        buffer.mirror_all(2);
-        assert_eq!(
-            buffer.get_voxel(0, 0, 0, channel),
-            3,
-            "mirror maps z to 3 - z"
-        );
-        assert_eq!(
-            buffer.get_voxel_metadata(Vector3i::new(0, 0, 0)),
-            Some(&[1][..])
-        );
-
-        buffer.rotate_90_all(1, 1);
-        // Rotating about Y swaps the X and Z extents.
-        assert_eq!(buffer.size(), Vector3i::new(4, 2, 1));
-        // The voxel now at the corner came from (z = 3 after the mirror).
-        assert_eq!(buffer.get_voxel(0, 1, 0, channel), 16);
-        // Three more turns complete the cycle.
-        let once = buffer.copy_to_owned();
-        buffer.rotate_90_all(1, 3);
-        assert_eq!(buffer.size(), Vector3i::new(1, 2, 4));
-        buffer.rotate_90_all(1, 1);
-        assert_eq!(buffer.size(), once.size());
-        for z in 0..once.size().z {
-            for y in 0..once.size().y {
-                for x in 0..once.size().x {
-                    assert_eq!(
-                        buffer.get_voxel(x, y, z, channel),
-                        once.get_voxel(x, y, z, channel)
-                    );
-                }
-            }
-        }
-        buffer.rotate_90_all(1, 4);
-        assert_eq!(buffer.size(), once.size());
-        // An empty buffer is never indexed.
-        let mut empty = VoxelBuffer::with_size(Vector3i::new(0, 2, 2));
-        empty.rotate_90_all(0, 1);
-        assert_eq!(empty.size(), Vector3i::new(0, 2, 2));
-    }
-
-    #[test]
-    fn float_ops_multiply_and_select() {
-        let channel = ChannelId::Sdf.index();
-        let make = |value: f32| {
-            let mut buffer = VoxelBuffer::with_size(Vector3i::splat(2));
-            buffer.set_channel_depth(channel, ChannelDepth::Bit32);
-            buffer.clear_channel_f(channel, value);
-            buffer
-        };
-        let mut product = make(3.0);
-        product.op_mul_buffer_f(&make(2.0), channel);
-        assert_eq!(product.get_voxel_f(0, 0, 0, channel), 6.0);
-        product.op_mul_value_f(0.5, channel);
-        assert_eq!(product.get_voxel_f(1, 1, 1, channel), 3.0);
-        // A uniform channel stays uniform.
-        assert_eq!(product.channel_compression(channel), Compression::Uniform);
-
-        let mut selected = VoxelBuffer::with_size(Vector3i::splat(2));
-        selected.set_channel_depth(ChannelId::Type.index(), ChannelDepth::Bit16);
-        let mut src = make(0.0);
-        src.set_voxel_f(-1.0, 0, 0, 0, channel);
-        selected.op_select_less_src_f_dst_i_values(
-            &src,
-            channel,
-            0.0,
-            7,
-            9,
-            ChannelId::Type.index(),
-        );
-        assert_eq!(selected.get_voxel(0, 0, 0, ChannelId::Type.index()), 7);
-        assert_eq!(selected.get_voxel(1, 1, 1, ChannelId::Type.index()), 9);
-        // A uniform source decides the whole destination at once.
-        selected.op_select_less_src_f_dst_i_values(
-            &make(-5.0),
-            channel,
-            0.0,
-            1,
-            2,
-            ChannelId::Type.index(),
-        );
-        assert_eq!(
-            selected.channel_compression(ChannelId::Type.index()),
-            Compression::Uniform
-        );
-        assert_eq!(selected.get_voxel(1, 0, 1, ChannelId::Type.index()), 1);
-        // Values are clamped to the destination depth.
-        selected.op_select_less_src_f_dst_i_values(
-            &make(5.0),
-            channel,
-            0.0,
-            -1,
-            70000,
-            ChannelId::Type.index(),
-        );
-        assert_eq!(
-            selected.get_voxel(0, 0, 0, ChannelId::Type.index()),
-            70000 & 0xffff
-        );
-    }
-
-    #[test]
-    fn channel_copy_converts_depths() {
-        let sdf = ChannelId::Sdf.index();
-        let types = ChannelId::Type.index();
-        let mut source = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
-        source.set_channel_depth(sdf, ChannelDepth::Bit8);
-        source.set_voxel_f(-3.0, 0, 0, 0, sdf);
-        source.set_voxel_f(5.0, 1, 0, 0, sdf);
-        source.fill(0x1_2345, types);
-
-        let mut target = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
-        target.set_channel_depth(sdf, ChannelDepth::Bit16);
-        target.set_channel_depth(types, ChannelDepth::Bit8);
-        assert!(target.copy_channel_converting(&source, sdf));
-        // Uniform integer channels keep their value, masked to the new depth.
-        assert!(target.copy_channel_converting(&source, types));
-        assert!(!target.copy_channel_converting(&source, ChannelId::Color.index()));
-        // Distances keep their meaning within a step of the target depth.
-        let step = QUANTIZED_SDF_16_BITS_SCALE_INV / 32767.0;
-        for x in [0, 1] {
-            assert!(
-                (target.get_voxel_f(x, 0, 0, sdf) - source.get_voxel_f(x, 0, 0, sdf)).abs() <= step
-            );
-        }
-        assert!(target.is_uniform(types));
-        assert_eq!(target.get_voxel(0, 0, 0, types), 0x45);
-
-        // Float depths are exact in both directions, give or take the step of
-        // the quantized side.
-        let mut floats = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
-        floats.set_channel_depth(sdf, ChannelDepth::Bit32);
-        assert!(floats.copy_channel_converting(&source, sdf));
-        assert_eq!(
-            floats.get_voxel_f(1, 0, 0, sdf),
-            source.get_voxel_f(1, 0, 0, sdf)
-        );
-        let mut back = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
-        back.set_channel_depth(sdf, ChannelDepth::Bit8);
-        assert!(back.copy_channel_converting(&floats, sdf));
-        assert_eq!(back.get_voxel(1, 0, 0, sdf), source.get_voxel(1, 0, 0, sdf));
-    }
-
-    #[test]
-    fn metadata_store_round_trips_and_copies() {
-        let mut buffer = VoxelBuffer::with_size(Vector3i::splat(4));
-        assert!(buffer.metadata().is_none());
-        assert_eq!(buffer.block_metadata(), None);
-        assert_eq!(buffer.get_voxel_metadata(Vector3i::zero()), None);
-
-        buffer.set_block_metadata(Some(vec![1, 2]));
-        assert_eq!(buffer.block_metadata(), Some(&[1, 2][..]));
-        assert!(buffer.set_voxel_metadata(Vector3i::new(1, 2, 3), Some(vec![3])));
-        assert!(!buffer.set_voxel_metadata(Vector3i::new(4, 0, 0), Some(vec![3])));
-        assert_eq!(
-            buffer.get_voxel_metadata(Vector3i::new(1, 2, 3)),
-            Some(&[3][..])
-        );
-        assert_eq!(
-            buffer.voxel_metadata_positions(),
-            vec![Vector3i::new(1, 2, 3)]
-        );
-
-        // Copies carry the metadata, including the fallible one.
-        let owned = buffer.copy_to_owned();
-        assert_eq!(owned.block_metadata(), Some(&[1, 2][..]));
-        let copied = buffer.try_copy_to_owned().unwrap();
-        assert_eq!(
-            copied.get_voxel_metadata(Vector3i::new(1, 2, 3)),
-            Some(&[3][..])
-        );
-
-        // Area operations and removal.
-        buffer.set_voxel_metadata(Vector3i::new(0, 0, 0), Some(vec![4]));
-        buffer
-            .clear_voxel_metadata_in_area(&Box3i::new(Vector3i::new(1, 2, 3), Vector3i::splat(1)));
-        assert_eq!(buffer.voxel_metadata_positions(), vec![Vector3i::zero()]);
-        assert!(buffer.erase_voxel_metadata(Vector3i::zero()));
-        assert!(!buffer.erase_voxel_metadata(Vector3i::zero()));
-        assert!(buffer.metadata().is_some(), "the block value remains");
-        buffer.set_block_metadata(None);
-        assert!(
-            buffer.metadata().is_none(),
-            "empty metadata frees its store"
-        );
-
-        // A moved copy only adopts the entries inside the source box.
-        let mut src = VoxelBuffer::with_size(Vector3i::splat(4));
-        src.set_voxel_metadata(Vector3i::new(0, 0, 0), Some(vec![1]));
-        src.set_voxel_metadata(Vector3i::new(3, 3, 3), Some(vec![2]));
-        let mut dst = VoxelBuffer::with_size(Vector3i::splat(4));
-        dst.copy_voxel_metadata_in_area(
-            &src,
-            Box3i::new(Vector3i::zero(), Vector3i::splat(2)),
-            Vector3i::splat(1),
-        );
-        assert_eq!(dst.get_voxel_metadata(Vector3i::splat(1)), Some(&[1][..]));
-        assert_eq!(dst.get_voxel_metadata(Vector3i::new(4, 4, 4)), None);
-
-        // Resizing drops everything, like upstream `create`.
-        dst.create(Vector3i::splat(2));
-        assert!(dst.metadata().is_none());
     }
 
     #[test]
@@ -2554,6 +2411,116 @@ mod tests {
         let src = VoxelBuffer::with_size(Vector3i::new(2, 2, 2));
         let mut dst = VoxelBuffer::with_size(Vector3i::new(1, 1, 1));
         dst.copy_channel_from(&src, ChannelId::Type.index());
+    }
+
+    #[test]
+    fn voxel_metadata_round_trips_and_clears() {
+        let mut buf = VoxelBuffer::with_size(Vector3i::new(4, 4, 4));
+        buf.set_block_metadata(MetadataValue::Text("chunk".into()));
+        buf.set_voxel_metadata(Vector3i::new(1, 2, 3), MetadataValue::Int(42));
+        buf.set_voxel_metadata(Vector3i::new(0, 0, 1), MetadataValue::Float(1.5));
+        assert_eq!(buf.block_metadata(), &MetadataValue::Text("chunk".into()));
+        assert_eq!(
+            buf.voxel_metadata(Vector3i::new(1, 2, 3)),
+            Some(&MetadataValue::Int(42))
+        );
+        buf.set_voxel_metadata(Vector3i::new(1, 2, 3), MetadataValue::Nil);
+        assert!(buf.voxel_metadata(Vector3i::new(1, 2, 3)).is_none());
+        assert!(buf.has_voxel_metadata());
+        buf.clear_all_voxel_metadata();
+        assert!(!buf.has_voxel_metadata());
+        assert_eq!(buf.block_metadata(), &MetadataValue::Text("chunk".into()));
+    }
+
+    #[test]
+    fn metadata_survives_copy_to_and_is_cleared_by_create() {
+        let mut src = VoxelBuffer::with_size(Vector3i::new(2, 2, 2));
+        src.set_block_metadata(MetadataValue::Int(7));
+        src.set_voxel_metadata(Vector3i::new(1, 0, 0), MetadataValue::Bytes(vec![1, 2]));
+        let dst = src.copy_to_owned();
+        assert_eq!(dst.block_metadata(), &MetadataValue::Int(7));
+        assert_eq!(
+            dst.voxel_metadata(Vector3i::new(1, 0, 0)),
+            Some(&MetadataValue::Bytes(vec![1, 2]))
+        );
+        src.create(Vector3i::new(2, 2, 2));
+        assert!(src.block_metadata().is_nil());
+        assert!(!src.has_voxel_metadata());
+    }
+
+    #[test]
+    fn paste_copies_overlapping_voxel_metadata() {
+        let mut src = VoxelBuffer::with_size(Vector3i::new(2, 2, 2));
+        src.set_voxel(3, 0, 0, 0, ChannelId::Type.index());
+        src.set_voxel_metadata(Vector3i::new(0, 0, 0), MetadataValue::Int(11));
+        src.set_voxel_metadata(Vector3i::new(1, 1, 1), MetadataValue::Int(22));
+        let mut dst = VoxelBuffer::with_size(Vector3i::new(4, 4, 4));
+        dst.paste(
+            &src,
+            Vector3i::zero(),
+            Vector3i::new(1, 1, 1),
+            1 << ChannelId::Type.index(),
+        );
+        assert_eq!(
+            dst.voxel_metadata(Vector3i::new(1, 1, 1)),
+            Some(&MetadataValue::Int(11))
+        );
+        assert_eq!(
+            dst.voxel_metadata(Vector3i::new(2, 2, 2)),
+            Some(&MetadataValue::Int(22))
+        );
+        assert!(dst.voxel_metadata(Vector3i::zero()).is_none());
+    }
+
+    #[test]
+    fn inverted_metadata_area_visits_nothing() {
+        let mut buffer = VoxelBuffer::with_size(Vector3i::splat(4));
+        buffer.set_voxel_metadata(Vector3i::new(1, 1, 1), MetadataValue::Int(3));
+
+        let mut visited = 0;
+        buffer.for_each_voxel_metadata_in_area(
+            Vector3i::new(2, 2, 2),
+            Vector3i::new(0, 0, 0),
+            |_, _| visited += 1,
+        );
+        assert_eq!(
+            visited, 0,
+            "inverted [min, max) must be empty, not normalized"
+        );
+
+        assert_eq!(
+            buffer.next_voxel_metadata_pos_in_area(
+                Vector3i::new(2, 2, 2),
+                Vector3i::new(0, 0, 0),
+                Vector3i::new(i32::MIN, i32::MIN, i32::MIN),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn next_voxel_metadata_pos_walks_zxy_after_start() {
+        let mut buf = VoxelBuffer::with_size(Vector3i::new(4, 4, 4));
+        buf.set_voxel_metadata(Vector3i::new(1, 0, 0), MetadataValue::Int(1));
+        buf.set_voxel_metadata(Vector3i::new(0, 1, 0), MetadataValue::Int(2));
+        buf.set_voxel_metadata(Vector3i::new(0, 0, 1), MetadataValue::Int(3));
+        let min = Vector3i::zero();
+        let max = Vector3i::splat(4);
+        let first = buf
+            .next_voxel_metadata_pos_in_area(min, max, Vector3i::new(i32::MIN, i32::MIN, i32::MIN))
+            .expect("first");
+        let second = buf
+            .next_voxel_metadata_pos_in_area(min, max, first)
+            .expect("second");
+        let third = buf
+            .next_voxel_metadata_pos_in_area(min, max, second)
+            .expect("third");
+        assert!(buf
+            .next_voxel_metadata_pos_in_area(min, max, third)
+            .is_none());
+        assert_eq!(first, Vector3i::new(0, 1, 0));
+        assert_eq!(second, Vector3i::new(1, 0, 0));
+        assert_eq!(third, Vector3i::new(0, 0, 1));
     }
 
     #[test]
@@ -2758,5 +2725,159 @@ mod tests {
             !source.contains(&old_downscale_write),
             "downscale_to should write through the depth-hoisted area helper"
         );
+    }
+    #[test]
+    fn whole_buffer_rotations_handle_non_cubic_sizes() {
+        let channel = ChannelId::Type.index();
+        // 1 x 2 x 4: x in 0..1, y in 0..2, z in 0..4.
+        let mut buffer = VoxelBuffer::with_size(Vector3i::new(1, 2, 4));
+        buffer.set_channel_depth(channel, ChannelDepth::Bit16);
+        for z in 0..4 {
+            for y in 0..2 {
+                // Encode (y, z) so a misplaced voxel is detectable.
+                buffer.set_voxel(u64::from((y * 16 + z) as u16), 0, y, z, channel);
+            }
+        }
+        buffer.set_voxel_metadata(Vector3i::new(0, 0, 3), MetadataValue::Int(1));
+        buffer.mirror_all(2);
+        assert_eq!(
+            buffer.get_voxel(0, 0, 0, channel),
+            3,
+            "mirror maps z to 3 - z"
+        );
+        assert_eq!(
+            buffer.voxel_metadata(Vector3i::new(0, 0, 0)),
+            Some(&MetadataValue::Int(1))
+        );
+
+        buffer.rotate_90_all(1, 1);
+        // Rotating about Y swaps the X and Z extents.
+        assert_eq!(buffer.size(), Vector3i::new(4, 2, 1));
+        // The voxel now at the corner came from (z = 3 after the mirror).
+        assert_eq!(buffer.get_voxel(0, 1, 0, channel), 16);
+        // Three more turns complete the cycle.
+        let once = buffer.copy_to_owned();
+        buffer.rotate_90_all(1, 3);
+        assert_eq!(buffer.size(), Vector3i::new(1, 2, 4));
+        buffer.rotate_90_all(1, 1);
+        assert_eq!(buffer.size(), once.size());
+        for z in 0..once.size().z {
+            for y in 0..once.size().y {
+                for x in 0..once.size().x {
+                    assert_eq!(
+                        buffer.get_voxel(x, y, z, channel),
+                        once.get_voxel(x, y, z, channel)
+                    );
+                }
+            }
+        }
+        buffer.rotate_90_all(1, 4);
+        assert_eq!(buffer.size(), once.size());
+        // An empty buffer is never indexed.
+        let mut empty = VoxelBuffer::with_size(Vector3i::new(0, 2, 2));
+        empty.rotate_90_all(0, 1);
+        assert_eq!(empty.size(), Vector3i::new(0, 2, 2));
+    }
+
+    #[test]
+    fn float_ops_multiply_and_select() {
+        let channel = ChannelId::Sdf.index();
+        let make = |value: f32| {
+            let mut buffer = VoxelBuffer::with_size(Vector3i::splat(2));
+            buffer.set_channel_depth(channel, ChannelDepth::Bit32);
+            buffer.clear_channel_f(channel, value);
+            buffer
+        };
+        let mut product = make(3.0);
+        product.op_mul_buffer_f(&make(2.0), channel);
+        assert_eq!(product.get_voxel_f(0, 0, 0, channel), 6.0);
+        product.op_mul_value_f(0.5, channel);
+        assert_eq!(product.get_voxel_f(1, 1, 1, channel), 3.0);
+        // A uniform channel stays uniform.
+        assert_eq!(product.channel_compression(channel), Compression::Uniform);
+
+        let mut selected = VoxelBuffer::with_size(Vector3i::splat(2));
+        selected.set_channel_depth(ChannelId::Type.index(), ChannelDepth::Bit16);
+        let mut src = make(0.0);
+        src.set_voxel_f(-1.0, 0, 0, 0, channel);
+        selected.op_select_less_src_f_dst_i_values(
+            &src,
+            channel,
+            0.0,
+            7,
+            9,
+            ChannelId::Type.index(),
+        );
+        assert_eq!(selected.get_voxel(0, 0, 0, ChannelId::Type.index()), 7);
+        assert_eq!(selected.get_voxel(1, 1, 1, ChannelId::Type.index()), 9);
+        // A uniform source decides the whole destination at once.
+        selected.op_select_less_src_f_dst_i_values(
+            &make(-5.0),
+            channel,
+            0.0,
+            1,
+            2,
+            ChannelId::Type.index(),
+        );
+        assert_eq!(
+            selected.channel_compression(ChannelId::Type.index()),
+            Compression::Uniform
+        );
+        assert_eq!(selected.get_voxel(1, 0, 1, ChannelId::Type.index()), 1);
+        // Values are clamped to the destination depth.
+        selected.op_select_less_src_f_dst_i_values(
+            &make(5.0),
+            channel,
+            0.0,
+            -1,
+            70000,
+            ChannelId::Type.index(),
+        );
+        assert_eq!(
+            selected.get_voxel(0, 0, 0, ChannelId::Type.index()),
+            70000 & 0xffff
+        );
+    }
+
+    #[test]
+    fn channel_copy_converts_depths() {
+        let sdf = ChannelId::Sdf.index();
+        let types = ChannelId::Type.index();
+        let mut source = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        source.set_channel_depth(sdf, ChannelDepth::Bit8);
+        source.set_voxel_f(-3.0, 0, 0, 0, sdf);
+        source.set_voxel_f(5.0, 1, 0, 0, sdf);
+        source.fill(0x1_2345, types);
+
+        let mut target = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        target.set_channel_depth(sdf, ChannelDepth::Bit16);
+        target.set_channel_depth(types, ChannelDepth::Bit8);
+        assert!(target.copy_channel_converting(&source, sdf));
+        // Uniform integer channels keep their value, masked to the new depth.
+        assert!(target.copy_channel_converting(&source, types));
+        assert!(!target.copy_channel_converting(&source, ChannelId::Color.index()));
+        // Distances keep their meaning within a step of the target depth.
+        let step = QUANTIZED_SDF_16_BITS_SCALE_INV / 32767.0;
+        for x in [0, 1] {
+            assert!(
+                (target.get_voxel_f(x, 0, 0, sdf) - source.get_voxel_f(x, 0, 0, sdf)).abs() <= step
+            );
+        }
+        assert!(target.is_uniform(types));
+        assert_eq!(target.get_voxel(0, 0, 0, types), 0x45);
+
+        // Float depths are exact in both directions, give or take the step of
+        // the quantized side.
+        let mut floats = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        floats.set_channel_depth(sdf, ChannelDepth::Bit32);
+        assert!(floats.copy_channel_converting(&source, sdf));
+        assert_eq!(
+            floats.get_voxel_f(1, 0, 0, sdf),
+            source.get_voxel_f(1, 0, 0, sdf)
+        );
+        let mut back = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        back.set_channel_depth(sdf, ChannelDepth::Bit8);
+        assert!(back.copy_channel_converting(&floats, sdf));
+        assert_eq!(back.get_voxel(1, 0, 0, sdf), source.get_voxel(1, 0, 0, sdf));
     }
 }

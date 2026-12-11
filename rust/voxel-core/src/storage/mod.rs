@@ -8,7 +8,6 @@ pub mod buffer;
 pub mod depth;
 pub mod funcs;
 pub mod image_export;
-pub mod metadata_value;
 pub mod mixel4;
 pub mod voxel_buffer;
 pub mod voxel_data;
@@ -19,9 +18,9 @@ pub mod voxel_memory_pool;
 
 pub use buffer::{DenseVoxelBuffer, VoxelBufferRead};
 pub use depth::ChannelDepth;
-pub use metadata_value::MetadataValue;
-pub use voxel_buffer::{Allocator, Channel, ChannelData, ChannelId, Compression, VoxelBuffer};
-/// Editor contract of [`crate::terrain::VoxelTerrainCore::try_edit_voxels`].
+pub use voxel_buffer::{
+    Allocator, Channel, ChannelData, ChannelId, Compression, MetadataValue, VoxelBuffer,
+};
 pub use voxel_data::VoxelAreaEditor;
 pub use voxel_data::{
     BlockLocation, BlockToSave, SharedVoxelData, SharedVoxelDataLodReadGuard,
