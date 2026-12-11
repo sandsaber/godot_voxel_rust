@@ -541,7 +541,7 @@ pub fn bake_mesh_sdf(
 
 /// Check that the baked distances do not vary faster than a distance field
 /// can: between two neighboring grid points they differ by at most the
-/// distance between those points, with [`CHECK_TOLERANCE`] as slack for a
+/// distance between those points, with `CHECK_TOLERANCE` as slack for a
 /// sign change. This holds for the accurate modes on closed meshes, not for
 /// the approximate ones or a rescaled field. Port of `check_sdf`. `Err`
 /// when `mesh` cannot be read.

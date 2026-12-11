@@ -61,7 +61,8 @@ use crate::storage::voxel_data::{
 };
 use crate::storage::{
     BlockLocation, BlockToSave, SharedVoxelData, SharedVoxelDataMutationError, VoxelAreaEditor,
-    VoxelBuffer, VoxelData, VoxelDataBlock, VoxelDataKeyRevision, VoxelDataLodResizeError,
+    VoxelAreaRefresher, VoxelBuffer, VoxelData, VoxelDataBlock, VoxelDataKeyRevision,
+    VoxelDataLodResizeError,
 };
 use crate::streams::flush_voxel_stream_task::FlushVoxelStreamTask;
 use crate::streams::save_block_data_task::{
@@ -3153,6 +3154,11 @@ pub struct VoxelTerrainCore {
     event_outbox: VecDeque<VoxelTerrainEvent>,
     /// Boxes of the edits committed since the binding last asked for them.
     edited_area_outbox: Vec<Box3i>,
+    /// Blocks a modifier change left stale, oldest first: every one is
+    /// regenerated through the generator by [`Self::try_process`], a bounded
+    /// number per call. The set holds the same blocks, so none is queued twice.
+    generated_refresh_queue: VecDeque<(Vector3i, u8)>,
+    generated_refresh_queued: HashSet<(Vector3i, u8)>,
     #[cfg(test)]
     fail_next_completion_normalization_for_test: bool,
     #[cfg(test)]
@@ -3383,6 +3389,8 @@ impl VoxelTerrainCore {
             variable_use_planner_path: true,
             event_outbox: VecDeque::new(),
             edited_area_outbox: Vec::new(),
+            generated_refresh_queue: VecDeque::new(),
+            generated_refresh_queued: HashSet::new(),
             #[cfg(test)]
             fail_next_completion_normalization_for_test: false,
             #[cfg(test)]
@@ -3521,7 +3529,161 @@ impl VoxelTerrainCore {
         else {
             return Ok(None);
         };
+        self.publish_area_edit(prepared_edit, true)
+    }
 
+    /// Queues a refresh of every loaded block inside `area` that came out of
+    /// the generator, at every level: each is regenerated through the
+    /// generator, so what it produces now (with the modifiers installed on
+    /// it) replaces what it produced when the blocks were loaded. Blocks
+    /// carrying hand edits and blocks the stream holds are left alone, so
+    /// saved data keeps overriding the generator. Refreshed blocks keep their
+    /// state: nothing is marked for saving. The result reaches the parent
+    /// levels by downscaling, and remeshes like an edit.
+    ///
+    /// Up to `max_blocks` are refreshed before the call returns. The rest
+    /// follows during the next [`Self::try_process`] calls, a bounded number
+    /// each, so a large area cannot stall a frame; [`Self::try_flush_generated_refresh`]
+    /// does them all now. A block already waiting is not queued twice. The
+    /// answer tells whether anything changed right now: it is `Ok(None)`
+    /// without a generator, or when the area holds no such block.
+    pub fn try_refresh_generated_area(
+        &mut self,
+        area: &Box3i,
+        max_blocks: usize,
+    ) -> Result<Option<AreaEditOutcome>, VoxelTerrainRuntimeError> {
+        if self.shutdown_epoch.is_some() {
+            return Err(VoxelTerrainRuntimeError::ShutdownRetryPending);
+        }
+        let settings = self.data.settings_snapshot();
+        if settings.generator.is_none() {
+            self.generated_refresh_queue.clear();
+            self.generated_refresh_queued.clear();
+            return Ok(None);
+        }
+        // Loaded blocks all carry the edited flag in this port, which cannot
+        // tell generator output from saved data: the stream can. An unmodified
+        // block it does not hold came out of the generator.
+        let block_size_po2 = self.data.block_size_po2();
+        let mut probe = StreamProbe::new(Arc::clone(&self.stream), block_size_po2, settings.format);
+        for lod_index in 0..self.data.lod_count() as u8 {
+            for position in area
+                .downscaled(1 << (block_size_po2 + lod_index))
+                .iter_cells()
+            {
+                let target = (position, lod_index);
+                if self.generated_refresh_queued.contains(&target) {
+                    continue;
+                }
+                let generated = self.data.with_lod_map(usize::from(lod_index), |map| {
+                    map.get_block(position)
+                        .is_some_and(|block| block.has_voxels() && !block.is_modified())
+                }) && !probe.is_stored(position, lod_index);
+                if !generated {
+                    continue;
+                }
+                self.generated_refresh_queue
+                    .try_reserve(1)
+                    .map_err(|_| VoxelTerrainRuntimeError::CapacityReservationFailed)?;
+                self.generated_refresh_queued
+                    .try_reserve(1)
+                    .map_err(|_| VoxelTerrainRuntimeError::CapacityReservationFailed)?;
+                self.generated_refresh_queued.insert(target);
+                self.generated_refresh_queue.push_back(target);
+            }
+        }
+        self.process_generated_refresh(max_blocks)
+    }
+
+    /// Blocks still waiting for the refresh asked by
+    /// [`Self::try_refresh_generated_area`].
+    pub fn pending_generated_refresh_count(&self) -> usize {
+        self.generated_refresh_queue.len()
+    }
+
+    /// Refreshes every block
+    /// [`Self::try_refresh_generated_area`](Self::try_refresh_generated_area)
+    /// queued, now instead of over the following updates.
+    pub fn try_flush_generated_refresh(&mut self) -> Result<(), VoxelTerrainRuntimeError> {
+        while !self.generated_refresh_queue.is_empty() {
+            self.process_generated_refresh(64)?;
+        }
+        Ok(())
+    }
+
+    /// Refreshes up to `max_blocks` of the queued blocks, as one edit.
+    fn process_generated_refresh(
+        &mut self,
+        max_blocks: usize,
+    ) -> Result<Option<AreaEditOutcome>, VoxelTerrainRuntimeError> {
+        if self.shutdown_epoch.is_some() {
+            return Err(VoxelTerrainRuntimeError::ShutdownRetryPending);
+        }
+        let settings = self.data.settings_snapshot();
+        let Some(generator) = settings.generator else {
+            // Nothing can regenerate the blocks: forget them, rather than
+            // asking again at every update.
+            self.generated_refresh_queue.clear();
+            self.generated_refresh_queued.clear();
+            return Ok(None);
+        };
+        let block_size_po2 = self.data.block_size_po2();
+        let mut probe = StreamProbe::new(Arc::clone(&self.stream), block_size_po2, settings.format);
+        let mut blocks = Vec::new();
+        let mut minimum = Vector3i::splat(i32::MAX);
+        let mut maximum = Vector3i::splat(i32::MIN);
+        while blocks.len() < max_blocks {
+            let Some(target) = self.generated_refresh_queue.pop_front() else {
+                break;
+            };
+            self.generated_refresh_queued.remove(&target);
+            let (position, lod_index) = target;
+            // Left, hand-edited or saved in the meantime: it no longer
+            // follows the generator.
+            let generated = self.data.with_lod_map(usize::from(lod_index), |map| {
+                map.get_block(position)
+                    .is_some_and(|block| block.has_voxels() && !block.is_modified())
+            }) && !probe.is_stored(position, lod_index);
+            if !generated {
+                continue;
+            }
+            blocks
+                .try_reserve(1)
+                .map_err(|_| VoxelTerrainRuntimeError::CapacityReservationFailed)?;
+            blocks.push(target);
+            let block_size = 1i32 << (block_size_po2 + lod_index);
+            let block_min = position * block_size;
+            minimum = minimum.min(block_min);
+            maximum = maximum.max(block_min + Vector3i::splat(block_size));
+        }
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        let mut refresher = BlockRegenerator {
+            generator: generator.as_ref(),
+            format: settings.format,
+            blocks: blocks.into_iter().collect(),
+        };
+        let Some(prepared_edit) = self
+            .data
+            .prepare_box_refresh(Box3i::from_min_max(minimum, maximum), &mut refresher)
+            .map_err(map_voxel_edit_storage_error)?
+        else {
+            return Ok(None);
+        };
+        // Meshes are invalidated over the true extent of the blocks, at their
+        // own levels.
+        self.publish_area_edit_in(prepared_edit, minimum, maximum - Vector3i::splat(1), false)
+    }
+
+    /// Publish a prepared area edit: every viewed mesh it reaches is
+    /// invalidated, and with `record_edited_area` the blocks join the edited
+    /// areas reported by [`Self::take_edited_areas`].
+    fn publish_area_edit(
+        &mut self,
+        prepared_edit: crate::storage::voxel_data::PreparedSharedVoxelDataBoxEdit,
+        record_edited_area: bool,
+    ) -> Result<Option<AreaEditOutcome>, VoxelTerrainRuntimeError> {
         #[cfg(test)]
         if let Some((conflicting_value, conflicting_position, conflicting_channel)) =
             self.edit_after_prepare_voxel_for_test.take()
@@ -3543,14 +3705,32 @@ impl VoxelTerrainCore {
         }
         let (mesh_voxel_min, mesh_voxel_max) =
             block_range_to_voxel_range(minimum, maximum, self.data.block_size_po2())?;
+        self.publish_area_edit_in(
+            prepared_edit,
+            mesh_voxel_min,
+            mesh_voxel_max,
+            record_edited_area,
+        )
+    }
 
+    /// [`Self::publish_area_edit`] over an explicit voxel range: meshes are
+    /// invalidated around `[mesh_voxel_min, mesh_voxel_max]` at every level.
+    fn publish_area_edit_in(
+        &mut self,
+        prepared_edit: crate::storage::voxel_data::PreparedSharedVoxelDataBoxEdit,
+        mesh_voxel_min: Vector3i,
+        mesh_voxel_max: Vector3i,
+        record_edited_area: bool,
+    ) -> Result<Option<AreaEditOutcome>, VoxelTerrainRuntimeError> {
         let Some(publication) =
             self.prepare_area_edit_publication(prepared_edit, mesh_voxel_min, mesh_voxel_max)?
         else {
             return Ok(None);
         };
         let outcome = self.commit_prepared_area_edit(publication)?;
-        self.record_edited_area(&outcome.edited_blocks);
+        if record_edited_area {
+            self.record_edited_area(&outcome.edited_blocks);
+        }
         Ok(Some(outcome))
     }
 
@@ -12594,6 +12774,23 @@ impl VoxelTerrainCore {
         Ok(())
     }
 
+    /// Refreshes queued blocks in slices until a time budget is spent, so the
+    /// work a modifier change left is spread over updates without letting a
+    /// slow generator hold one for long. One slice always goes through.
+    fn refresh_generated_blocks_within_budget(&mut self) -> Result<(), VoxelTerrainRuntimeError> {
+        const SLICE_BLOCKS: usize = 8;
+        const MAX_SLICES: usize = 4;
+        const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+        let started = std::time::Instant::now();
+        for _ in 0..MAX_SLICES {
+            self.process_generated_refresh(SLICE_BLOCKS)?;
+            if self.generated_refresh_queue.is_empty() || started.elapsed() >= TIME_BUDGET {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Per-frame entry point: pump viewer updates, enqueue pending work, and
     /// drain any task outputs that have completed so far. Returns the events
     /// emitted this tick.
@@ -12611,6 +12808,12 @@ impl VoxelTerrainCore {
         }
         let viewers = normalize_and_validate_viewer_updates(viewers)
             .map_err(VoxelTerrainRuntimeError::ViewerInput)?;
+        if self.shut_down {
+            self.generated_refresh_queue.clear();
+            self.generated_refresh_queued.clear();
+        } else {
+            self.refresh_generated_blocks_within_budget()?;
+        }
         if self.lod_count == 1 {
             let committed_tail = if self.shut_down {
                 self.event_outbox.len()
@@ -17149,6 +17352,72 @@ impl TerrainLoadOutput {
             request_generation,
             request_tag,
         }
+    }
+}
+
+/// Refresher of [`VoxelTerrainCore::try_refresh_generated_area`]: replaces
+/// the voxels of the listed blocks with what the generator produces for them.
+struct BlockRegenerator<'a> {
+    generator: &'a dyn crate::generators::base::VoxelGenerator,
+    format: crate::storage::VoxelFormat,
+    /// Blocks to regenerate, with their level.
+    blocks: HashSet<(Vector3i, u8)>,
+}
+
+impl VoxelAreaRefresher for BlockRegenerator<'_> {
+    fn wants_block(&mut self, block_position: Vector3i, lod_index: u8) -> bool {
+        self.blocks.contains(&(block_position, lod_index))
+    }
+
+    fn refresh_block(
+        &mut self,
+        voxels: &mut VoxelBuffer,
+        origin_in_voxels: Vector3i,
+        lod_index: u8,
+    ) -> bool {
+        let mut fresh = VoxelBuffer::with_size(voxels.size());
+        self.format.configure_buffer(&mut fresh);
+        self.generator
+            .generate_block(crate::generators::base::VoxelQueryData {
+                buffer: &mut fresh,
+                origin_in_voxels,
+                lod: u32::from(lod_index),
+            });
+        voxels.copy_channels_from(&fresh);
+        true
+    }
+}
+
+/// Asks a terrain's stream whether it holds a block, to tell generator output
+/// from saved data in [`VoxelTerrainCore::try_refresh_generated_area`].
+struct StreamProbe {
+    stream: Arc<dyn crate::streams::VoxelStream>,
+    /// Scratch block for the stream to write into.
+    buffer: VoxelBuffer,
+}
+
+impl StreamProbe {
+    fn new(
+        stream: Arc<dyn crate::streams::VoxelStream>,
+        block_size_po2: u8,
+        format: crate::storage::VoxelFormat,
+    ) -> Self {
+        let mut buffer = VoxelBuffer::with_size(Vector3i::splat(1 << block_size_po2));
+        format.configure_buffer(&mut buffer);
+        Self { stream, buffer }
+    }
+
+    /// Whether the stream holds the block, or when the lookup fails: a failed
+    /// lookup is no proof the stream lacks it.
+    fn is_stored(&mut self, position: Vector3i, lod_index: u8) -> bool {
+        self.stream
+            .load_voxel_block(crate::streams::VoxelLoadQuery::new(
+                &mut self.buffer,
+                position,
+                lod_index,
+            ))
+            .map(|result| result != crate::streams::LoadResult::NotFound)
+            .unwrap_or(true)
     }
 }
 

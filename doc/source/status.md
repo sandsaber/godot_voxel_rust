@@ -26,7 +26,8 @@ That file is the product queue; this page is the parity matrix.
 | Multiplayer replication (R3) | 🟡 | Boundary + interest index + transport-agnostic snapshot protocol: `terrain::replication` (revision-ordered frames of edited LOD0 blocks, per-peer interest, `ReplicationServer`/`Client`) + `VoxelTerrainReplicator` reference bridge. No sockets — game-owned. Edit deltas, rejoin reconciliation and socket/RPC wiring remain open. |
 | Edition (sphere/box/hemisphere/smooth/paste, DDA raycast, random-tick) | ✅ core | Tags-aware random-tick when a baked library is present. `MetadataValue` persists through save/load (narrow R7). |
 | Instancing | ✅ core | Scatter math + MultiMesh + per-mesh-block streaming + scene items (`BlockInstanceData` drives MultiMesh *or* `PackedScene` roots). C++-only extras (per-instance persistence, component bookkeeping, async tasks) remain out. |
-| Modifiers | 🟡 | Sphere modifier real; mesh modifier is a box stand-in; not integrated into streaming. |
+| Modifiers | ✅ | Sphere and baked-mesh modifiers blend into every block a `VoxelLodTerrain` generates; the loaded blocks they cover are regenerated when they change, at every LOD, a bounded share per frame. Hand edits and stream-held blocks stay. Not applied by the single-LOD `VoxelTerrain`. |
+| Mesh SDF (`VoxelMeshSDF`) | ✅ | A Godot mesh baked into a signed distance field in four modes, with a bounding hierarchy far from the mesh; `VoxelTool.do_mesh` paints it. |
 | GPU compute / detail rendering / shaders | ⬜ | Deferred by design (keeps the core pure-Rust for Android/WASM). |
 | SQLite streams | ⬜ | Deferred by design. |
 | Rapier physics | ⬜ | Deferred by design. |
@@ -56,7 +57,7 @@ Tracked in ROADMAP; this is the honest size, not a new queue.
 | **R9 — canonical API completion** (standing goal) | 8 staged cohorts | Machine-tracked in `rust/voxel-gdext/api/port_status.json`: `partial` → `complete` (pinned surface + behavioral test). Every stage PR passes multi-role review. See ROADMAP R9. |
 
 | R3 network product — edit deltas, rejoin reconciliation, sockets/RPCs | Several stages | Transport-agnostic protocol + reference bridge done; the game owns the transport. |
-| Graph editor polish, extra Image2D extras, `VoxelMeshSDF` bake | Small–medium each | Not blocking generate→mesh→page→save. |
+| Graph editor polish, extra Image2D extras | Small–medium each | Not blocking generate→mesh→page→save. |
 
 Intentionally **not** next: GPU, SQLite, multipass, Rapier, v2/v3 region migration, the R3 network product (sockets/RPCs/edit deltas).
 
@@ -108,7 +109,8 @@ explicit port; the pilot branch is retired.
   panicking — unwind across the Godot C ABI is undefined.
 - Fuzz targets exist for `.vox` parsing and block/region payloads, with
   committed seed corpora (`rust/fuzz/seed_corpus/`).
-- Godot smoke tests: a runnable 4.7 project with seven checks — class
+- Godot smoke tests: a runnable 4.7 project with ten checks — class
   registration, runtime paging, scene loading, runtime correctness
   (remesh/unload/safety/persistence), 3-LOD `VoxelLodTerrain`, blocky
-  terrain, and instancer streaming.
+  terrain, voxel tools (buffers, terrain, LOD tools, baked mesh SDF),
+  instancer streaming, the mesher API, and modifiers.

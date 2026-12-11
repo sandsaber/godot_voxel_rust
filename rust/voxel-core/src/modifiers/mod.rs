@@ -1,13 +1,15 @@
-//! Voxel modifiers — post-generation SDF transforms applied to voxel blocks.
+//! Voxel modifiers: shapes blended into terrain after generation.
 //!
-//! Ports the engine-agnostic half of `modifiers/voxel_modifier*.{h,cpp}`.
-//! Each modifier receives a per-voxel SDF slice + world positions and blends
-//! a shape SDF (sphere, mesh, etc.) into the existing values using smooth
-//! union / subtract. The `ModifierStack` owns an ordered collection of
-//! modifiers and applies them in sequence.
+//! Port of the engine-agnostic half of `modifiers/voxel_modifier*.{h,cpp}`.
+//! A modifier covers a box of the terrain and blends the signed distance of
+//! a shape (a sphere, or a mesh baked into a field) into the SDF of the
+//! voxels generated there. `SharedModifierStack` shares them between the
+//! threads generating blocks and the thread changing them, and
+//! `ModifierGenerator` wraps a generator so its blocks come out modified.
 
 pub mod stack;
 
 pub use stack::{
-    sdf_blend, ModifierContext, ModifierStack, SdfOperation, SphereModifier, VoxelModifier,
+    sdf_blend, MeshModifier, ModifierContext, ModifierGenerator, ModifierStack, SdfOperation,
+    SharedModifierStack, SphereModifier, VoxelModifier,
 };

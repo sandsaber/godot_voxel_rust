@@ -7,8 +7,11 @@
       live `VoxelToolTerrain` (obtained via `get_voxel_tool()`) with
       sphere/box/hemisphere/smooth/paste, per-voxel metadata, and tags-aware
       blocky random-tick — all batched per overlapping data block.
-    - Modifier nodes (`VoxelModifierSphere`, `VoxelModifierMesh`) work on
-      buffers but are **not** automatically applied by `VoxelTerrain`.
+    - Modifier nodes (`VoxelModifierSphere`, `VoxelModifierMesh`) change the
+      terrain a `VoxelLodTerrain` generates, and can be applied to a buffer by
+      hand. The single-LOD `VoxelTerrain` does not apply them.
+    - A mesh baked with `VoxelMeshSDF` is a brush for every `VoxelTool`
+      (`do_mesh`).
 
 ## Editing the live terrain
 
@@ -83,34 +86,98 @@ changed, including when the sphere crosses a data-block boundary.
 
 ## SDF modifier nodes
 
-Modifiers blend a shape into the SDF channel of a `VoxelBuffer`. They are
-`Node3D`s, but `VoxelTerrain` does not scan for them — apply them to buffers
-manually.
+A modifier blends a shape into the SDF terrain. Add one as a child of a
+`VoxelLodTerrain`: every block that terrain generates comes out with the shape
+added or removed. The terrain must be smooth (SDF).
 
-**`VoxelModifierSphere`**:
+When the node is added, moved or changed, the loaded blocks it covers are
+regenerated through the generator, at every level of detail. Where the shape
+moves away, the terrain returns to what the generator produces. A hand edit
+always wins: edited blocks, and blocks a stream holds, are not regenerated.
+
+A small modifier is applied at once. A large one is applied over several
+frames, a bounded share per frame, so moving it does not stall the game.
+
+**`VoxelModifierSphere`** — a sphere centered on the node:
 
 | Member | Kind | Notes |
 |---|---|---|
-| `radius` | property | Sphere radius. Default `10.0`. |
-| `operation` | property | `0` = add (union), `1` = subtract. |
+| `radius` | property | Sphere radius in voxels. Default `10.0`. Negative and non-finite values are refused. |
+| `operation` | property | `OPERATION_ADD` (0) = union, `OPERATION_REMOVE` (1) = subtract. |
 | `smoothness` | property | Blend smoothing; `0` = hard edge. |
-| `apply_to_buffer(buffer, origin_x, origin_y, origin_z)` | method | Blends the sphere (centered at the node's position) into the buffer's SDF channel. `origin_*` is the buffer's world-space origin. Returns the number of voxels changed, or `-1` if `buffer` is not a `VoxelBuffer`. |
+| `apply_to_buffer(buffer, origin_x, origin_y, origin_z)` | method | Port extension. Blends the sphere, centered at the node's position, into the SDF channel of `buffer`; `origin_*` is the voxel position of the buffer's first voxel. Returns the number of voxels changed, or `-1` when `buffer` is not a `VoxelBuffer`. |
 
-**`VoxelModifierMesh`** — an oriented-box shape (a baked-mesh stand-in):
+**`VoxelModifierMesh`** — a mesh baked with `VoxelMeshSDF` (see below), placed
+by the node's transform, scale included:
 
 | Member | Kind | Notes |
 |---|---|---|
-| `operation` | property | `0` = add, `1` = subtract. |
-| `extents` | property | Box half-extents in voxels. Default `4.0`. |
-| `apply_to_buffer(buffer, origin_x, origin_y, origin_z)` | method | Same contract as the sphere modifier. |
+| `mesh_sdf` | property | The baked `VoxelMeshSDF`. The terrain only changes inside its bake area. |
+| `isolevel` | property | Offsets the surface of the shape: positive makes it thicker and smoother, negative thinner. Default `0.0`. |
+| `operation`, `smoothness` | properties | Same as the sphere. |
+| `apply_to_buffer(...)` | method | Same contract; `-1` when the resource is not baked. |
+
+A resource assigned before it is baked is picked up once its bake exists.
+
+gdext cannot make one extension class inherit another, so the two nodes are
+siblings of `VoxelModifier` rather than its subclasses, and each declares
+`operation` and `smoothness` itself.
 
 ```gdscript
+var terrain := VoxelLodTerrain.new()
+
+# A hole in the ground, carved where the node stands.
+var hole := VoxelModifierSphere.new()
+hole.radius = 8.0
+hole.operation = VoxelModifierSphere.OPERATION_REMOVE
+hole.position = Vector3(100.5, 39.5, 100.5)
+terrain.add_child(hole)
+```
+
+```gdscript
+# Port extension: the same shape, blended into a buffer by hand.
 var buffer := VoxelBuffer.new()
 buffer.create(32, 16, 32)
+buffer.set_channel_depth(VoxelBuffer.CHANNEL_SDF, VoxelBuffer.DEPTH_32_BIT)
 
 var sphere := VoxelModifierSphere.new()
 sphere.radius = 8.0
 sphere.position = Vector3(16, 8, 16)
 print(sphere.apply_to_buffer(buffer, 0.0, 0.0, 0.0))
 sphere.free()
+```
+
+## Baking a mesh into an SDF
+
+`VoxelMeshSDF` bakes a closed mesh into a signed distance field, stored in a
+`VoxelBuffer`. Assign a `mesh`, then call `bake()` (on the calling thread) or
+`bake_async(scene_tree)`, which emits `baked` when done. `is_baked()` and
+`is_baking()` tell the state, `get_aabb()` the baked area and
+`get_voxel_buffer()` the distances, in the SDF channel.
+
+| Member | Default | Notes |
+|---|---|---|
+| `mesh` | | The mesh to bake. Only its first surface is used. Clearing it keeps the baked result. |
+| `cell_count` | `64` | Resolution along the longest axis. Clamped to 2..256. |
+| `margin_ratio` | `0.25` | Extra space around the mesh, as a ratio of each axis extent. Clamped to 0..1. |
+| `bake_mode` | `BAKE_MODE_ACCURATE_PARTITIONED` | One of `BAKE_MODE_ACCURATE_NAIVE`, `BAKE_MODE_ACCURATE_PARTITIONED`, `BAKE_MODE_APPROX_INTERP`, `BAKE_MODE_APPROX_FLOODFILL`. |
+| `partition_subdiv` | `32` | Partitions across the bake area, for the partitioned and floodfill modes. Clamped to 2..255. |
+| `boundary_sign_fix_enabled` | `true` | Assumes the border of the bake area is outside, and keeps wrong inside signs from leaking out. |
+
+`debug_check_sdf(mesh)` returns up to two cells whose distance disagrees with
+the mesh, as a flat array of positions and triangles, or an empty array.
+
+Every `VoxelTool` paints the baked mesh with `do_mesh(mesh_sdf, transform,
+isolevel = 0.0)`: where the mesh is inside, the terrain becomes solid, and the
+rest of the buffer is left alone. `VoxelModifierMesh` does the same on the
+terrain a node generates.
+
+```gdscript
+var mesh_sdf := VoxelMeshSDF.new()
+mesh_sdf.mesh = load("res://rock.tscn").mesh  # any closed Mesh resource
+mesh_sdf.bake()
+
+var tool: VoxelToolLodTerrain = lod_terrain.get_voxel_tool()
+tool.channel = VoxelBuffer.CHANNEL_SDF
+tool.do_mesh(mesh_sdf, Transform3D(Basis(), Vector3(100, 40, 100)))
 ```

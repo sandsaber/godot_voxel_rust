@@ -120,16 +120,19 @@ checkout build it first via the driver:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 8 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 10 checks
 # (api_test, runtime paging, smoke scene, runtime correctness,
-#  3-LOD variable LOD, blocky terrain, instancer streaming, mesher API)
+#  3-LOD variable LOD, blocky terrain, voxel tools, instancer streaming,
+#  mesher API, modifiers)
 ```
 
 It runs `api_test.gd` (class registration + `#[func]` surface),
 `runtime_scene.tscn` (terrain + generator + viewer paging), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
-persistence), and `mesher_api.tscn` (mesher build/material/palette behavior
-and `VoxelRaycastResult` members). Requires `godot` (4.7+) on `PATH`.
+persistence), `voxel_tool.tscn` (buffer/terrain/LOD tools and the baked mesh
+SDF), `mesher_api.tscn` (mesher build/material/palette behavior and
+`VoxelRaycastResult` members) and `modifiers.tscn` (sphere and mesh modifiers
+changing a `VoxelLodTerrain`). Requires `godot` (4.7+) on `PATH`.
 
 ## Conventions
 

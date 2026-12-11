@@ -15362,3 +15362,337 @@ fn legacy_partial_snapshot_retirement_guards() {
     assert!(!core.mesh_maps[0].contains_key(&position));
     assert_eq!(replacement_pool.idle_count(), 1);
 }
+
+/// A terrain of two levels whose generator is flat ground behind a modifier
+/// stack, for the refresh tests.
+fn refresh_terrain(
+    stream: Arc<dyn crate::streams::VoxelStream>,
+) -> (VoxelTerrainCore, crate::modifiers::SharedModifierStack) {
+    use crate::modifiers::{ModifierGenerator, SharedModifierStack};
+    let mut data = VoxelData::new();
+    data.set_bounds(Box3i::new(Vector3i::splat(-1024), Vector3i::splat(2048)));
+    data.set_streaming_enabled(false);
+    data.set_full_load_completed(true);
+    let stack = SharedModifierStack::new();
+    data.set_generator(Some(Arc::new(ModifierGenerator::new(
+        Arc::new(Flat {
+            channel: ChannelId::Sdf,
+            height: 100.0,
+            ..Flat::default()
+        }),
+        stack.clone(),
+    ))));
+    let core = VoxelTerrainCore::legacy_variable_lod_for_parity(
+        data,
+        stream,
+        MeshingDependency::new(Arc::new(OneVoxelPaddingMesher), None),
+        2,
+    );
+    (core, stack)
+}
+
+/// What the generator of `core` produces for the block at `position`, asked
+/// the way the loader asks it.
+fn generate_like_the_loader(core: &VoxelTerrainCore, position: Vector3i, lod: u8) -> VoxelBuffer {
+    let block_size = core.data().block_size() as i32;
+    let mut voxels = VoxelBuffer::with_size(Vector3i::splat(block_size));
+    let format = core.data().format();
+    format.configure_buffer(&mut voxels);
+    let generator = core
+        .data()
+        .settings_snapshot()
+        .generator
+        .expect("the terrain has a generator");
+    generator.generate_block(VoxelQueryData {
+        buffer: &mut voxels,
+        origin_in_voxels: position * block_size * (1 << lod),
+        lod: u32::from(lod),
+    });
+    voxels
+}
+
+/// Load a generated block the way the loader does.
+fn load_generated(core: &VoxelTerrainCore, position: Vector3i, lod: u8) {
+    let voxels = generate_like_the_loader(core, position, lod);
+    assert!(core
+        .data
+        .try_set_block(position, VoxelDataBlock::with_voxels(voxels, lod))
+        .unwrap());
+}
+
+/// A subtracting sphere of radius 3 at `center`.
+fn carve(center: crate::math::Vector3f) -> Arc<dyn crate::modifiers::VoxelModifier> {
+    Arc::new(crate::modifiers::SphereModifier {
+        center,
+        radius: 3.0,
+        operation: crate::modifiers::SdfOperation::Subtract,
+        smoothness: 0.0,
+    })
+}
+
+/// The SDF of one voxel of a resident block.
+fn sdf_at(core: &VoxelTerrainCore, position: Vector3i, lod: usize, local: Vector3i) -> f32 {
+    core.data()
+        .block_snapshot(position, lod)
+        .expect("resident block")
+        .voxels()
+        .get_voxel_f(local.x, local.y, local.z, ChannelId::Sdf.index())
+}
+
+#[test]
+fn refresh_regenerates_generated_blocks_and_leaves_edited_ones_alone() {
+    let (mut core, stack) = refresh_terrain(Arc::new(MemoryStream::new()));
+    let block_size = core.data().block_size() as i32;
+
+    // Load generated blocks the way the loader does, and their parent.
+    let first = carve(crate::math::Vector3f::new(8.0, 8.0, 8.0));
+    stack.push(Arc::clone(&first));
+    load_generated(&core, Vector3i::zero(), 0);
+    load_generated(&core, Vector3i::new(0, 0, -1), 0);
+    load_generated(&core, Vector3i::new(0, 0, 1), 0);
+    load_generated(&core, Vector3i::zero(), 1);
+    assert!(
+        sdf_at(&core, Vector3i::zero(), 0, Vector3i::splat(8)) > 0.0,
+        "carved at load"
+    );
+    assert!(sdf_at(&core, Vector3i::new(0, 0, 1), 0, Vector3i::splat(8)) < 0.0);
+    assert!(
+        sdf_at(&core, Vector3i::zero(), 1, Vector3i::new(4, 4, 4)) > 0.0,
+        "carved at LOD 1"
+    );
+
+    // A hand edit in the neighbouring block, under another parent.
+    let sdf = ChannelId::Sdf.index();
+    core.try_edit_voxels(
+        &Box3i::new(Vector3i::new(8, 8, -8), Vector3i::splat(1)),
+        &mut |voxels: &mut VoxelBuffer, origin: Vector3i| {
+            voxels.set_voxel_f(0.5, 8 - origin.x, 8 - origin.y, -8 - origin.z, sdf);
+            true
+        },
+    )
+    .expect("hand edit publishes");
+    assert!(!core.take_edited_areas().is_empty());
+
+    // The modifier moves to the next block along Z.
+    let second = carve(crate::math::Vector3f::new(8.0, 8.0, 24.0));
+    assert!(stack.replace(&first, Arc::clone(&second)));
+    let area = Box3i::new(Vector3i::zero(), Vector3i::splat(block_size * 2));
+    let outcome = core
+        .try_refresh_generated_area(&area, 64)
+        .expect("refresh publishes")
+        .expect("blocks are refreshed");
+    let refreshed: Vec<Vector3i> = outcome
+        .edited_blocks
+        .iter()
+        .map(|(location, _)| location.position)
+        .collect();
+    assert_eq!(refreshed.len(), 2, "the generated blocks: {refreshed:?}");
+    assert!(refreshed.contains(&Vector3i::zero()) && refreshed.contains(&Vector3i::new(0, 0, 1)));
+    assert_eq!(core.pending_generated_refresh_count(), 0);
+
+    assert!(
+        sdf_at(&core, Vector3i::zero(), 0, Vector3i::splat(8)) < 0.0,
+        "old place is whole again"
+    );
+    assert!(
+        sdf_at(&core, Vector3i::new(0, 0, 1), 0, Vector3i::splat(8)) > 0.0,
+        "new place carved"
+    );
+    assert!(
+        sdf_at(&core, Vector3i::zero(), 1, Vector3i::new(4, 4, 4)) < 0.0,
+        "parent follows"
+    );
+    assert!(sdf_at(&core, Vector3i::zero(), 1, Vector3i::new(4, 4, 12)) > 0.0);
+    for (position, lod) in [
+        (Vector3i::zero(), 0),
+        (Vector3i::new(0, 0, 1), 0),
+        (Vector3i::zero(), 1),
+    ] {
+        let block = core.data().block_snapshot(position, lod).unwrap();
+        assert!(
+            !block.is_modified() && !block.is_edited(),
+            "block {position:?} lod {lod} stays generated"
+        );
+    }
+    // The hand-edited block is not part of a refresh and keeps its edit.
+    let edited = core
+        .data()
+        .block_snapshot(Vector3i::new(0, 0, -1), 0)
+        .unwrap();
+    assert!(edited.is_edited() && edited.is_modified());
+    // The channel quantizes the written `0.5`.
+    assert!((sdf_at(&core, Vector3i::new(0, 0, -1), 0, Vector3i::splat(8)) - 0.5).abs() < 0.02);
+    // The parent the hand edit reached keeps reporting it.
+    let edited_parent = core
+        .data()
+        .block_snapshot(Vector3i::new(0, 0, -1), 1)
+        .unwrap();
+    assert!(edited_parent.is_modified());
+    assert!(
+        core.take_edited_areas().is_empty(),
+        "a refresh is not an edit"
+    );
+
+    // What the budget leaves out waits for the next update.
+    assert!(stack.remove(&second));
+    let third = carve(crate::math::Vector3f::new(24.0, 8.0, 8.0));
+    stack.push(third);
+    let outcome = core
+        .try_refresh_generated_area(&area, 1)
+        .unwrap()
+        .expect("one block");
+    assert_eq!(outcome.edited_blocks.len(), 1);
+    assert_eq!(
+        core.pending_generated_refresh_count(),
+        2,
+        "the other level-0 block, then the block of level 1 above"
+    );
+    core.try_process(&[]).unwrap();
+    assert_eq!(core.pending_generated_refresh_count(), 0);
+
+    // Hand edits still work after a refresh, and still mark their block.
+    core.try_edit_sphere(
+        crate::math::Vector3f::splat(8.0),
+        3.0,
+        sdf,
+        crate::edition::EditMode::Set,
+        1,
+    )
+    .expect("edit publishes");
+    assert!(core
+        .data()
+        .block_snapshot(Vector3i::zero(), 0)
+        .unwrap()
+        .is_edited());
+}
+
+#[test]
+fn refresh_of_a_large_area_spreads_over_updates() {
+    let (mut core, stack) = refresh_terrain(Arc::new(MemoryStream::new()));
+    let block_size = core.data().block_size() as i32;
+    // An 8x8 patch of generated level-0 blocks.
+    for x in 0..8 {
+        for z in 0..8 {
+            load_generated(&core, Vector3i::new(x, 0, z), 0);
+        }
+    }
+    let center = crate::math::Vector3f::new(4.0 * block_size as f32, 8.0, 4.0 * block_size as f32);
+    let radius = 4.0 * block_size as f32;
+    stack.push(Arc::new(crate::modifiers::SphereModifier {
+        center,
+        radius,
+        operation: crate::modifiers::SdfOperation::Subtract,
+        smoothness: 0.0,
+    }));
+    let area = Box3i::new(Vector3i::zero(), Vector3i::splat(8 * block_size));
+    let outcome = core
+        .try_refresh_generated_area(&area, 4)
+        .unwrap()
+        .expect("the first blocks are refreshed at once");
+    assert_eq!(outcome.edited_blocks.len(), 4);
+    assert_eq!(core.pending_generated_refresh_count(), 60);
+
+    // An update refreshes a bounded share, and never more than the budget.
+    core.try_process(&[]).unwrap();
+    let remaining = core.pending_generated_refresh_count();
+    assert!(
+        remaining > 0 && remaining <= 52,
+        "one update leaves work for the next ones: {remaining}"
+    );
+    // They all finish, and none is refreshed twice.
+    for _ in 0..remaining {
+        core.try_process(&[]).unwrap();
+        if core.pending_generated_refresh_count() == 0 {
+            break;
+        }
+    }
+    assert_eq!(core.pending_generated_refresh_count(), 0);
+    // A block whose centre the sphere reaches is carved, the others are not.
+    let far_corner = sdf_at(&core, Vector3i::new(7, 0, 7), 0, Vector3i::splat(8));
+    let middle = sdf_at(&core, Vector3i::new(4, 0, 4), 0, Vector3i::splat(8));
+    assert!(
+        far_corner < 0.0 && middle > 0.0,
+        "corner {far_corner}, middle {middle}"
+    );
+    let mut carved = 0;
+    for x in 0..8 {
+        for z in 0..8 {
+            if sdf_at(&core, Vector3i::new(x, 0, z), 0, Vector3i::splat(8)) > 0.0 {
+                carved += 1;
+            }
+        }
+    }
+    // Every block whose centre the sphere reaches was refreshed, across the
+    // updates: the share of one update is smaller than the patch.
+    let expected = (0..8)
+        .flat_map(|x| (0..8).map(move |z| (x, z)))
+        .filter(|(x, z)| {
+            let dx = (*x as f32 + 0.5) * block_size as f32 - center.x;
+            let dz = (*z as f32 + 0.5) * block_size as f32 - center.z;
+            dx * dx + dz * dz < radius * radius
+        })
+        .count();
+    assert_eq!(carved, expected);
+    assert!(expected > 32, "more than one update's share");
+}
+
+#[test]
+fn refresh_reaches_blocks_of_level_one_and_leaves_saved_data_alone() {
+    use crate::streams::{VoxelSaveQuery, VoxelStream};
+    let stream = Arc::new(MemoryStream::new());
+    let (mut core, stack) = refresh_terrain(stream.clone());
+    // A block of level 1 on its own, with no level-0 block below it.
+    load_generated(&core, Vector3i::new(4, 0, 0), 1);
+    // A block of level 1 the stream holds.
+    let saved = generate_like_the_loader(&core, Vector3i::new(8, 0, 0), 1);
+    stream
+        .save_voxel_block(VoxelSaveQuery::new(&saved, Vector3i::new(8, 0, 0), 1))
+        .unwrap();
+    load_generated(&core, Vector3i::new(8, 0, 0), 1);
+    let probe = Vector3i::new(4, 4, 4);
+    assert!(sdf_at(&core, Vector3i::new(4, 0, 0), 1, probe) < 0.0);
+    assert!(sdf_at(&core, Vector3i::new(8, 0, 0), 1, probe) < 0.0);
+
+    // Spheres over the middle of each block.
+    let generated_carve = carve(crate::math::Vector3f::new(136.0, 8.0, 8.0));
+    let saved_carve = carve(crate::math::Vector3f::new(264.0, 8.0, 8.0));
+    stack.push(Arc::clone(&generated_carve));
+    stack.push(Arc::clone(&saved_carve));
+    let area = Box3i::new(Vector3i::new(128, 0, 0), Vector3i::new(160, 32, 32));
+    // Nothing is refreshed at once: everything waits for the updates.
+    assert_eq!(core.try_refresh_generated_area(&area, 0).unwrap(), None);
+    assert_eq!(
+        core.pending_generated_refresh_count(),
+        1,
+        "only the generated block follows the generator"
+    );
+    core.try_process(&[]).unwrap();
+    assert_eq!(core.pending_generated_refresh_count(), 0);
+    assert!(
+        sdf_at(&core, Vector3i::new(4, 0, 0), 1, probe) > 0.0,
+        "the block of level 1 is carved"
+    );
+    assert!(
+        sdf_at(&core, Vector3i::new(8, 0, 0), 1, probe) < 0.0,
+        "the saved block keeps its data"
+    );
+    assert!(!core
+        .data()
+        .block_snapshot(Vector3i::new(4, 0, 0), 1)
+        .unwrap()
+        .is_modified());
+
+    // Without the modifiers the generator's ground is back.
+    assert!(stack.remove(&generated_carve));
+    assert!(stack.remove(&saved_carve));
+    let outcome = core
+        .try_refresh_generated_area(&area, 64)
+        .unwrap()
+        .expect("the block of level 1 is refreshed");
+    assert!(
+        outcome.edited_blocks.is_empty(),
+        "nothing changed at level 0: only a block of level 1 was refreshed"
+    );
+    assert!(sdf_at(&core, Vector3i::new(4, 0, 0), 1, probe) < 0.0);
+    assert!(sdf_at(&core, Vector3i::new(8, 0, 0), 1, probe) < 0.0);
+}

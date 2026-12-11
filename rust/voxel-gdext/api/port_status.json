@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 18,
-  "partial": 45,
+  "complete": 21,
+  "partial": 42,
   "deferred": 10
  },
  "classes": [
@@ -579,15 +579,18 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelLodTerrain",
-   "evidence": "Registered and now a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner, consumes mesh lifecycle and RenderTopologyChanged events (u_transition_mask), uploads ArrayMeshes, and can emit regular-only collision surfaces when generate_collisions is on. Debug-draw flags rebuild a wireframe overlay (clipbox leaves, volume bounds, viewer clipboxes, edited/metadata boxes). 3-LOD paging is exercised by variable_lod_3. GPU/normalmap inspector fields remain stored stubs.",
+   "evidence": "Registered and now a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner, consumes mesh lifecycle and RenderTopologyChanged events (u_transition_mask), uploads ArrayMeshes, and can emit regular-only collision surfaces when generate_collisions is on. Debug-draw flags rebuild a wireframe overlay (clipbox leaves, volume bounds, viewer clipboxes, edited/metadata boxes). 3-LOD paging is exercised by variable_lod_3. GPU/normalmap inspector fields remain stored stubs. Modifiers: child VoxelModifierSphere and VoxelModifierMesh nodes are applied to the blocks the terrain generates, and the loaded blocks they cover are regenerated when they change (modifiers smoke scene).",
    "source_paths": [
     "upstream:doc/classes/VoxelLodTerrain.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/resources2.rs",
+    "rust/voxel-core/src/modifiers/stack.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_ready",
     "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_process",
-    "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[variable_lod_3] building 3-LOD VoxelLodTerrain"
+    "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[variable_lod_3] building 3-LOD VoxelLodTerrain",
+    "rust/voxel-gdext/smoke_test/modifiers.gd#sphere_modifiers",
+    "rust/voxel-gdext/smoke_test/modifiers.gd#large_modifier_spreads_over_frames"
    ]
   },
   {
@@ -669,39 +672,52 @@
   },
   {
    "name": "VoxelModifier",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelModifier",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: the `operation` and `smoothness` properties, the `OPERATION_ADD` and `OPERATION_REMOVE` constants and `get_category`. The base stores the two settings and does nothing by itself, as upstream. gdext 0.5 cannot make one extension class inherit another, so `VoxelModifierSphere` and `VoxelModifierMesh` are registered as its siblings and each re-declares both settings and both constants; the base can also be instantiated, where upstream declares it abstract. Behavioral test pins the defaults, the constants and the property round trip.",
    "source_paths": [
     "upstream:doc/classes/VoxelModifier.xml",
     "rust/voxel-gdext/src/resources2.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/modifiers.gd#modifier_base_class"
+   ]
   },
   {
    "name": "VoxelModifierMesh",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelModifierMesh",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: `mesh_sdf` and `isolevel` (default 0.0), `operation`, `smoothness`, `get_category`, plus the port extension `apply_to_buffer`. As a child of a `VoxelLodTerrain`, the mesh baked with `VoxelMeshSDF` is placed by the node's transform (scale included) and blended into the blocks the terrain generates; the bake area bounds where the terrain changes, and a positive isolevel thickens the shape. A resource assigned unbaked, or baked again, is picked up when its bake exists; moving, re-operating, re-leveling or removing the node refreshes the terrain like `VoxelModifierSphere` does. The shape sampling is in voxel-core (modifiers/stack.rs, unit-tested). Deviations: the class is a sibling of `VoxelModifier` (gdext limitation); a non-finite isolevel or smoothness is refused with an error. Behavioral test pins the shape above the ground, the bake-area bound, the isolevel, the refusal and the restoration on removal.",
    "source_paths": [
     "upstream:doc/classes/VoxelModifierMesh.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/resources2.rs",
+    "rust/voxel-core/src/modifiers/stack.rs",
+    "rust/voxel-core/src/edition/mesh_sdf.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/modifiers.gd#mesh_modifier",
+    "rust/voxel-gdext/smoke_test/modifiers.gd#modifier_base_class"
+   ]
   },
   {
    "name": "VoxelModifierSphere",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelModifierSphere",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: `radius` (default 10.0), `operation`, `smoothness`, `get_category`, plus the port extension `apply_to_buffer`. As a child of a `VoxelLodTerrain`, the sphere is blended into every block the terrain generates: added (SDF union) or removed (subtraction), with a hard edge at smoothness 0. When the node is added, moved, resized, switched or removed, the loaded blocks it covers are regenerated through the terrain's generator at every level of detail; blocks with hand edits and blocks the stream holds are left alone, so edits and saved data keep overriding it. Up to 32 blocks are regenerated at once and the rest over the following frames, a bounded share per frame, so a large sphere cannot stall one. The blend and the bounding boxes live in voxel-core (modifiers/stack.rs, unit-tested) and the refresh in `VoxelTerrainCore::try_refresh_generated_area`. Deviations: the class is a sibling of `VoxelModifier` (gdext limitation); a negative radius and non-finite radius or smoothness are refused with an error, where upstream stores them. Behavioral tests pin carving on placement, restoring the old place after a move, resizing, switching the operation, removal, a kept hand edit, a modifier present while blocks load and a radius-40 sphere applied over frames.",
    "source_paths": [
     "upstream:doc/classes/VoxelModifierSphere.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/resources2.rs",
+    "rust/voxel-core/src/modifiers/stack.rs",
+    "rust/voxel-core/src/terrain/voxel_terrain_core.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/modifiers.gd#sphere_modifiers",
+    "rust/voxel-gdext/smoke_test/modifiers.gd#modifier_present_when_blocks_load",
+    "rust/voxel-gdext/smoke_test/modifiers.gd#large_modifier_spreads_over_frames"
+   ]
   },
   {
    "name": "VoxelNode",

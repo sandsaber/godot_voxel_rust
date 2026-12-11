@@ -21,12 +21,12 @@ pub use depth::ChannelDepth;
 pub use voxel_buffer::{
     Allocator, Channel, ChannelData, ChannelId, Compression, MetadataValue, VoxelBuffer,
 };
-pub use voxel_data::VoxelAreaEditor;
 pub use voxel_data::{
     BlockLocation, BlockToSave, SharedVoxelData, SharedVoxelDataLodReadGuard,
     SharedVoxelDataMutationError, SharedVoxelGenerator, SharedVoxelStream, VoxelData,
     VoxelDataKeyRevision, VoxelDataLodResizeError,
 };
+pub use voxel_data::{VoxelAreaEditor, VoxelAreaRefresher};
 pub use voxel_data_block::{Viewers, VoxelDataBlock};
 pub use voxel_data_map::VoxelDataMap;
 pub use voxel_format::{DepthRange, VoxelFormat};
