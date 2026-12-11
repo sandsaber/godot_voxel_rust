@@ -2473,95 +2473,6 @@ impl VoxelRaycastResultGD {
     }
 }
 
-/// Pack a core raycast hit into the pinned `VoxelRaycastResult` member tuple
-/// `(distance, normal, position, previous_position)`. Producers (the
-/// `VoxelTool.raycast` binding, staged later) fill a result's fields from this
-/// tuple; the field mapping here is the engine-free contract the tests pin
-/// down.
-#[allow(dead_code)] // producers land in a later stage; tests exercise it now
-pub(crate) fn raycast_result_from_hit(
-    hit: &voxel_core::edition::raycast::VoxelRaycastHit,
-) -> (
-    f32,
-    Vector3,
-    godot::builtin::Vector3i,
-    godot::builtin::Vector3i,
-) {
-    (
-        hit.distance,
-        Vector3::new(
-            hit.normal.x as f32,
-            hit.normal.y as f32,
-            hit.normal.z as f32,
-        ),
-        godot::builtin::Vector3i::new(hit.position.x, hit.position.y, hit.position.z),
-        godot::builtin::Vector3i::new(
-            hit.previous_position.x,
-            hit.previous_position.y,
-            hit.previous_position.z,
-        ),
-    )
-}
-
-/// Engine-free tests for the pinned `VoxelRaycastResult` member mapping.
-/// `raycast_result_from_hit` is the producer-side contract; it only touches
-/// voxel-core hits and Godot builtin values, so no Godot runtime is needed.
-#[cfg(test)]
-mod raycast_result_tests {
-    use super::raycast_result_from_hit;
-    use godot::builtin::Vector3i as GdVector3i;
-    use godot::prelude::Vector3;
-    use voxel_core::edition::raycast::voxel_raycast;
-    use voxel_core::edition::raycast::VoxelRaycastHit;
-    use voxel_core::math::{Vector3f, Vector3i};
-
-    #[test]
-    fn raycast_result_pack_fn_maps_zero_hit_to_member_defaults() {
-        // The pack fn maps a core hit onto the pinned member tuple; a zero
-        // hit must yield exactly the pinned upstream member defaults:
-        // distance 0.0, normal Vector3(0,0,0), position Vector3i(0,0,0),
-        // previous_position Vector3i(0,0,0). (Class-init defaults are
-        // pinned by the Godot smoke test `raycast_result_members`.)
-        raycast_result_pack_assertions();
-    }
-
-    fn raycast_result_pack_assertions() {
-        let zero_hit = VoxelRaycastHit {
-            position: Vector3i::new(0, 0, 0),
-            previous_position: Vector3i::new(0, 0, 0),
-            distance: 0.0,
-            normal: Vector3i::new(0, 0, 0),
-        };
-        let (distance, normal, position, previous_position) = raycast_result_from_hit(&zero_hit);
-        assert_eq!(distance, 0.0);
-        assert_eq!(normal, Vector3::new(0.0, 0.0, 0.0));
-        assert_eq!(position, GdVector3i::new(0, 0, 0));
-        assert_eq!(previous_position, GdVector3i::new(0, 0, 0));
-    }
-
-    #[test]
-    fn raycast_result_packs_core_hit() {
-        // Mirrors the core test raycast.rs#raycast_hits_solid_voxel_along_x:
-        // from (0.5, 0.5, 0.5) along +X, the ray hits voxel (3, 0, 0) after
-        // passing through (2, 0, 0), entering through its -X face.
-        let hit = voxel_raycast(
-            Vector3f::new(0.5, 0.5, 0.5),
-            Vector3f::new(1.0, 0.0, 0.0),
-            100.0,
-            |state| state.position == Vector3i::new(3, 0, 0),
-        )
-        .expect("ray along +X must reach voxel (3,0,0)");
-        let (distance, normal, position, previous_position) = raycast_result_from_hit(&hit);
-        assert!(
-            distance > 0.0,
-            "hit distance must be positive (got {distance})"
-        );
-        assert_eq!(normal, Vector3::new(-1.0, 0.0, 0.0));
-        assert_eq!(position, GdVector3i::new(3, 0, 0));
-        assert_eq!(previous_position, GdVector3i::new(2, 0, 0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // VoxelNodeGD — base Node3D for voxel volumes (VoxelNode equivalent)
 // ---------------------------------------------------------------------------
@@ -2894,7 +2805,9 @@ impl IResource for VoxelGeneratorGraphGD {
 #[godot_api]
 impl VoxelGeneratorGraphGD {
     // Pinned `TextureMode` enum constants (upstream VoxelGeneratorGraph.xml).
+    #[constant]
     const TEXTURE_MODE_MIXEL4: i64 = 0;
+    #[constant]
     const TEXTURE_MODE_SINGLE: i64 = 1;
 
     /// Emitted when a graph node is renamed (upstream `node_name_changed`).

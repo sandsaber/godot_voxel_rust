@@ -13,8 +13,8 @@
  },
  "status_counts": {
   "complete": 14,
-  "partial": 48,
-  "deferred": 11
+  "partial": 49,
+  "deferred": 10
  },
  "classes": [
   {
@@ -427,14 +427,18 @@
   },
   {
    "name": "VoxelGeneratorNoise2D",
-   "status": "deferred",
-   "binding_state": "unregistered",
-   "registered_name": null,
-   "evidence": "No canonical 2D-noise generator binding is registered.",
+   "status": "partial",
+   "binding_state": "registered",
+   "registered_name": "VoxelGeneratorNoise2D",
+   "evidence": "Registered under its canonical name and resolved by the terrains. Upstream inherits VoxelGeneratorHeightmap; gdext 0.5 cannot inherit user classes, so the inherited members (channel, height_start, iso_scale, offset, generate_block) are re-declared on a flat Resource subclass. The required `noise` resource owns the sampler settings (read through its get_seed/get_frequency/get_noise_type/get_fractal_* getters); `curve` accepts Godot's `Curve` (sampled like upstream over [0,1]) or `ZN_Curve`. Honest partial: the noise is sampled by the portable noise engine rather than by the `Noise` resource itself, so values match only for settings that engine reproduces, and the Godot parent class is Resource.",
    "source_paths": [
-    "upstream:doc/classes/VoxelGeneratorNoise2D.xml"
+    "upstream:doc/classes/VoxelGeneratorNoise2D.xml",
+    "rust/voxel-gdext/src/generators.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/src/generators.rs#noise_2d_generator_wires_noise_curve_and_heightmap",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_generator_checks"
+   ]
   },
   {
    "name": "VoxelGeneratorScript",
@@ -713,15 +717,15 @@
    "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelRaycastResult",
-   "evidence": "Pinned surface complete: all four members (distance, normal, position, previous_position) registered read-only under their pinned property names — the PhantomVars previously registered as *_prop, breaking result.distance from GDScript; fixed and covered live. The core-hit field mapping future producers will use (voxel_raycast -> distance/normal/position/previous) is an engine-free tested contract. No producer constructs this class yet (VoxelTool.raycast is deferred, Stage 6); the pinned surface contains only the members, which are complete and behavior-tested through the engine.",
+   "evidence": "Pinned surface complete: the four members (distance, normal, position, previous_position) are registered read-only under their pinned property names, over values written by `VoxelTool.raycast`; a scripted set leaves them unchanged. Real hits are checked on terrain tools (position, previous position, distance along the ray) and the default-constructed result reports `did_hit() == false`. `did_hit` is an extension: upstream has no such method.",
    "source_paths": [
     "upstream:doc/classes/VoxelRaycastResult.xml",
     "rust/voxel-gdext/src/voxel_buffer.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/mesher_api.gd#raycast_result_members",
-    "rust/voxel-gdext/src/voxel_buffer.rs#raycast_result_packs_core_hit",
-    "rust/voxel-gdext/src/voxel_buffer.rs#raycast_result_pack_fn_maps_zero_hit_to_member_defaults"
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_terrain_tool",
+    "rust/voxel-gdext/src/voxel_tool.rs#raycast_hits_convert_to_the_godot_result_shape"
    ]
   },
   {

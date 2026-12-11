@@ -3231,8 +3231,14 @@ pub(crate) fn resolve_core_generator(
         if let Ok(graph) = res.clone().try_cast::<VoxelGeneratorGraphGD>() {
             return graph.bind().create_core_generator();
         }
+        if let Ok(noise_2d) = res
+            .clone()
+            .try_cast::<crate::generators::VoxelGeneratorNoise2D>()
+        {
+            return noise_2d.bind().create_core_generator();
+        }
         godot_error!(
-            "generator must be VoxelGeneratorWaves, Flat, Noise, Heightmap, Image or Graph; \
+            "generator must be VoxelGeneratorWaves, Flat, Noise, Noise2D, Heightmap, Image or Graph; \
              falling back to Waves"
         );
     }
@@ -3827,7 +3833,7 @@ impl INode for VoxelTerrainReplicatorGD {
     fn init(base: Base<Node>) -> Self {
         Self {
             base,
-            role: Self::ROLE_SERVER,
+            role: Self::ROLE_SERVER as u32,
             server: voxel_core::terrain::replication::ReplicationServer::new(8),
             client: voxel_core::terrain::replication::ReplicationClient::new(),
         }
@@ -3837,11 +3843,11 @@ impl INode for VoxelTerrainReplicatorGD {
 #[godot_api]
 impl VoxelTerrainReplicatorGD {
     /// Server role: produce snapshots for the authoritative parent terrain.
-    #[allow(dead_code)] // script-facing documentation constants
-    pub const ROLE_SERVER: u32 = 0;
+    #[constant]
+    const ROLE_SERVER: i64 = 0;
     /// Client role: apply received snapshots to the local parent terrain.
-    #[allow(dead_code)] // script-facing documentation constants
-    pub const ROLE_CLIENT: u32 = 1;
+    #[constant]
+    const ROLE_CLIENT: i64 = 1;
 
     /// Server: set (or move) a peer's interest box. `center` is in world
     /// voxels; `radius_blocks` is half the box extent in data blocks.

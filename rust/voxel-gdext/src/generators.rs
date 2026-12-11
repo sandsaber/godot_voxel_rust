@@ -26,7 +26,7 @@ use voxel_core::generators::base::{
     HeightmapParams, VoxelGenerator as CoreVoxelGenerator, VoxelQueryData,
 };
 use voxel_core::generators::simple::{
-    Flat, HeightmapNoise, Image, ImageWrapMode, Noise, NoiseConfig, Waves,
+    Curve, Flat, HeightmapNoise, Image, ImageWrapMode, Noise, NoiseConfig, Waves,
 };
 use voxel_core::storage::voxel_buffer::channel_id_from_index;
 use voxel_core::storage::{ChannelId, SharedVoxelGenerator};
@@ -1218,6 +1218,283 @@ impl VoxelGeneratorHeightmap {
     }
 }
 
+// ---------------------------------------------------------------------------
+// VoxelGeneratorNoise2D
+// ---------------------------------------------------------------------------
+
+/// Build the core generator of [`VoxelGeneratorNoise2D`] from its parts. Free
+/// function so the wiring is engine-free testable: the noise resource owns
+/// the sampler configuration, the curve remaps `[0,1]` to the height
+/// factor, and the heightmap parameters place the surface.
+fn noise_2d_generator_from_parts(
+    config: NoiseConfig,
+    curve: Option<Arc<Curve>>,
+    params: HeightmapParams,
+) -> HeightmapNoise {
+    HeightmapNoise {
+        noise_config: config,
+        curve,
+        heightmap: params,
+    }
+}
+
+/// The baked curve behind a curve resource assigned to
+/// `VoxelGeneratorNoise2D.curve`: Godot's `Curve`, sampled like upstream
+/// (`sample_baked` over its `[0,1]` domain), or the port's `ZN_Curve`.
+/// `None` for other resources.
+fn core_curve_from_resource(resource: &Gd<Resource>) -> Option<Curve> {
+    if let Ok(port_curve) = resource.clone().try_cast::<crate::resources3::CurveGD>() {
+        return Some(port_curve.bind().core_curve());
+    }
+    let Ok(curve) = resource.clone().try_cast::<godot::classes::Curve>() else {
+        godot_error!("VoxelGeneratorNoise2D.curve must be a Curve or a ZN_Curve resource");
+        return None;
+    };
+    // 16 samples per control point resolve the baked segments finely enough
+    // for the linear lookup of the core curve.
+    let samples = (curve.get_point_count().max(1) as usize * 16).clamp(2, 1024);
+    Some(Curve::from_points(
+        (0..samples)
+            .map(|index| curve.sample_baked(index as f32 / (samples - 1) as f32))
+            .collect(),
+    ))
+}
+
+/// 2D-noise heightmap generator whose noise comes from a `Noise` resource
+/// (upstream `VoxelGeneratorNoise2D`).
+///
+/// Upstream inherits `VoxelGeneratorHeightmap`; since gdext cannot inherit
+/// user classes (see the module-level note), the inherited pinned members
+/// are re-declared here. `noise` is required: it owns the seed, frequency,
+/// noise type and fractal settings. `curve` optionally alters the height
+/// distribution (domain `[0,1]`).
+#[derive(GodotClass)]
+#[class(base = Resource, tool, rename = VoxelGeneratorNoise2D)]
+pub struct VoxelGeneratorNoise2D {
+    base: Base<Resource>,
+    channel_value: i32,
+    height_start_value: f32,
+    /// Pinned upstream default of `VoxelGeneratorNoise2D`: 200.0.
+    height_range_value: f32,
+    iso_scale_value: f32,
+    offset_value: Vector2i,
+    noise_resource: Option<Gd<Resource>>,
+    curve_resource: Option<Gd<Resource>>,
+    #[var(get = get_channel, set = set_channel)]
+    channel: PhantomVar<i32>,
+    #[var(get = get_height_range, set = set_height_range)]
+    height_range: PhantomVar<f32>,
+    #[var(get = get_height_start, set = set_height_start)]
+    height_start: PhantomVar<f32>,
+    #[var(get = get_iso_scale, set = set_iso_scale)]
+    iso_scale: PhantomVar<f32>,
+    #[var(get = get_offset, set = set_offset)]
+    offset: PhantomVar<Vector2i>,
+    #[var(get = get_noise, set = set_noise)]
+    noise: PhantomVar<Option<Gd<Resource>>>,
+    #[var(get = get_curve, set = set_curve)]
+    curve: PhantomVar<Option<Gd<Resource>>>,
+}
+
+#[godot_api]
+impl IResource for VoxelGeneratorNoise2D {
+    fn init(base: Base<Resource>) -> Self {
+        Self {
+            base,
+            channel_value: 1,
+            height_start_value: -50.0,
+            height_range_value: 200.0,
+            iso_scale_value: 1.0,
+            offset_value: Vector2i::new(0, 0),
+            noise_resource: None,
+            curve_resource: None,
+            channel: PhantomVar::default(),
+            height_range: PhantomVar::default(),
+            height_start: PhantomVar::default(),
+            iso_scale: PhantomVar::default(),
+            offset: PhantomVar::default(),
+            noise: PhantomVar::default(),
+            curve: PhantomVar::default(),
+        }
+    }
+}
+
+/// The generator behind a [`VoxelGeneratorNoise2D`], or `None` (reported)
+/// when its settings are invalid or no usable noise resource is assigned.
+fn core_generator_from_noise_2d(
+    channel: i32,
+    height_start: f32,
+    height_range: f32,
+    iso_scale: f32,
+    offset: Vector2i,
+    noise: Option<NoiseConfig>,
+    curve: Option<Arc<Curve>>,
+) -> Option<HeightmapNoise> {
+    if validate_finite_float(height_start).is_err()
+        || validate_finite_float(height_range).is_err()
+        || validate_positive_finite_float(iso_scale).is_err()
+    {
+        godot_error!(
+            "VoxelGeneratorNoise2D: iso_scale must be positive and heights must be finite"
+        );
+        return None;
+    }
+    // Upstream requires the noise resource: without one there is nothing to
+    // sample.
+    let config = noise?;
+    let params =
+        heightmap_params_from_godot(channel, height_start, height_range, iso_scale, offset);
+    Some(noise_2d_generator_from_parts(config, curve, params))
+}
+
+#[godot_api]
+impl VoxelGeneratorNoise2D {
+    /// The noise resource's sampler configuration, when one is assigned and
+    /// exposes the pinned getters.
+    fn noise_config(&self) -> Option<NoiseConfig> {
+        let resource = self.noise_resource.as_ref()?;
+        if !resource.is_instance_valid() {
+            return None;
+        }
+        noise_config_from_resource(resource)
+    }
+
+    fn try_core_generator(&self) -> Option<HeightmapNoise> {
+        let config = self.noise_config();
+        if config.is_none() {
+            godot_error!(
+                "VoxelGeneratorNoise2D: assign a `noise` resource exposing get_seed and get_frequency"
+            );
+        }
+        let curve = self
+            .curve_resource
+            .as_ref()
+            .filter(|curve| curve.is_instance_valid())
+            .and_then(core_curve_from_resource)
+            .map(Arc::new);
+        core_generator_from_noise_2d(
+            self.channel_value,
+            self.height_start_value,
+            self.height_range_value,
+            self.iso_scale_value,
+            self.offset_value,
+            config,
+            curve,
+        )
+    }
+
+    pub fn create_core_generator(&self) -> SharedVoxelGenerator {
+        Arc::new(self.try_core_generator().unwrap_or_default())
+    }
+
+    /// Generates a block of voxels within the specified world area (pinned
+    /// `generate_block` inherited from `VoxelGenerator`).
+    #[func]
+    fn generate_block(
+        &self,
+        mut out_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        origin_in_voxels: Vector3,
+        lod: i32,
+    ) {
+        // Like upstream, an unusable generator writes nothing.
+        let Some(generator) = self.try_core_generator() else {
+            return;
+        };
+        generate_core_block_into_gd(&generator, &mut out_buffer, origin_in_voxels, lod);
+    }
+
+    #[func]
+    fn get_channel(&self) -> i32 {
+        self.channel_value
+    }
+
+    #[func]
+    fn set_channel(&mut self, value: i32) {
+        if validate_channel_id(value).is_err() {
+            godot_error!("VoxelGeneratorNoise2D.set_channel: must be a valid channel id (0..=7)");
+            return;
+        }
+        self.channel_value = value;
+    }
+
+    #[func]
+    fn get_height_range(&self) -> f32 {
+        self.height_range_value
+    }
+
+    #[func]
+    fn set_height_range(&mut self, value: f32) {
+        if validate_finite_float(value).is_err() {
+            godot_error!("VoxelGeneratorNoise2D.set_height_range: value must be finite");
+            return;
+        }
+        self.height_range_value = value;
+    }
+
+    #[func]
+    fn get_height_start(&self) -> f32 {
+        self.height_start_value
+    }
+
+    #[func]
+    fn set_height_start(&mut self, value: f32) {
+        if validate_finite_float(value).is_err() {
+            godot_error!("VoxelGeneratorNoise2D.set_height_start: value must be finite");
+            return;
+        }
+        self.height_start_value = value;
+    }
+
+    #[func]
+    fn get_iso_scale(&self) -> f32 {
+        self.iso_scale_value
+    }
+
+    #[func]
+    fn set_iso_scale(&mut self, value: f32) {
+        if validate_positive_finite_float(value).is_err() {
+            godot_error!("VoxelGeneratorNoise2D.set_iso_scale: value must be finite and positive");
+            return;
+        }
+        self.iso_scale_value = value;
+    }
+
+    #[func]
+    fn get_offset(&self) -> Vector2i {
+        self.offset_value
+    }
+
+    #[func]
+    fn set_offset(&mut self, value: Vector2i) {
+        self.offset_value = value;
+    }
+
+    /// The noise sampled for the heightmap. Required for the generator to
+    /// work: it owns seed, frequency, noise type and fractal settings.
+    #[func]
+    fn get_noise(&self) -> Option<Gd<Resource>> {
+        self.noise_resource.clone()
+    }
+
+    #[func]
+    fn set_noise(&mut self, value: Option<Gd<Resource>>) {
+        self.noise_resource = value;
+    }
+
+    /// When assigned, this curve alters the distribution of height
+    /// variations. It is sampled over `[0,1]`; by default that identity
+    /// remap is used.
+    #[func]
+    fn get_curve(&self) -> Option<Gd<Resource>> {
+        self.curve_resource.clone()
+    }
+
+    #[func]
+    fn set_curve(&mut self, value: Option<Gd<Resource>>) {
+        self.curve_resource = value;
+    }
+}
+
 #[cfg(test)]
 mod input_validation_tests {
     use super::*;
@@ -1660,6 +1937,59 @@ impl VoxelGeneratorImage {
 mod generator_contract_tests {
     use super::*;
     use voxel_core::storage::{ChannelDepth, VoxelBuffer};
+
+    /// `VoxelGeneratorNoise2D` wires all three of its parts: the noise
+    /// resource's sampler configuration, the optional curve, and the
+    /// inherited heightmap parameters.
+    #[test]
+    fn noise_2d_generator_wires_noise_curve_and_heightmap() {
+        use voxel_core::generators::base::{VoxelGenerator, VoxelQueryData};
+        let sdf = ChannelId::Sdf.index();
+        let params = heightmap_params_from_godot(1, -50.0, 200.0, 1.0, Vector2i::new(0, 0));
+        let config = NoiseConfig {
+            seed: Some(3),
+            frequency: Some(0.05),
+            ..NoiseConfig::default()
+        };
+        let rolling = noise_2d_generator_from_parts(config.clone(), None, params);
+        assert!(rolling.curve.is_none());
+        let mut buffer = sdf_buffer(origin(16, 128, 16));
+        rolling.generate_block(VoxelQueryData {
+            buffer: &mut buffer,
+            origin_in_voxels: origin(0, -64, 0),
+            lod: 0,
+        });
+        let solid = (0..128).any(|y| buffer.get_voxel_f(0, y, 0, sdf) < 0.0);
+        let air = (0..128).any(|y| buffer.get_voxel_f(0, y, 0, sdf) > 0.0);
+        assert!(solid && air, "noise terrain has solid and air voxels");
+
+        // A constant curve flattens the terrain: two far apart columns share
+        // their surface height.
+        let flat_curve = voxel_core::generators::simple::Curve::from_points(vec![0.5; 8]);
+        let flat = noise_2d_generator_from_parts(config, Some(Arc::new(flat_curve)), params);
+        let mut a = sdf_buffer(origin(1, 128, 1));
+        let mut b = sdf_buffer(origin(1, 128, 1));
+        flat.generate_block(VoxelQueryData {
+            buffer: &mut a,
+            origin_in_voxels: origin(0, -64, 0),
+            lod: 0,
+        });
+        flat.generate_block(VoxelQueryData {
+            buffer: &mut b,
+            origin_in_voxels: origin(37, -64, -11),
+            lod: 0,
+        });
+        let surface = |buffer: &VoxelBuffer| {
+            (0..128)
+                .rev()
+                .find(|&y| buffer.get_voxel_f(0, y, 0, sdf) < 0.0)
+        };
+        assert_eq!(
+            surface(&a),
+            surface(&b),
+            "a constant curve gives every column the same surface"
+        );
+    }
 
     /// Fresh 32-bit-depth SDF buffer (Bit16 snorm would quantize to [-1,1]).
     fn sdf_buffer(size: voxel_core::math::Vector3i) -> VoxelBuffer {

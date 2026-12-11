@@ -3968,16 +3968,10 @@ impl VoxelBlockyTypeGD {
     /// Returns the rotation attribute of this type, or null if it has none
     /// (canonical `get_rotation_attribute`).
     #[func]
-    fn get_rotation_attribute(&self) -> Variant {
-        for attribute in self.attributes_value.iter_shared() {
-            let bound = attribute.bind();
-            if bound.is_rotation() {
-                let attribute = attribute.clone();
-                drop(bound);
-                return attribute.to_variant();
-            }
-        }
-        Variant::nil()
+    fn get_rotation_attribute(&self) -> Option<Gd<VoxelBlockyAttributeGD>> {
+        self.attributes_value
+            .iter_shared()
+            .find(|attribute| attribute.bind().is_rotation())
     }
 
     /// Explicitly sets which model to use for a given combination of
@@ -5091,7 +5085,6 @@ impl VoxelBlockyTypeLibraryGD {
     /// Borrow the underlying [`BakedLibrary`]. Used by sibling binding classes
     /// (the blocky mesher resource) that need direct access to run the blocky
     /// mesher without round-tripping through Godot calls.
-    #[allow(dead_code)]
     pub fn core_library(&self) -> &voxel_core::meshers::blocky::BakedLibrary {
         &self.library
     }

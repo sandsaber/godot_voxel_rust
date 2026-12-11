@@ -903,6 +903,89 @@ func _run_terrain_api_checks() -> void:
 		_ok(_remove_generated_directory(directory), "temporary terrain API directory is safely removed")
 
 
+## Generators registered under their canonical name feed the terrain the same
+## way: `VoxelGeneratorNoise2D` takes its sampler from a noise resource.
+func _run_generator_checks() -> void:
+	print("=== runtime correctness: noise 2D generator ===")
+	var sdf := int(VoxelBuffer.CHANNEL_SDF)
+	var generator: Resource = ClassDB.instantiate("VoxelGeneratorNoise2D")
+	_ok(generator != null, "VoxelGeneratorNoise2D instantiates")
+	if generator == null:
+		return
+	_ok(
+		is_equal_approx(float(generator.get("height_range")), 200.0)
+		and generator.get("noise") == null
+		and generator.get("curve") == null,
+		"VoxelGeneratorNoise2D starts with the upstream defaults"
+	)
+
+	# Without a noise resource the generator refuses to write.
+	var buffer: RefCounted = ClassDB.instantiate("VoxelBuffer")
+	buffer.create(8, 8, 8)
+	buffer.fill_channel(sdf, 100)
+	generator.generate_block(buffer, Vector3(0, 0, 0), 0)
+	_ok(
+		int(buffer.get_voxel(0, 0, 0, sdf)) == 100,
+		"VoxelGeneratorNoise2D leaves the buffer untouched without a noise resource"
+	)
+
+	# With one, a column holds air above a solid surface.
+	var noise: Resource = ClassDB.instantiate("ZN_FastNoiseLite")
+	noise.set("frequency", 0.02)
+	generator.set("noise", noise)
+	var block: RefCounted = ClassDB.instantiate("VoxelBuffer")
+	block.create(2, 192, 2)
+	block.set_channel_depth(sdf, int(VoxelBuffer.DEPTH_32_BIT))
+	generator.generate_block(block, Vector3(0, -64, 0), 0)
+	var solid := -1
+	var air := -1
+	for y in 192:
+		var value := float(block.get_voxel_f(0, y, 0, sdf))
+		if value < 0.0 and solid == -1:
+			solid = y
+		if value > 0.0:
+			air = y
+	_ok(
+		solid != -1 and air != -1 and solid < air,
+		"VoxelGeneratorNoise2D carves a surface inside its height range (solid y=%d, air y=%d)" % [
+			solid - 64, air - 64]
+	)
+
+	# A constant Godot `Curve` flattens the terrain: two far apart columns
+	# share their surface height.
+	var flat_curve := Curve.new()
+	flat_curve.add_point(Vector2(0.0, 0.5))
+	flat_curve.add_point(Vector2(1.0, 0.5))
+	generator.set("curve", flat_curve)
+	var surface_of := func(x: int, z: int) -> int:
+		var column: RefCounted = ClassDB.instantiate("VoxelBuffer")
+		column.create(1, 192, 1)
+		column.set_channel_depth(sdf, int(VoxelBuffer.DEPTH_32_BIT))
+		generator.generate_block(column, Vector3(x, -64, z), 0)
+		for y in range(191, -1, -1):
+			if float(column.get_voxel_f(0, y, 0, sdf)) < 0.0:
+				return y
+		return -1
+	_ok(
+		surface_of.call(0, 0) == surface_of.call(37, -11),
+		"a constant Curve gives every column the same surface"
+	)
+
+	# The terrain resolves the generator and pages its meshes.
+	var terrain := ClassDB.instantiate("VoxelTerrain") as Node3D
+	var terrain_generator: Resource = ClassDB.instantiate("VoxelGeneratorNoise2D")
+	terrain_generator.set("noise", ClassDB.instantiate("ZN_FastNoiseLite"))
+	terrain_generator.set("curve", null)
+	terrain.set_generator(terrain_generator)
+	var viewer := ClassDB.instantiate("VoxelViewer") as Node3D
+	viewer.set("view_distance", 48)
+	terrain.add_child(viewer)
+	add_child(terrain)
+	var mesh := await _wait_for_mesh(terrain)
+	_ok(mesh != null, "terrain pages meshes with a VoxelGeneratorNoise2D generator")
+	_ok(await _queue_free_and_wait(terrain), "noise 2D terrain fully frees")
+
+
 func _run_collision_only_checks() -> void:
 	print("=== runtime correctness: collision-only demand ===")
 	var terrain := ClassDB.instantiate("VoxelTerrain") as Node3D
@@ -947,6 +1030,7 @@ func _run_collision_only_checks() -> void:
 func _run() -> void:
 	await _run_lifecycle_checks()
 	await _run_collision_only_checks()
+	await _run_generator_checks()
 	await _run_persistence_checks()
 	_run_stream_block_checks()
 	_run_mesher_checks()

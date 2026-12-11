@@ -617,12 +617,14 @@ pub struct VoxelMesherBlockyGD {
     /// members expose them through the Godot inspector via transactional
     /// getters/setters below. The legacy `bake_occlusion` field is kept for
     /// backwards compatibility; the canonical `occlusion_enabled` mirrors it.
-    library_resource: Option<Gd<VoxelBlockyLibraryGD>>,
+    /// The assigned `VoxelBlockyLibrary` or `VoxelBlockyTypeLibrary`
+    /// (upstream types the property as their `VoxelBlockyLibraryBase`).
+    library_resource: Option<Gd<Resource>>,
     occlusion_enabled_value: bool,
     shadow_occluder_sides_value: [bool; 6],
     tint_mode_value: i64,
     #[var(get = get_library, set = set_library)]
-    library: PhantomVar<Option<Gd<VoxelBlockyLibraryGD>>>,
+    library: PhantomVar<Option<Gd<Resource>>>,
     #[var(get = get_occlusion_enabled, set = set_occlusion_enabled)]
     occlusion_enabled: PhantomVar<bool>,
     #[var(get = get_shadow_occluder_negative_x, set = set_shadow_occluder_negative_x)]
@@ -709,14 +711,28 @@ impl VoxelMesherBlockyGD {
 
     // ----- Canonical pinned properties (upstream 5828cbeb) -----
 
-    /// The library supplying blocky models.
+    /// The library supplying blocky models: a `VoxelBlockyLibrary` or a
+    /// `VoxelBlockyTypeLibrary`.
     #[func]
-    fn get_library(&self) -> Option<Gd<VoxelBlockyLibraryGD>> {
+    fn get_library(&self) -> Option<Gd<Resource>> {
         self.library_resource.clone()
     }
 
     #[func]
-    fn set_library(&mut self, library: Option<Gd<VoxelBlockyLibraryGD>>) {
+    fn set_library(&mut self, library: Option<Gd<Resource>>) {
+        if let Some(resource) = &library {
+            let is_library = resource.clone().try_cast::<VoxelBlockyLibraryGD>().is_ok()
+                || resource
+                    .clone()
+                    .try_cast::<crate::resources2::VoxelBlockyTypeLibraryGD>()
+                    .is_ok();
+            if !is_library {
+                godot_error!(
+                    "VoxelMesherBlocky.library must be a VoxelBlockyLibrary or a VoxelBlockyTypeLibrary"
+                );
+                return;
+            }
+        }
         self.library_resource = library;
     }
 
@@ -910,11 +926,21 @@ impl VoxelMesherBlockyGD {
 
 impl VoxelMesherBlockyGD {
     /// The baked model library assigned through `library`, when that is a
-    /// `VoxelBlockyLibrary`.
+    /// `VoxelBlockyLibrary` or a `VoxelBlockyTypeLibrary`.
     pub fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
-        let library = self.library_resource.clone()?;
-        let baked = library.bind().baked_library();
-        Some(baked)
+        let resource = self.library_resource.clone()?;
+        if let Ok(library) = resource.clone().try_cast::<VoxelBlockyLibraryGD>() {
+            let baked = library.bind().baked_library();
+            return Some(baked);
+        }
+        if let Ok(types) = resource
+            .clone()
+            .try_cast::<crate::resources2::VoxelBlockyTypeLibraryGD>()
+        {
+            let baked = Arc::new(types.bind().core_library().clone());
+            return Some(baked);
+        }
+        None
     }
 
     /// The core mesher this resource configures, for terrain paging and
@@ -1445,9 +1471,10 @@ impl VoxelColorPaletteGD {
 // VoxelBlockyLibraryGD — Resource for blocky model library
 // ---------------------------------------------------------------------------
 
-/// Bake one model resource into the engine-agnostic table entry. A cube gives
-/// a full unit cube, an empty model gives air, and any other blocky model
-/// keeps its flags without geometry. Unknown resources are baked as air.
+/// Bake one model resource into the engine-agnostic table entry. A cube
+/// gives a full unit cube, a mesh model its geometry, an empty model air,
+/// and the bare `VoxelBlockyModel` its flags without geometry. Unknown
+/// resources are reported and baked as air.
 fn bake_model_resource(model: &Gd<Resource>) -> voxel_core::meshers::blocky::BakedModel {
     if let Ok(cube) = model.clone().try_cast::<VoxelBlockyModelCubeGD>() {
         let baked = cube.bind().to_baked_model();
@@ -1457,12 +1484,21 @@ fn bake_model_resource(model: &Gd<Resource>) -> voxel_core::meshers::blocky::Bak
     if let Ok(mesh) = model.clone().try_cast::<VoxelBlockyModelMeshGD>() {
         return mesh.bind().to_baked_model();
     }
+    if let Ok(fluid) = model
+        .clone()
+        .try_cast::<crate::resources3::VoxelBlockyModelFluidGD>()
+    {
+        return fluid.bind().to_baked_model();
+    }
+    if let Ok(empty) = model.clone().try_cast::<VoxelBlockyModelEmptyGD>() {
+        return empty.bind().to_baked_model();
+    }
     if let Ok(base) = model.clone().try_cast::<VoxelBlockyModelGD>() {
         return base.bind().to_baked_model();
     }
-    if model.clone().try_cast::<VoxelBlockyModelEmptyGD>().is_err() {
-        godot_warn!("VoxelBlockyLibrary: models must be VoxelBlockyModel resources; the slot is baked as air");
-    }
+    godot_warn!(
+        "VoxelBlockyLibrary: models must be VoxelBlockyModel resources; the slot is baked as air"
+    );
     voxel_core::meshers::blocky::BakedModel::default()
 }
 

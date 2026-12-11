@@ -472,36 +472,59 @@ impl FastNoiseLiteGD {
 }
 
 #[godot_api]
-#[allow(dead_code)] // script-facing enum constants
 impl FastNoiseLiteGD {
     // Pinned `NoiseType` enum constants (see upstream ZN_FastNoiseLite.xml).
+    #[constant]
     const TYPE_OPEN_SIMPLEX_2: i64 = 0;
+    #[constant]
     const TYPE_OPEN_SIMPLEX_2S: i64 = 1;
+    #[constant]
     const TYPE_CELLULAR: i64 = 2;
+    #[constant]
     const TYPE_PERLIN: i64 = 3;
+    #[constant]
     const TYPE_VALUE_CUBIC: i64 = 4;
+    #[constant]
     const TYPE_VALUE: i64 = 5;
     // Pinned `FractalType` enum constants.
+    #[constant]
     const FRACTAL_NONE: i64 = 0;
+    #[constant]
     const FRACTAL_FBM: i64 = 1;
+    #[constant]
     const FRACTAL_RIDGED: i64 = 2;
+    #[constant]
     const FRACTAL_PING_PONG: i64 = 3;
     // Pinned `RotationType3D` enum constants.
+    #[constant]
     const ROTATION_3D_NONE: i64 = 0;
+    #[constant]
     const ROTATION_3D_IMPROVE_XY_PLANES: i64 = 1;
+    #[constant]
     const ROTATION_3D_IMPROVE_XZ_PLANES: i64 = 2;
     // Pinned `CellularDistanceFunction` enum constants.
+    #[constant]
     const CELLULAR_DISTANCE_EUCLIDEAN: i64 = 0;
+    #[constant]
     const CELLULAR_DISTANCE_EUCLIDEAN_SQ: i64 = 1;
+    #[constant]
     const CELLULAR_DISTANCE_MANHATTAN: i64 = 2;
+    #[constant]
     const CELLULAR_DISTANCE_HYBRID: i64 = 3;
     // Pinned `CellularReturnType` enum constants.
+    #[constant]
     const CELLULAR_RETURN_CELL_VALUE: i64 = 0;
+    #[constant]
     const CELLULAR_RETURN_DISTANCE: i64 = 1;
+    #[constant]
     const CELLULAR_RETURN_DISTANCE_2: i64 = 2;
+    #[constant]
     const CELLULAR_RETURN_DISTANCE_2_ADD: i64 = 3;
+    #[constant]
     const CELLULAR_RETURN_DISTANCE_2_SUB: i64 = 4;
+    #[constant]
     const CELLULAR_RETURN_DISTANCE_2_MUL: i64 = 5;
+    #[constant]
     const CELLULAR_RETURN_DISTANCE_2_DIV: i64 = 6;
 
     /// Sample the raw 3D noise at world point `(x,y,z)`, configured from this
@@ -1267,46 +1290,78 @@ impl FastNoise2GD {
 }
 
 #[godot_api]
-#[allow(dead_code)] // script-facing enum constants
 impl FastNoise2GD {
     // Pinned `NoiseType` enum constants (see upstream FastNoise2.xml).
+    #[constant]
     const TYPE_OPEN_SIMPLEX_2: i64 = 0;
+    #[constant]
     const TYPE_SIMPLEX: i64 = 1;
+    #[constant]
     const TYPE_PERLIN: i64 = 2;
+    #[constant]
     const TYPE_VALUE: i64 = 3;
+    #[constant]
     const TYPE_CELLULAR: i64 = 4;
+    #[constant]
     const TYPE_ENCODED_NODE_TREE: i64 = 5;
+    #[constant]
     const TYPE_CELLULAR_VALUE: i64 = 6;
     // Pinned `FractalType` enum constants.
+    #[constant]
     const FRACTAL_NONE: i64 = 0;
+    #[constant]
     const FRACTAL_FBM: i64 = 1;
+    #[constant]
     const FRACTAL_RIDGED: i64 = 2;
+    #[constant]
     const FRACTAL_PING_PONG: i64 = 3;
     // Pinned `CellularDistanceFunction` enum constants.
+    #[constant]
     const CELLULAR_DISTANCE_EUCLIDEAN: i64 = 0;
+    #[constant]
     const CELLULAR_DISTANCE_EUCLIDEAN_SQ: i64 = 1;
+    #[constant]
     const CELLULAR_DISTANCE_MANHATTAN: i64 = 2;
+    #[constant]
     const CELLULAR_DISTANCE_HYBRID: i64 = 3;
+    #[constant]
     const CELLULAR_DISTANCE_MAX_AXIS: i64 = 4;
     // Pinned `CellularReturnType` enum constants.
+    #[constant]
     const CELLULAR_RETURN_INDEX_0: i64 = 0;
+    #[constant]
     const CELLULAR_RETURN_INDEX_0_ADD_1: i64 = 1;
+    #[constant]
     const CELLULAR_RETURN_INDEX_0_SUB_1: i64 = 2;
+    #[constant]
     const CELLULAR_RETURN_INDEX_0_MUL_1: i64 = 3;
+    #[constant]
     const CELLULAR_RETURN_INDEX_0_DIV_1: i64 = 4;
 
     // Pinned `SIMDLevel` enum constants (see upstream FastNoise2.xml).
+    #[constant]
     const SIMD_NULL: i64 = 0;
+    #[constant]
     const SIMD_SCALAR: i64 = 1;
+    #[constant]
     const SIMD_SSE: i64 = 2;
+    #[constant]
     const SIMD_SSE2: i64 = 4;
+    #[constant]
     const SIMD_SSE3: i64 = 8;
+    #[constant]
     const SIMD_SSSE3: i64 = 16;
+    #[constant]
     const SIMD_SSE41: i64 = 32;
+    #[constant]
     const SIMD_SSE42: i64 = 64;
+    #[constant]
     const SIMD_AVX: i64 = 128;
+    #[constant]
     const SIMD_AVX2: i64 = 256;
+    #[constant]
     const SIMD_AVX512: i64 = 512;
+    #[constant]
     const SIMD_NEON: i64 = 65_536;
 
     /// Sample the raw 3D noise at world point `(x,y,z)`, then apply the
@@ -1359,18 +1414,18 @@ impl FastNoise2GD {
     // Pinned FastNoise2 methods.
     // -----------------------------------------------------------------
 
-    /// Generate a single value of 3D noise at `position`. Matches upstream's
+    /// Generate a single value of 3D noise at `pos`. Matches upstream's
     /// pinned `get_noise_3d_single` signature.
     #[func]
-    fn get_noise_3d_single(&self, position: Vector3) -> f32 {
-        self.sample_3d(position.x, position.y, position.z)
+    fn get_noise_3d_single(&self, pos: Vector3) -> f32 {
+        self.sample_3d(pos.x, pos.y, pos.z)
     }
 
-    /// Generate a single value of 2D noise at `position` (Y = 0). Matches
+    /// Generate a single value of 2D noise at `pos` (Y = 0). Matches
     /// upstream's pinned `get_noise_2d_single` signature.
     #[func]
-    fn get_noise_2d_single(&self, position: Vector2) -> f32 {
-        self.sample_2d(position.x, position.y)
+    fn get_noise_2d_single(&self, pos: Vector2) -> f32 {
+        self.sample_2d(pos.x, pos.y)
     }
 
     /// Rebuild the internal noise generator after property changes. The Rust
@@ -2470,6 +2525,13 @@ pub struct CurveGD {
     /// The real baked curve.
     curve: voxel_core::generators::simple::Curve,
 }
+impl CurveGD {
+    /// A copy of the baked curve for a core generator.
+    pub fn core_curve(&self) -> voxel_core::generators::simple::Curve {
+        self.curve.clone()
+    }
+}
+
 #[godot_api]
 impl IResource for CurveGD {
     fn init(base: Base<Resource>) -> Self {
@@ -2693,7 +2755,6 @@ impl VoxelBlockyModelCubeGD {
 impl VoxelBlockyModelCubeGD {
     /// Produce the engine-agnostic [`BakedModel`] for this cube. Used by the
     /// blocky library binding to assemble a real model table.
-    #[allow(dead_code)]
     pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
         let color = voxel_core::math::Color::new(self.r, self.g, self.b, self.a);
         let cube = voxel_core::meshers::blocky::solid_cube_model(color);
@@ -2729,7 +2790,6 @@ impl VoxelBlockyModelEmptyGD {
 
 impl VoxelBlockyModelEmptyGD {
     /// Produce the engine-agnostic empty [`BakedModel`] (air sentinel).
-    #[allow(dead_code)]
     pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
         voxel_core::meshers::blocky::BakedModel::default() // empty == true
     }
@@ -3048,7 +3108,6 @@ impl VoxelBlockyModelFluidGD {
 
 impl VoxelBlockyModelFluidGD {
     /// Produce the engine-agnostic fluid-flagged [`BakedModel`].
-    #[allow(dead_code)]
     pub fn to_baked_model(&self) -> voxel_core::meshers::blocky::BakedModel {
         voxel_core::meshers::blocky::BakedModel {
             color: voxel_core::math::Color::from_rgb(0.2, 0.4, 0.8),

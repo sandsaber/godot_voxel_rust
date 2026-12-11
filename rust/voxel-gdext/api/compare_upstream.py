@@ -68,6 +68,7 @@ UNTYPED_ARRAYS = {
 # counted apart from real differences.
 UNTYPABLE_BASES = {
     "VoxelBlockyLibrary": {"add_model", "get_model", "models"},
+    "VoxelMesherBlocky": {"library"},
     "VoxelInstanceLibraryItem": {"generator"},
     "VoxelBlockyType": {"get_rotation_attribute"},
     "VoxelLodTerrain": {
