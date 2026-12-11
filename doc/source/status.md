@@ -18,11 +18,12 @@ That file is the product queue; this page is the parity matrix.
 | LZ4 / ZSTD compression | ✅ | LZ4 pure-Rust by default; ZSTD behind an optional feature (it bundles C). |
 | Transvoxel mesher | ✅ | Regular + transition cells, texturing modes; verified against C++ goldens (bit-exact indices/masks, 1e-5 floats). Typed zero-copy SDF input (Wave 3 B1): monomorphized `build_regular_mesh` per channel depth, dyn-dispatch adapter only as fallback and for transition passes. |
 | Cubes mesher | ✅ | Greedy + simple, palette; atlased mode deferred. Zero-copy typed-channel slice (`Cow<[u32]>` via `channel_typed_slice`) with per-voxel fallback (Wave 3 B5). |
-| Blocky mesher | ✅ | Bake + AO + skirts + shadow occluders + mesh-face split + ortho-rotation + cutout sides. Inner-part AO is still a TODO. |
+| Blocky mesher | ✅ | Bake + AO + skirts + shadow occluders + mesh-face split + ortho-rotation + cutout sides. The variants of a type library (a model per combination of attribute values, the rotations turned from the base model) bake into the same model table. Inner-part AO is still a TODO; fluids are not meshed. |
 | Simple generators (flat/waves/noise/heightmap/image) | ✅ | |
 | Graph generator | ✅ runtime | AST interpreter with Expression/Image2D. Range analysis still limited. |
 | Region files (`.vxr` + `meta.vxrm`) | ✅ | Channel depths locked on first save. `convert_files` rewrites region/sector/block size. LRU eviction and cross-process file locking remain open. |
 | Terrain paging (`VoxelTerrainCore`) | ✅ | Fixed-LOD and Variable-LOD clipbox planner, save-on-unload, viewer pairing, debug snapshot. |
+| Rays, box movement, pathfinding | ✅ | Rays hit the collision boxes of blocky models or the first voxel with a value. The box mover is upstream's: it slides a box along Y, X and Z against the voxel boxes around it and climbs steps. A* walks agents two voxels tall on blocky terrain. |
 | Multiplayer replication (R3) | 🟡 | Boundary + interest index + transport-agnostic snapshot protocol: `terrain::replication` (revision-ordered frames of edited LOD0 blocks, per-peer interest, `ReplicationServer`/`Client`) + `VoxelTerrainReplicator` reference bridge. No sockets — game-owned. Edit deltas, rejoin reconciliation and socket/RPC wiring remain open. |
 | Edition (sphere/box/hemisphere/smooth/paste, DDA raycast, random-tick) | ✅ core | Tags-aware random-tick when a baked library is present. `MetadataValue` persists through save/load (narrow R7). |
 | Instancing | ✅ core | Scatter math + per-mesh-block streaming. What an instance gets is drawn from its point's position, so an edit leaves alone every instance whose point did not move. `BlockInstanceData` drives MultiMesh or `PackedScene` roots. C++-only extras (per-instance persistence, instance generators, component bookkeeping, async tasks) remain out. |
@@ -37,15 +38,16 @@ That file is the product queue; this page is the parity matrix.
 | Feature | Status | Notes |
 |---|---|---|
 | `VoxelTerrain` paging + rendering | ✅ | Viewer-driven, material override, colliders on by default with layer/mask/margin, the `VoxelNode` look on every mesh, debug draw, viewer network peers and block notifications, `convert_to_nodes`. |
-| Mesher selection (`mesher` property) | ✅ | Transvoxel, cubes, blocky (library required for visible geometry). |
+| Mesher selection (`mesher` property) | ✅ | Transvoxel, cubes, blocky. A blocky mesher takes a `VoxelBlockyLibrary` or a `VoxelBlockyTypeLibrary`; the mesher and its library are read when the terrain becomes ready, so assign them before it enters the tree. |
 | Generators usable by terrain | ✅ | Flat / Waves / Noise / Heightmap / Image / Graph (Graph is never silent Waves). |
 | Streams usable by terrain | ✅ | `VoxelStreamMemory`, `VoxelStreamRegionFiles` (inspector region/sector/`block_size_po2`, live `convert_files`, `meta.vxrm`). |
 | Editing terrain | ✅ tool | Live `VoxelToolTerrain` on both nodes: sphere/box/hemisphere/smooth/paste, batched per data block, tags-aware random-tick. Metadata persists through save/load — including C++ Dictionary/Array payloads via the R7 wide codec; Object payloads stay unreadable by design (upstream `allow_objects = false`). |
-| Raycast | ✅ | DDA voxel traversal over the SDF channel. |
+| Raycast | ✅ | `VoxelTool.raycast` on every tool, in world space, with a `collision_mask`: it hits the surface of a smooth terrain, the collision boxes of blocky models (a shorter cube where the ray meets it) or the first voxel with a value of a cubes terrain, and answers a `VoxelRaycastResult` with the voxel, the one before, the distance and the normal of the face entered. `VoxelTerrain.raycast`, in floats, is this port's own. |
+| Properties in the inspector and in files | ✅ | All 426 registered properties are shown in the inspector or saved with their resource, as upstream uses them, and 335 stored properties of 62 classes are checked to survive a save and a load. Their order, groups and hints are checked against upstream's registrations. A property upstream types with a base class (`VoxelGenerator`, `VoxelMesher`, `VoxelStream`, `VoxelBlockyModel`...) takes any `Resource` here, since the port's classes cannot inherit each other. |
+| Blocky models and types | 🟡 | `VoxelBlockyLibrary` bakes cube, mesh and empty models, with tiles per face, materials and collision boxes. `VoxelBlockyTypeLibrary` gives each combination of a type's attribute values a model index, kept in a saved id map; rotations are turned from the base model. Not yet: fluids are not meshed, `VoxelMesherBlocky` keeps `tint_mode` and its shadow occluders stored only. |
 | `VoxelLodTerrain` | ✅ runtime | Production clipbox planner, 3-LOD smoke scene, colliders by level, the `VoxelNode` look on every mesh, wireframe debug-draw (octree nodes, volume bounds, viewer clipboxes, edited blocks, voxels with metadata, loaded and active blocks), `convert_to_nodes`, scene dump, region extent, collider update delay, process callback. Refused with an error and kept off: the legacy streaming system, threaded update, full-load mode, fading and GPU generation. Still stored only: the generated-block cache (as upstream keeps it) and the GPU/normalmap fields. |
 | Instancer rendering | 🟡 | `VoxelInstancer` streams the items of a `VoxelInstanceLibrary` (or those of `add_item`) over the LOD0 mesh blocks of a terrain: MultiMesh items with up to four meshes as levels of detail by the distance to the viewer, scene items with a tree of nodes per instance. It stands on smooth and on blocky terrain, follows edits (only the blocks the brush remeshed are scattered again), and announces removed instances by the item's `removal_behavior`. Its debug draw shows the blocks as boxes and `debug_dump_as_scene` saves what it shows as a scene. Missing: collisions and bodies, fading, `up_mode`. |
 | Editor plugins | 🟡 | `.vox` parsing real. Voxel Graph bottom panel is a working GraphEdit addon. Instancer plugin is still a stub host. |
-| `VoxelBoxMover` / `VoxelAStarGrid3D` | 🟡 | Registered, but semantics differ from upstream (no physics-aware movement / no pathfinding engine yet). |
 | `VoxelStreamSQLite`, `VoxelVoxLoader` | 🟡 | Placeholders (path/extension validation only). SQLite is deferred by design. |
 
 ## What is left (and how big it is)
@@ -109,9 +111,15 @@ explicit port; the pilot branch is retired.
   panicking — unwind across the Godot C ABI is undefined.
 - Fuzz targets exist for `.vox` parsing and block/region payloads, with
   committed seed corpora (`rust/fuzz/seed_corpus/`).
-- Godot smoke tests: a runnable 4.7 project with twelve checks — class
-  registration, runtime paging, scene loading, runtime correctness
-  (remesh/unload/safety/persistence), 3-LOD `VoxelLodTerrain`, blocky
-  terrain, voxel tools (buffers, terrain, LOD tools, baked mesh SDF),
-  instancer streaming, the instancer library, the mesher API, the modifiers,
-  and the LOD terrain's own members.
+- Godot smoke tests: a runnable 4.7 project with fifteen checks — class
+  registration with property usage and hints, runtime paging, scene loading,
+  runtime correctness (remesh/unload/safety/persistence), 3-LOD
+  `VoxelLodTerrain`, blocky terrain, voxel tools (buffers, terrain, LOD
+  tools, baked mesh SDF, A*), instancer streaming, the instancer library, the
+  mesher API, the modifiers, the LOD terrain's own members, blocky parity
+  (tiles, models, rays, materials, the box mover), the type library, and
+  the persistence of every stored property of every class.
+- The class reference is rendered from what the extension registers
+  (`rust/voxel-gdext/api/render_class_reference.py`), and
+  `rust/voxel-gdext/api/compare_upstream.py` checks the registered surface
+  against the pinned upstream, usage, order, groups and hints included.

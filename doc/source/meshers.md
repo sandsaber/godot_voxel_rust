@@ -94,28 +94,74 @@ standalone `build_vertex_count` helper still builds with defaults.)
 
 ## Supporting resources
 
-**`VoxelColorPalette`** — 256-entry RGBA palette used by the cubes mesher:
+The members of each class are in the [class reference](api/class_reference.md).
 
-| Method | Notes |
-|---|---|
-| `set_color(index, r, g, b, a)` | Set entry `index` (0-255), components 0-255. |
-| `get_color(index)` | Returns `[r, g, b, a]`. |
-| `clear()` | Reset all entries to transparent black. |
+**`VoxelColorPalette`** — the 256 colors the cubes mesher maps channel
+values to. `set_color(index, color)` and `get_color(index)` take a `Color`;
+`colors` and `data` hold all of them.
 
-**`VoxelBlockyLibrary`** — library of baked blocky models:
+## Blocky models and types
 
-| Method | Notes |
-|---|---|
-| `add_solid_model(r, g, b)` | Append a solid-color model, returns its index. |
-| `add_model(model)` | Append a `VoxelBlockyModel` / `VoxelBlockyModelCube` and keep the resource. |
-| `get_model(index)` | The resource previously passed to `add_model` / `add_solid_model`, or `null`. |
-| `get_model_count()` | Number of models. |
-| `is_empty()` | Whether the library has no models. |
+`VoxelMesherBlocky.library` takes either kind of library. Both bake, on
+first use and again after a change, into the model table the mesher reads.
 
-**`VoxelBlockyTypeLibrary`** — library of blocky *types* (model + attributes):
+**`VoxelBlockyLibrary`** holds models, one per voxel value. Put a
+`VoxelBlockyModelEmpty` first, so that 0 is air:
 
-| Method | Notes |
-|---|---|
-| `add_color_type(r, g, b, a)` | Append a solid-color type, returns its id. |
-| `get_type_count()` | Number of registered types. |
-| `has_type(id)` | Whether type `id` exists. |
+```gdscript
+var library := VoxelBlockyLibrary.new()
+library.models = [VoxelBlockyModelEmpty.new(), VoxelBlockyModelCube.new()]
+var mesher := VoxelMesherBlocky.new()
+mesher.library = library
+```
+
+A model is a `VoxelBlockyModelCube` (a tile per face, shorter with
+`height`), a `VoxelBlockyModelMesh` (a mesh you build in the 0..1 box of the
+voxel: a mesh centered on the origin is drawn half a voxel off) or a
+`VoxelBlockyModelEmpty`. Each carries a color, a transparency index, the
+collision boxes a character and a ray meet, a collision mask, and a material
+and a collision switch per surface.
+
+**`VoxelBlockyTypeLibrary`** holds types. A type has a base model and
+attributes, and each combination of their values is one model: the one
+assigned to that variant, else the base model, turned when the attribute is
+a rotation. The library gives each model an index, which is what a voxel
+stores, and keeps them in an id map saved with the library:
+
+```gdscript
+var library := VoxelBlockyTypeLibrary.new()
+var air := VoxelBlockyType.new()
+air.unique_name = &"air"
+var log := VoxelBlockyType.new()             # a log that may lie along any axis
+log.unique_name = &"log"
+log.base_model = my_log_model
+log.attributes = [VoxelBlockyAttributeAxis.new()]
+var lamp := VoxelBlockyType.new()            # a lamp that is off or on
+lamp.unique_name = &"lamp"
+lamp.base_model = VoxelBlockyModelCube.new()
+var on := VoxelBlockyAttributeCustom.new()
+on.attribute_name = &"on"
+lamp.attributes = [on]
+library.types = [air, log, lamp]
+
+print(library._id_map_data)
+# ["air", "log[axis=0]", "log[axis=1]", "log[axis=2]", "lamp[on=0]", "lamp[on=1]"]
+var standing := library.get_model_index_with_attributes("log", {"axis": "y"})
+```
+
+- Index 0 is kept for `air`, whether or not a type of that name exists, so a
+  voxel nobody wrote into stays empty. Upstream gives 0 to the first type.
+- The attributes are `VoxelBlockyAttributeAxis` (x, y, z),
+  `VoxelBlockyAttributeRotation` (the 24 rotations, 12 while `horizontal_only`
+  keeps `up` up), `VoxelBlockyAttributeDirection` (six sides) and
+  `VoxelBlockyAttributeCustom` (`value_count` values with names).
+- A look finds a model by the type's name, with one attribute, or with a
+  dictionary of them; a value is a number, a boolean or the name of a value.
+- The id map loads from a string array or from JSON while it is empty, and
+  is refreshed when read, so a library saves with its ids.
+- Fluids (`VoxelBlockyModelFluid`, `VoxelBlockyFluid`) are not meshed yet.
+
+A terrain reads its mesher, and through it the library, when it becomes
+ready: assign them before it enters the tree. A model edited afterwards
+shows in terrains created later and in what the mesher builds from then on,
+not in meshes already built.

@@ -73,14 +73,14 @@ terrain.add_child(viewer)   # viewer must be a child of the terrain
 ### Verified
 
 Tested headless against Godot 4.7.2.stable on Linux x86_64 (2026-12-11).
-The `smoke_test/` Godot project ships twelve runnable checks plus a driver script.
+The `smoke_test/` Godot project ships fifteen runnable checks plus a driver script.
 
 **Reproducing on a clean checkout** — the compiled library is a git-ignored build
 artifact, so build it first. The driver does everything:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 12 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 15 checks
 ./voxel-gdext/smoke_test/run_smoke_test.sh --release
 ```
 
@@ -125,6 +125,18 @@ It (1) `cargo build`s `voxel-gdext`, (2) copies the `.so`/`.dylib` next to the
   children of a `VoxelLodTerrain`: carving and adding on placement, restoring
   after a move or removal, hand edits kept, a modifier present while blocks
   load, and a large one applied over several frames.
+- **`blocky_parity.tscn`** — cube tiles through the terrain mesh, the
+  conventions of `VoxelBlockyLibrary`, a model's `.tres` round trip, rays
+  against the collision boxes of blocky models, surface materials, and the
+  `VoxelBoxMover`.
+- **`type_library.tscn`** — blocky types: the attributes and their value
+  tables, the ids and lookups of a `VoxelBlockyTypeLibrary`, the rotations
+  baked from a base model, a save and a load, the id map as text and JSON,
+  and a terrain meshed with the library.
+- **`persistence.tscn`** — every stored property of every registered
+  `Resource` and `Node` class survives a save and a load: a `#[var]` on its
+  own is neither shown in the inspector nor saved, so each property is
+  exported and this check would notice one that is not.
 
 ## Android
 

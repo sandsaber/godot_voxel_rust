@@ -41,7 +41,10 @@ cd rust
 - Register it under the **canonical upstream name** with
   `#[class(rename = …)]`; keep the `GD` suffix on the Rust struct.
 - Only the three builtin-clashing classes keep the `ZN_` prefix.
-- Update the [class reference](api/class_reference.md).
+- Render the [class reference](api/class_reference.md) again rather than
+  editing it: `rust/voxel-gdext/smoke_test/class_dump.gd` dumps what the
+  extension registers and `rust/voxel-gdext/api/render_class_reference.py`
+  writes the page (the commands are in the latter's docstring).
 
 ## Tests
 

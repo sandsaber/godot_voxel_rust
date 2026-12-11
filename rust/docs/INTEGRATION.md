@@ -203,20 +203,38 @@ The repo includes a runnable Godot project that verifies the binding:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 12 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 15 checks
 ```
 
 It builds the library, copies it next to the `.gdextension`, and runs the
-twelve checks: `api_test.gd` (class registration + `#[func]` surface),
+fifteen checks: `api_test.gd` (class registration, the `#[func]` surface,
+and that every declared property is shown in the inspector or saved),
 `runtime_scene.tscn` (paging, generation and editing), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
 persistence), 3-LOD variable LOD, blocky terrain, the voxel tools (with the
-baked mesh SDF), instancer streaming, the instancer library (items, mesh
-levels of detail, removals, edits, debug draw and scene dump), the mesher API (canonical mesher
-surface: paddings, build paths, palette modes, generate_mesh_from_image,
-raycast-result members), the modifier nodes, and the LOD terrain's own
-members (look, collision by level, region extent, debug draw, scene dump).
-Requires `godot` (4.7+) on `PATH`.
+baked mesh SDF and A*), instancer streaming, the instancer library (items,
+mesh levels of detail, removals, edits, debug draw and scene dump), the
+mesher API (canonical mesher surface: paddings, build paths, palette modes,
+generate_mesh_from_image, raycast-result members), the modifier nodes, the
+LOD terrain's own members (look, collision by level, region extent, debug
+draw, scene dump), blocky parity (cube tiles through the terrain, the
+blocky library, a model's save and load, rays against collision boxes,
+surface materials, the box mover), the type library (blocky types, their
+attributes and rotations, ids, lookups, a save and a load, a terrain meshed
+with it) and persistence (every stored property of every registered class
+survives a save and a load). Requires `godot` (4.7+) on `PATH`.
+
+Run cargo from `rust/`: from anywhere else it does not find
+`rust-toolchain.toml` and builds with another compiler than the pinned one.
+
+ThreadSanitizer runs on nightly with the standard library instrumented; the
+doctests are left out, since they cannot take the flag:
+
+```sh
+cd rust
+RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test -p tsan -Zbuild-std \
+    --target x86_64-unknown-linux-gnu --lib --tests
+```
 
 ### Manual check
 

@@ -1,1352 +1,3170 @@
 # Class reference
 
-This page lists every Godot class exposed by the Rust port's GDExtension (`voxel-gdext`, 79 classes). Class names are the canonical upstream names: where a Rust binding struct carries `rename = X` in its `#[class(...)]` attribute, the Godot-visible name is `X`. The `GD` suffix seen in the Rust source (e.g. `VoxelBufferGD`) is internal to the binding crate only and never appears in GDScript or the editor. Structs without a `rename` (e.g. `VoxelTerrain`) keep their struct name as-is. Properties are `#[var]` fields plus `get_*`/`set_*` `#[func]` pairs; methods are the remaining `#[func]`s. Types use the binding's signatures (`i32`, `i64`, `f32`, `f64`, `bool`, `GString`, `PackedByteArray`, `Gd<...>`, etc.). Classes marked "*Stub: not equivalent to the upstream C++ class.*" are minimal facades with an invented functional API, not full ports.
+Every class the extension registers (78), with the members Godot
+sees. This page is rendered from the registered API, so it cannot drift from the
+code. Against upstream `44ef4bf1`: 36 classes are complete,
+27 partial, 1 deferred, and 14 exist
+only in this port.
 
-## Core storage & tools
+Classes have the names upstream gives them. Classes of the port cannot inherit
+each other: where upstream has a base class, the classes that extend it are its
+siblings here and each carries its members itself, and a node registers what
+upstream's gets from `GeometryInstance3D`.
+
+`rust/voxel-gdext/api/port_status.json` says per class what works and what does
+not, and names the test that shows it. `rust/voxel-gdext/api/render_class_reference.py`
+renders this page; its docstring has the commands.
+
+## Voxels and data
 
 ### VoxelBuffer
 
-Inherits: `RefCounted`
+Inherits `RefCounted`. **Partial**: some of what upstream gives it is not here yet.
 
-A buffer of voxel data exposing basic per-channel voxel read/write, fill and clear to GDScript.
+A cube of voxels in up to eight channels: what a generator fills, a mesher reads and a tool edits.
 
 **Methods**
 
-- `create(size_x: i32, size_y: i32, size_z: i32)`
-- `set_voxel(x: i32, y: i32, z: i32, channel: i32, value: i64)`
-- `get_voxel(x: i32, y: i32, z: i32, channel: i32) -> i64`
-- `get_size_x() -> i32`
-- `get_size_y() -> i32`
-- `get_size_z() -> i32`
-- `fill_channel(channel: i32, value: i64)`
-- `clear_channel(channel: i32, value: i64)`
+- `clear()`
+- `clear_channel(channel: int, value: int)`
+- `clear_voxel_metadata()`
+- `clear_voxel_metadata_in_area(min_pos: Vector3i, max_pos: Vector3i)`
+- `compress_uniform_channels()`
+- `copy_channel_from(other: VoxelBuffer, channel: int)`
+- `copy_channel_from_area(other: VoxelBuffer, src_min: Vector3i, src_max: Vector3i, dst_min: Vector3i, channel: int)`
+- `copy_voxel_metadata_in_area(src_buffer: VoxelBuffer, src_min_pos: Vector3i, src_max_pos: Vector3i, dst_min_pos: Vector3i)`
+- `create(sx: int, sy: int, sz: int)`
+- `create_3d_texture_from_sdf_zxy(output_format: int) -> ImageTexture3D`
+- `debug_print_sdf_y_slices(scale: float) -> Array`
+- `decompress_channel(channel: int)`
+- `downscale_to(dst: VoxelBuffer, src_min: Vector3i, src_max: Vector3i, dst_min: Vector3i)`
+- `fill(value: int, channel: int)`
+- `fill_area(value: int, min: Vector3i, max: Vector3i, channel: int)`
+- `fill_area_f(value: float, min: Vector3i, max: Vector3i, channel: int)`
+- `fill_channel(channel: int, value: int)`
+- `fill_f(value: float, channel: int)`
+- `for_each_voxel_metadata(callback: Callable)`
+- `for_each_voxel_metadata_in_area(callback: Callable, min_pos: Vector3i, max_pos: Vector3i)`
+- `get_allocator() -> int`
+- `get_block_metadata()`
+- `get_channel_as_byte_array(channel_index: int) -> PackedByteArray`
+- `get_channel_compression(channel: int) -> int`
+- `get_channel_depth(channel: int) -> int`
+- `get_size() -> Vector3i`
+- `get_size_x() -> int`
+- `get_size_y() -> int`
+- `get_size_z() -> int`
+- `get_voxel(x: int, y: int, z: int, channel: int) -> int`
+- `get_voxel_f(x: int, y: int, z: int, channel: int) -> float`
+- `get_voxel_metadata(pos: Vector3i)`
+- `get_voxel_tool() -> VoxelToolBuffer`
+- `get_voxel_v(pos: Vector3i, channel: int) -> int`
+- `is_uniform(channel: int) -> bool`
+- `mirror(axis: int)`
+- `op_add_buffer_f(other: VoxelBuffer, channel: int)`
+- `op_difference(other: VoxelBuffer, channel: int, other_channel: int)`
+- `op_intersection(other: VoxelBuffer, channel: int, other_channel: int)`
+- `op_max_buffer_f(other: VoxelBuffer, channel: int)`
+- `op_min_buffer_f(other: VoxelBuffer, channel: int)`
+- `op_mul_buffer_f(other: VoxelBuffer, channel: int)`
+- `op_mul_value_f(other: float, channel: int)`
+- `op_select_less_src_f_dst_i_values(src: VoxelBuffer, src_channel: int, threshold: float, value_if_less: int, value_if_more: int, dst_channel: int)`
+- `op_sub_buffer_f(other: VoxelBuffer, channel: int)`
+- `op_union(other: VoxelBuffer, channel: int, other_channel: int)`
+- `paste(other: VoxelBuffer, min: Vector3i, channel_mask: int)`
+- `remap_values(channel: int, map: PackedInt32Array)`
+- `rotate_90(axis: int, turns: int)`
+- `set_block_metadata(meta: Variant)`
+- `set_channel_depth(channel: int, depth: int)`
+- `set_channel_from_byte_array(channel_index: int, data: PackedByteArray) -> bool`
+- `set_voxel(value: int, x: int, y: int, z: int, channel: int)`
+- `set_voxel_f(value: float, x: int, y: int, z: int, channel: int)`
+- `set_voxel_metadata(pos: Vector3i, value: Variant)`
+- `set_voxel_v(value: int, pos: Vector3i, channel: int)`
+- `update_3d_texture_from_sdf_zxy(existing_texture: ImageTexture3D)`
+
+**Constants**
+
+`ALLOCATOR_COUNT = 2`, `ALLOCATOR_DEFAULT = 0`, `ALLOCATOR_POOL = 1`, `ALL_CHANNELS_MASK = 255`, `CHANNEL_COLOR = 2`, `CHANNEL_COLOR_BIT = 4`, `CHANNEL_DATA5 = 5`, `CHANNEL_DATA5_BIT = 32`, `CHANNEL_DATA6 = 6`, `CHANNEL_DATA6_BIT = 64`, `CHANNEL_DATA7 = 7`, `CHANNEL_DATA7_BIT = 128`, `CHANNEL_INDICES = 3`, `CHANNEL_INDICES_BIT = 8`, `CHANNEL_SDF = 1`, `CHANNEL_SDF_BIT = 2`, `CHANNEL_TYPE = 0`, `CHANNEL_TYPE_BIT = 1`, `CHANNEL_WEIGHTS = 4`, `CHANNEL_WEIGHTS_BIT = 16`, `COMPRESSION_COUNT = 2`, `COMPRESSION_NONE = 0`, `COMPRESSION_UNIFORM = 1`, `DEPTH_16_BIT = 1`, `DEPTH_32_BIT = 2`, `DEPTH_64_BIT = 3`, `DEPTH_8_BIT = 0`, `DEPTH_COUNT = 4`, `MAX_CHANNELS = 8`, `MAX_SIZE = 65535`
+
+**This port's own:** `clear_channel(channel: int, value: int)`, `fill_channel(channel: int, value: int)`, `get_size_x() -> int`, `get_size_y() -> int`, `get_size_z() -> int`, `op_difference(other: VoxelBuffer, channel: int, other_channel: int)`, `op_intersection(other: VoxelBuffer, channel: int, other_channel: int)`, `op_union(other: VoxelBuffer, channel: int, other_channel: int)`, `paste(other: VoxelBuffer, min: Vector3i, channel_mask: int)`
+
 
 ### VoxelFormat
 
-Inherits: `Resource`
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-Channel depth configuration for a `VoxelBuffer`; maps each of the 8 channels to a bit depth (8/16/32/64).
-
-**Methods**
-
-- `set_channel_depth(index: i32, depth: i32)` — `depth`: 0 = Bit8, 1 = Bit16, 2 = Bit32, 3 = Bit64
-- `get_channel_depth(index: i32) -> i32` — returns 0–3, or -1 for an invalid index
-
-### VoxelToolBuffer
-
-Inherits: `RefCounted`
-
-A voxel editing tool over an owned `VoxelBuffer`, providing sphere, box and single-voxel edits on a selected channel.
+The bit depth of each of the eight channels. `configure_buffer` and `create_buffer` give a buffer those depths.
 
 **Methods**
 
-- `create_buffer(size_x: i32, size_y: i32, size_z: i32)`
-- `set_channel(channel: i32)`
-- `do_sphere(cx: f64, cy: f64, cz: f64, radius: f64, mode: i32, value: i64)` — `mode`: 0 = Add, 1 = Remove, 2 = Set
-- `do_box(min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32, mode: i32, value: i64)`
-- `set_voxel(x: i32, y: i32, z: i32, value: i64)`
-- `get_voxel(x: i32, y: i32, z: i32) -> i64`
-
-### VoxelToolTerrain
-
-Returned by `VoxelTerrain.get_voxel_tool()` / `VoxelLodTerrain.get_voxel_tool()`. Live editing tool bound to the terrain core; edits are batched per overlapping data block.
-
-- `do_sphere(center: Vector3, radius: f32, mode: i32)` — use `VoxelToolTerrain.MODE_ADD` / `MODE_REMOVE` constants (upstream is `do_sphere(position, radius)` with a `mode` property; ours takes the mode inline)
-- `do_box(min: Vector3i, max: Vector3i, mode: i32)`
-- `do_hemisphere(center: Vector3, radius: f32, flat_direction: Vector3, smoothness: f32, mode: i32)`
-- `do_smooth(center: Vector3, radius: f32, blur_radius: i32)`
-- `do_paste(position: Vector3i, buffer: VoxelBuffer, channel_mask: i32)` — pastes channels and per-voxel metadata (upstream argument order)
-- `set_voxel(position: Vector3i, value: i64)`
-- `get_value() -> i64` — value used by Set-mode operations
-- `set_seed(seed: i64)` / `get_seed()` — random-tick draw seed
-- `set_voxel_metadata(position: Vector3i, value: Variant)` / `get_voxel_metadata(position: Vector3i) -> Variant`
-- `for_each_voxel_metadata_in_area(aabb: Aabb, callback: Callable)`
-- `run_blocky_random_tick(aabb: Aabb, count: i32, callback: Callable, batch_count: i32, tags_mask: i32)`
-
-### VoxelBlockSerializer
-
-Inherits: `RefCounted`
-
-Utility for serializing/deserializing voxel blocks to/from bytes, plain (block format v4) and LZ4-compressed.
-
-**Methods**
-
-- `create_buffer(sx: i32, sy: i32, sz: i32)`
-- `set_voxel(x: i32, y: i32, z: i32, channel: i32, value: i64)`
-- `get_voxel(x: i32, y: i32, z: i32, channel: i32) -> i64`
-- `serialize() -> PackedByteArray`
-- `deserialize(data: PackedByteArray) -> bool`
-- `serialize_compressed() -> PackedByteArray`
-- `decompress_and_deserialize(data: PackedByteArray) -> bool`
-
-### VoxelCompressedData
-
-Inherits: `RefCounted`
-
-Compressed voxel data envelope (None / LZ4 big-endian / LZ4), as used by region files.
+- `_get_data() -> Array`
+- `_set_data(data: Array)`
+- `configure_buffer(buffer: VoxelBuffer)`
+- `create_buffer(size: Vector3i) -> VoxelBuffer`
+- `get_channel_depth(channel_index: int) -> int`
+- `get_color_depth() -> int`
+- `get_indices_depth() -> int`
+- `get_sdf_depth() -> int`
+- `get_type_depth() -> int`
+- `set_channel_depth(channel_index: int, depth: int)`
+- `set_color_depth(depth: int)`
+- `set_indices_depth(depth: int)`
+- `set_sdf_depth(depth: int)`
+- `set_type_depth(depth: int)`
 
 **Properties**
 
-- `compression_mode: i32` — 0 = None, 1 = Lz4Be, 2 = Lz4
+- `_data: Array` = [1, 1, 0, 1, 1, 0, 0, 0] *(saved, not in the inspector)*
+- `color_depth: int` = 0 *(inspector only, not saved)*
+- `indices_depth: int` = 1 *(inspector only, not saved)*
+- `sdf_depth: int` = 1 *(inspector only, not saved)*
+- `type_depth: int` = 1 *(inspector only, not saved)*
+
+**This port's own:** `get_color_depth() -> int`, `get_indices_depth() -> int`, `get_sdf_depth() -> int`, `get_type_depth() -> int`, `set_color_depth(depth: int)`, `set_indices_depth(depth: int)`, `set_sdf_depth(depth: int)`, `set_type_depth(depth: int)`
+
+
+### VoxelColorPalette
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+The 256 colors the cubes mesher maps channel values to.
+
+**Methods**
+
+- `clear()`
+- `get_color(index: int) -> Color`
+- `get_colors() -> PackedColorArray`
+- `get_data() -> PackedInt32Array`
+- `set_color(index: int, color: Color)`
+- `set_colors(colors: PackedColorArray)`
+- `set_data(data: PackedInt32Array)`
+
+**Properties**
+
+- `colors: PackedColorArray` = PackedColorArray(0, 0, 0, 0, 1, 1, 1, 1, 0, 0... *(inspector only, not saved)*
+- `data: PackedInt32Array` = PackedInt32Array(0, -1, 255, 255, 255, 255, 2... *(saved, not in the inspector)*
+
+**Constants**
+
+`MAX_COLORS = 256`
+
+**This port's own:** `clear()`
+
+
+### VoxelCompressedData
+
+Inherits `RefCounted`. This port's own class, with no counterpart upstream.
+
+A byte string and the compression it is stored with; `compress_bytes` and `decompress_bytes` convert between them.
 
 **Methods**
 
 - `compress_bytes(data: PackedByteArray) -> PackedByteArray`
 - `decompress_bytes(data: PackedByteArray) -> PackedByteArray`
+- `get_compression_mode() -> int`
+- `set_compression_mode(mode: int)`
 
-## Terrain & viewers
 
-### VoxelNode
+### VoxelBlockSerializer
 
-Inherits: `Node3D`
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
 
-The base upstream gives its terrain nodes. gdext classes cannot inherit each other, so `VoxelTerrain` and `VoxelLodTerrain` are registered as its siblings, each carrying these members itself, and there they work. A `VoxelNode` of its own holds no voxels: it keeps its properties, `get_voxel_tool` answers `null`, and `convert_to_nodes` answers `null` with an error, as upstream does.
-
-**Properties**
-
-- `generator: Resource`, `mesher: Resource`, `stream: Resource`, `format: VoxelFormat`
-- `render_layers_mask: int` (default 1), `gi_mode: int` (a `GeometryInstance3D.GIMode`, disabled by default), `cast_shadow: int` (a `ShadowCastingSetting`, on by default): the look of the meshes. Their accessors are `get_render_layers_mask`/`set_render_layers_mask`, `get_gi_mode`/`set_gi_mode` and `get_shadow_casting`/`set_shadow_casting`.
-- `auto_load: bool`, `max_view_distance: int`
+Writes the voxels of a `VoxelBuffer` to bytes and reads them back, compressed or not.
 
 **Methods**
 
-- `get_voxel_tool() -> VoxelTool`: `null` here
-- `save_modified_blocks() -> VoxelSaveCompletionTracker`: complete at once, there is nothing to save
-- `convert_to_nodes(flags) -> Node3D`: `null` here. The terrains build the nodes.
-- `is_streaming() -> bool`, `get_view_distance_blocks() -> int`
+- `create_buffer(sx: int, sy: int, sz: int)`
+- `decompress_and_deserialize(data: PackedByteArray) -> bool`
+- `deserialize(data: PackedByteArray) -> bool`
+- `deserialize_from_byte_array(bytes: PackedByteArray, voxel_buffer: VoxelBuffer, decompress: bool)`
+- `deserialize_from_stream_peer(peer: StreamPeer, voxel_buffer: VoxelBuffer, size: int, decompress: bool)`
+- `get_voxel(x: int, y: int, z: int, channel: int) -> int`
+- `serialize() -> PackedByteArray`
+- `serialize_compressed() -> PackedByteArray`
+- `serialize_to_byte_array(voxel_buffer: VoxelBuffer, compress: int) -> PackedByteArray`
+- `serialize_to_stream_peer(peer: StreamPeer, voxel_buffer: VoxelBuffer, compress: int) -> int`
+- `set_voxel(x: int, y: int, z: int, channel: int, value: int)`
 
 **Constants**
 
-- `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`: what `convert_to_nodes` brings beyond the shown blocks. The terrains bind them too.
+`COMPRESSION_LZ4 = 1`, `COMPRESSION_NONE = 0`, `COMPRESSION_ZSTD = 2`
 
-### VoxelTerrain
+**This port's own:** `create_buffer(sx: int, sy: int, sz: int)`, `decompress_and_deserialize(data: PackedByteArray) -> bool`, `deserialize(data: PackedByteArray) -> bool`, `get_voxel(x: int, y: int, z: int, channel: int) -> int`, `serialize() -> PackedByteArray`, `serialize_compressed() -> PackedByteArray`, `set_voxel(x: int, y: int, z: int, channel: int, value: int)`
 
-Inherits: `Node3D`
-
-The terrain of one level of detail. Around each `VoxelViewer` child it loads data blocks of 16³ voxels, meshes them with its mesher (transvoxel by default), and shows one `MeshInstance3D` per mesh block, with a `StaticBody3D` for its collider. In the editor a viewer makes it stream only with `enabled_in_editor`.
-
-**Properties**
-
-- `generator: Resource`, `mesher: Resource`, `stream: Resource`
-- `bounds: AABB`: the volume it streams within
-- `max_view_distance: int`: the limit of its viewers
-- `lod_count: int`: 1
-- `mesh_block_size: int`: 16. `set_mesh_block_size` keeps it: this port meshes blocks of the data block size, where upstream also takes 32.
-- `material_override: Material`
-- `generate_collisions: bool`: on by default. `collision_layer`, `collision_mask` and `collision_margin` go to every collider.
-- `render_layers_mask: int`, `gi_mode: int`, `cast_shadow: int`: the look of every mesh block, as it is created and when changed.
-- `automatic_loading_enabled: bool`
-- `area_edit_notification_enabled: bool`, `block_enter_notification_enabled: bool`: see the virtual methods
-- `debug_draw_enabled`, `debug_draw_volume_bounds`, `debug_draw_visual_and_collision_blocks`, `debug_draw_voxel_metadata`: the debug draw, below
-- `debug_draw_shadow_occluders`: kept, not honored, as no shadow occluders are generated
-- `use_gpu_generation`: refused with an error, the GPU path being deferred
-
-**Debug draw**
-
-With `debug_draw_enabled` (or `debug_set_draw_enabled`), a child `__voxel_debug_draw` draws lines, and turning it off takes them away. Each flag adds its boxes, with `debug_set_draw_flag(flag, enabled)` and `debug_get_draw_flag(flag)`: the bounds of the volume, one box per block that has a mesh or a collider (yellow when it has both, green for the mesh alone, red for the collider alone, black for a block loaded with neither), and one unit box per voxel that has metadata.
-
-**Methods**
-
-- `get_voxel_tool() -> VoxelToolTerrain`
-- `get_statistics() -> Dictionary`: the upstream keys, among them `updated_blocks`, `blocks_loaded`, `blocks_unloaded`, `meshes_built`, `meshes_dropped`
-- `get_mesh_block_count() -> int`, `get_mesh_block_locations() -> PackedInt32Array` (`[x, y, z, lod]` per block), `get_mesh_revision() -> int`
-- `get_data_block_size() -> int`, `voxel_to_data_block(voxel_pos) -> Vector3i`, `data_block_to_voxel(block_pos) -> Vector3i`
-- `has_data_block(block_position) -> bool`, `try_set_block_data(position, voxels) -> bool`
-- `is_area_meshed(area_in_voxels) -> bool`: whether meshing went through every block of the area. An empty area counts as meshed.
-- `save_block(position)`, `save_modified_blocks() -> VoxelSaveCompletionTracker`, `flush_pending_saves() -> bool`
-- `get_viewer_network_peer_ids_in_area(area_origin, area_size) -> PackedInt32Array`: the `network_peer_id` of each viewer whose reach meets the area, in the terrain's voxel space
-- `convert_to_nodes(flags) -> Node3D`: the terrain as plain nodes, not in any tree. A `Node3D` with the name and transform of the terrain holds a `MeshInstance3D` per shown block, named `Block_{x}_{y}_{z}`, with the look of the terrain. The `NODE_CONVERSION_INCLUDE_*` flags bring the hidden blocks, the material, and what a child `VoxelInstancer` shows.
-- `set_voxel_sdf(world_x, world_y, world_z, value) -> bool`, `get_voxel_sdf(world_x, world_y, world_z) -> float`
-- `raycast(origin_x, origin_y, origin_z, dir_x, dir_y, dir_z, max_distance) -> PackedFloat32Array`: `[x, y, z, hit]` in the terrain's voxel space, with `hit` 1.0 on a hit
-- `get_bounds() -> AABB`, `set_bounds(bounds)`
-- `_on_area_edited(area_origin, area_size)`, `_on_data_block_entered(info: VoxelDataBlockEnterInfo)`: virtual. The first runs for each edit when `area_edit_notification_enabled`. The second runs for each data block the terrain loads when `block_enter_notification_enabled`, and otherwise for each block entering the reach of a viewer with `requires_data_block_notifications`.
-
-**Signals**
-
-- `block_loaded(position: Vector3i)`, `block_unloaded(position: Vector3i)`, `mesh_block_entered(position: Vector3i)`, `mesh_block_exited(position: Vector3i)`
-
-**Constants**
-
-- `DEBUG_DRAW_VOLUME_BOUNDS = 0`, `DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS = 1`, `DEBUG_DRAW_VOXEL_METADATA = 2`, `DEBUG_DRAW_FLAGS_COUNT = 3`
-- `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`
-
-### VoxelLodTerrain
-
-Inherits: `Node3D`
-
-The terrain of several levels of detail: `lod_count` of them, each twice as coarse as the one before, out to `lod_distance` voxels of the last level around each `VoxelViewer` child. Blocks of a level cover 16³ voxels of that level. It meshes with transvoxel by default and shows one `MeshInstance3D` per mesh block, with a `StaticBody3D` for its collider.
-
-**Properties**
-
-- `generator: Resource`, `mesher: Resource`, `stream: Resource`, `material: Material`
-- `lod_count: int`, `lod_distance: float`, `secondary_lod_distance: float`, `view_distance: int`, `voxel_bounds: AABB`
-- `mesh_block_size: int`: 16
-- `generate_collisions: bool`: on by default. `collision_lod_count: int` picks the levels that get colliders, from level 0: 0 for all of them, and a change reaches the blocks shown. `collision_layer`, `collision_mask`, `collision_margin` go to every collider.
-- `render_layers_mask: int`, `gi_mode: int`, `cast_shadow: int`: the look of every mesh block.
-- `collision_update_delay: int`: how long a block's collider waits, in milliseconds, between two updates, at most 4000. Its meshes still show at once; the collider takes the newest when the delay passed.
-- `process_callback: int`: `PROCESS_CALLBACK_IDLE` (default), `PROCESS_CALLBACK_PHYSICS` or `PROCESS_CALLBACK_DISABLED`.
-- `debug_draw_enabled` and the `debug_draw_*` flags, below.
-- `streaming_system: int`: always `STREAMING_SYSTEM_CLIPBOX`, the only system ported. The legacy octree system is refused with an error.
-- `threaded_update_enabled`, `full_load_mode_enabled`, `lod_fade_duration`: refused with an error and kept off, as is `use_gpu_generation`. This port already loads, generates and meshes on threads, and has no shaders.
-- `cache_generated_blocks`: kept. Upstream stores it too at the pinned commit, where nothing reads it.
-- Kept, not honored, as they need the GPU path: `debug_draw_shadow_occluders` and the `normalmap_*` properties.
-
-**Debug draw**
-
-With `debug_draw_enabled` (or `debug_set_draw_enabled`), a child `__voxel_debug_draw` draws lines, and turning it off takes them away. Each flag adds its boxes, with `debug_set_draw_flag(flag, enabled)` and `debug_get_draw_flag(flag)`: the resident blocks as octree nodes, the bounds of the volume, one box per level of detail around each viewer, one box per edited block, one unit box per voxel with metadata, the bounds of each modifier in blue, and one box per block by what it does, loaded or active. Blocks are yellow when they show a mesh and a collider, green for the mesh alone, red for the collider alone, black when loaded for neither. Two flags linger ten frames and fade to black: `DEBUG_DRAW_MESH_UPDATES` draws a cyan box per mesh an edit rebuilt, `DEBUG_DRAW_EDIT_BOXES` a yellow box per area edited. At most 4096 boxes are drawn.
-
-**Methods**
-
-- `get_voxel_tool() -> VoxelToolLodTerrain`
-- `get_statistics() -> Dictionary`, `get_mesh_block_count() -> int`, `get_mesh_block_locations() -> PackedInt32Array` (`[x, y, z, lod]` per block)
-- `get_data_block_size() -> int`, `get_data_block_region_extent() -> int`: how far in data blocks, on each side of a viewer, the finest blocks may load
-- `is_area_meshed(area_in_voxels, lod_index) -> bool`, `voxel_to_data_block_position(voxel_position, lod_index) -> Vector3i`, `voxel_to_mesh_block_position(voxel_position, lod_index) -> Vector3i`
-- `save_modified_blocks() -> VoxelSaveCompletionTracker`, `flush_pending_saves() -> bool`
-- `get_process_callback() -> int`, `set_process_callback(mode)`
-- `get_collision_update_delay() -> int`, `set_collision_update_delay(delay)`
-- `convert_to_nodes(flags) -> Node3D`: as `VoxelTerrain.convert_to_nodes` builds them, with a child `LOD{i}` per level and blocks named `Block_{x}_{y}_{z}_LOD{i}`
-- `debug_dump_as_scene(path, include_instancer) -> int`: saves every block of every level, shown or not, as a scene at `path`. `OK` when saved, an `Error` otherwise.
-- `debug_get_data_block_count() -> int`, `debug_get_data_block_info(block_pos, lod) -> Dictionary` (`loading_state`)
-- `debug_get_mesh_block_count() -> int`, `debug_get_mesh_block_info(block_pos, lod) -> Dictionary` (`loaded`, `meshed`, `visible`, `visual_active`, `collision_active`, `mesh_state`, `transition_mask`, `recomputed_transition_mask`)
-- `debug_get_octrees_detailed() -> Array`: `{ "position": Vector3i, "lod": int, "size": int, "visual_active": bool, "collision_active": bool }` per octree node. `get_octree_node_count() -> int`
-- `debug_print_sdf_top_down(center, extents) -> Array`: one LA8 image per level, a slice of the signed distance through `center`, `extents.x` by `extents.z` voxels around it, at most 64 per side. Transparent where the block is not loaded.
-- `debug_raycast_mesh_block(origin, dir) -> Array`: `{ "position": Vector3i, "lod": int }` per meshed block the world-space ray meets first at its level
-
-**Signals**
-
-- `block_loaded(position: Vector3i)`, `block_unloaded(position: Vector3i)`, `mesh_block_entered(position: Vector3i)`, `mesh_block_exited(position: Vector3i)`
-
-**Constants**
-
-- `DEBUG_DRAW_OCTREE_NODES = 0`, `DEBUG_DRAW_OCTREE_BOUNDS = 1`, `DEBUG_DRAW_MESH_UPDATES = 2`, `DEBUG_DRAW_EDIT_BOXES = 3`, `DEBUG_DRAW_VOLUME_BOUNDS = 4`, `DEBUG_DRAW_EDITED_BLOCKS = 5`, `DEBUG_DRAW_MODIFIER_BOUNDS = 6`, `DEBUG_DRAW_ACTIVE_MESH_BLOCKS = 7`, `DEBUG_DRAW_VIEWER_CLIPBOXES = 8`, `DEBUG_DRAW_LOADED_VISUAL_AND_COLLISION_BLOCKS = 9`, `DEBUG_DRAW_ACTIVE_VISUAL_AND_COLLISION_BLOCKS = 10`, `DEBUG_DRAW_VOXEL_METADATA = 11`, `DEBUG_DRAW_FLAGS_COUNT = 12`
-- `PROCESS_CALLBACK_IDLE = 0`, `PROCESS_CALLBACK_PHYSICS = 1`, `PROCESS_CALLBACK_DISABLED = 2`
-- `STREAMING_SYSTEM_LEGACY_OCTREE = 0`, `STREAMING_SYSTEM_CLIPBOX = 1`
-- `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`
-
-### VoxelViewer
-
-Inherits: `Node3D`
-
-Makes the terrain it is a child of load around it: `view_distance` voxels on each side, within the terrain's maximum, `view_distance_vertical_ratio` times that upwards and downwards, and only what it asks for with `requires_visuals` and `requires_collisions`. `network_peer_id` is the network peer it stands for, 0 when it is not networked, told by `VoxelTerrain.get_viewer_network_peer_ids_in_area`. With `requires_data_block_notifications`, the terrain's `_on_data_block_entered` runs for each block entering its reach, with that peer. In the editor it streams the terrain only with `enabled_in_editor`.
-
-**Properties**
-
-- `view_distance: int` (default 128), `view_distance_vertical_ratio: float` (default 1.0)
-- `requires_visuals: bool` (default true), `requires_collisions: bool` (default true), `requires_data_block_notifications: bool` (default false)
-- `network_peer_id: int` (default 0), `enabled_in_editor: bool` (default false)
-
-**Methods**
-
-- `get_view_distance() -> int`, `set_view_distance(distance)`
-- `get_view_distance_vertical_ratio() -> float`, `set_view_distance_vertical_ratio(ratio)`
-- `is_requiring_visuals() -> bool`, `set_requires_visuals(enabled)`
-- `is_requiring_collisions() -> bool`, `set_requires_collisions(enabled)`
-- `is_requiring_data_block_notifications() -> bool`, `set_requires_data_block_notifications(enabled)`
-- `get_network_peer_id() -> int`, `set_network_peer_id(id)`
-- `is_enabled_in_editor() -> bool`, `set_enabled_in_editor(enabled)`
-
-### VoxelTerrainStats
-
-Inherits: `RefCounted`
-
-Cumulative terrain statistics snapshot emitted by `VoxelTerrain` for debug display.
-
-**Properties**
-
-- `blocks_loaded: i64`
-- `blocks_unloaded: i64`
-- `meshes_built: i64`
-- `meshes_dropped: i64`
-
-### VoxelDataBlockEnterInfo
-
-Inherits: `RefCounted`
-
-What `_on_data_block_entered` receives when a data block enters the area of a `VoxelViewer` or the terrain loads it: the block, its level, whether its voxels were edited, the voxels, and the network peer of the viewer that asked for the notification, 0 when the terrain asks for every block. A block a generator filled does not count as edited.
-
-**Methods**
-
-- `get_position() -> Vector3i`, `get_lod_index() -> int`
-- `are_voxels_edited() -> bool`
-- `get_voxels() -> VoxelBuffer`
-- `get_network_peer_id() -> int`
-
-### VoxelSaveCompletionTracker
-
-Inherits: `RefCounted`
-
-Tracks completion of save operations so scripts can await terrain persistence.
-
-**Methods**
-
-- `mark_pending()`
-- `mark_done()`
-- `get_pending_count() -> i32`
-- `get_is_done() -> bool`
 
 ### VoxelRaycastResult
 
-Inherits: `RefCounted`
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
 
-Result of an SDF voxel raycast: hit position, previous position, distance along the ray and hit normal.
-
-**Properties**
-
-- `hit_x: i32`
-- `hit_y: i32`
-- `hit_z: i32`
-- `prev_x: i32`
-- `prev_y: i32`
-- `prev_z: i32`
-- `distance: f32`
-- `normal_x: i32`
-- `normal_y: i32`
-- `normal_z: i32`
+What the `raycast` of a tool answers: the voxel hit, the one before it, the distance to the surface and the normal of the face entered. Read-only.
 
 **Methods**
 
 - `did_hit() -> bool`
-- `get_hit_position() -> PackedInt32Array`
+- `get_distance() -> float`
+- `get_normal() -> Vector3`
+- `get_position() -> Vector3i`
+- `get_previous_position() -> Vector3i`
+
+**Properties**
+
+- `distance: float` = 0.0
+- `normal: Vector3` = Vector3(0, 0, 0)
+- `position: Vector3i` = Vector3i(0, 0, 0)
+- `previous_position: Vector3i` = Vector3i(0, 0, 0)
+
+**This port's own:** `did_hit() -> bool`
+
 
 ### VoxelBlockRaycastResult
 
-Inherits: `RefCounted`
+Inherits `RefCounted`. This port's own class, with no counterpart upstream.
 
-Result of a blocky (non-SDF) voxel raycast.
-
-**Properties**
-
-- `voxel_id: i64`
-- `hit_x: i32`
-- `hit_y: i32`
-- `hit_z: i32`
+A raycast hit that also keeps the id of the voxel. No tool answers it yet.
 
 **Methods**
 
 - `did_hit() -> bool`
 - `get_hit_position() -> PackedInt32Array`
-
-### VoxelBoxMover
-
-Inherits: `Node3D`
-
-Moves a box through terrain, stamping box edits into a `VoxelBuffer`'s Type channel along the path.
-
-*Stub: not equivalent to the upstream C++ class.* Invented carving-path API; the upstream class is a box-vs-terrain movement utility.
+- `get_hit_x() -> int`
+- `get_hit_y() -> int`
+- `get_hit_z() -> int`
+- `get_voxel_id() -> int`
+- `set_hit_x(hit_x: int)`
+- `set_hit_y(hit_y: int)`
+- `set_hit_z(hit_z: int)`
+- `set_voxel_id(voxel_id: int)`
 
 **Properties**
 
-- `box_size: f32` — half-size of the stamping box in voxel units
+- `hit_x: int` = 0
+- `hit_y: int` = 0
+- `hit_z: int` = 0
+- `voxel_id: int` = 0
+
+
+### VoxelDataBlockEnterInfo
+
+Inherits `RefCounted`. **Partial**: some of what upstream gives it is not here yet.
+
+What `_on_data_block_entered` gives: the position and level of the block, whether its voxels were edited, the voxels, and the peer of the viewer that asked.
 
 **Methods**
 
-- `carve_path(buffer: Gd<RefCounted>, origin_x: i32, target_x: i32, target_y: i32, target_z: i32) -> i64` — returns the number of steps stamped, or -1 if `buffer` is not a `VoxelBuffer`
+- `are_voxels_edited() -> bool`
+- `get_block_x() -> int`
+- `get_block_y() -> int`
+- `get_block_z() -> int`
+- `get_lod() -> int`
+- `get_lod_index() -> int`
+- `get_lod_level() -> int`
+- `get_network_peer_id() -> int`
+- `get_original_position() -> bool`
+- `get_position() -> Vector3i`
+- `get_voxels() -> VoxelBuffer`
+- `is_at_origin() -> bool`
+- `set_block_x(block_x: int)`
+- `set_block_y(block_y: int)`
+- `set_block_z(block_z: int)`
+- `set_lod(lod: int)`
+- `set_original_position(original_position: bool)`
 
-### VoxelAStarGrid3D
+**Properties**
 
-Inherits: `RefCounted`
+- `block_x: int` = 0
+- `block_y: int` = 0
+- `block_z: int` = 0
+- `lod: int` = 0
+- `original_position: bool` = false
 
-Walkability queries over voxel terrain data.
+**This port's own:** `get_block_x() -> int`, `get_block_y() -> int`, `get_block_z() -> int`, `get_lod() -> int`, `get_lod_level() -> int`, `get_original_position() -> bool`, `is_at_origin() -> bool`, `set_block_x(block_x: int)`, `set_block_y(block_y: int)`, `set_block_z(block_z: int)`, `set_lod(lod: int)`, `set_original_position(original_position: bool)`, `block_x`, `block_y`, `block_z`, `lod`, `original_position`
 
-*Stub: not equivalent to the upstream C++ class.* The pathfinding engine is not ported; only ground-walking walkability checks over a `VoxelBuffer` are provided.
+
+### VoxelSaveCompletionTracker
+
+Inherits `RefCounted`. **Partial**: some of what upstream gives it is not here yet.
+
+Tells when the modified blocks a save is writing are all written.
 
 **Methods**
 
-- `is_walkable(buffer: Gd<RefCounted>, x: i32, y: i32, z: i32) -> bool`
-- `count_walkable(buffer: Gd<RefCounted>) -> i64`
+- `get_is_done() -> bool`
+- `get_pending_count() -> int`
+- `get_remaining_tasks() -> int`
+- `get_total_tasks() -> int`
+- `is_aborted() -> bool`
+- `is_complete() -> bool`
+- `mark_done()`
+- `mark_pending()`
+
+**This port's own:** `get_is_done() -> bool`, `get_pending_count() -> int`, `mark_done()`, `mark_pending()`
+
+
+### VoxelTaskIndicator
+
+Inherits `RefCounted`. This port's own class, with no counterpart upstream.
+
+Counts the tasks in flight; `is_busy()` is true while there are any.
+
+**Methods**
+
+- `add_task()`
+- `get_task_count() -> int`
+- `is_busy() -> bool`
+- `remove_task()`
+- `set_task_count(task_count: int)`
+
+**Properties**
+
+- `task_count: int` = 0
+
+
+## Terrains
+
+### VoxelTerrain
+
+Inherits `Node3D`. **Partial**: some of what upstream gives it is not here yet.
+
+A terrain of one level of detail. It loads, generates, meshes and unloads the blocks around each viewer, and an edit remeshes the blocks it touches.
+
+**Methods**
+
+- `_on_area_edited(area_origin: Vector3i, area_size: Vector3i)`
+- `_on_data_block_entered(info: VoxelDataBlockEnterInfo)`
+- `convert_to_nodes(flags: int) -> Node3D`
+- `data_block_to_voxel(block_pos: Vector3i) -> Vector3i`
+- `debug_get_draw_flag(flag_index: int) -> bool`
+- `debug_get_draw_shadow_occluders() -> bool`
+- `debug_is_draw_enabled() -> bool`
+- `debug_set_draw_enabled(enabled: bool)`
+- `debug_set_draw_flag(flag_index: int, enabled: bool)`
+- `debug_set_draw_shadow_occluders(enabled: bool)`
+- `flush_pending_saves() -> bool`
+- `get_area_edit_notification_enabled() -> bool`
+- `get_block_enter_notification_enabled() -> bool`
+- `get_bounds() -> AABB`
+- `get_cast_shadow() -> int`
+- `get_collision_layer() -> int`
+- `get_collision_margin() -> float`
+- `get_collision_mask() -> int`
+- `get_data_block_size() -> int`
+- `get_debug_draw_enabled() -> bool`
+- `get_debug_draw_shadow_occluders() -> bool`
+- `get_debug_draw_visual_and_collision_blocks() -> bool`
+- `get_debug_draw_volume_bounds() -> bool`
+- `get_debug_draw_voxel_metadata() -> bool`
+- `get_format() -> Resource`
+- `get_generate_collision() -> bool`
+- `get_generate_collisions() -> bool`
+- `get_generator() -> Resource`
+- `get_generator_use_gpu() -> bool`
+- `get_gi_mode() -> int`
+- `get_lod_count() -> int`
+- `get_material_override() -> Material`
+- `get_max_view_distance() -> int`
+- `get_mesh_block_count() -> int`
+- `get_mesh_block_locations() -> PackedInt32Array`
+- `get_mesh_block_size() -> int`
+- `get_mesh_revision() -> int`
+- `get_mesher() -> Resource`
+- `get_render_layers_mask() -> int`
+- `get_statistics() -> Dictionary`
+- `get_stream() -> Resource`
+- `get_version() -> String`
+- `get_viewer_network_peer_ids_in_area(area_origin: Vector3i, area_size: Vector3i) -> PackedInt32Array`
+- `get_voxel_sdf(world_x: int, world_y: int, world_z: int) -> float`
+- `get_voxel_tool() -> VoxelToolTerrain`
+- `has_data_block(block_position: Vector3i) -> bool`
+- `is_area_edit_notification_enabled() -> bool`
+- `is_area_meshed(area_in_voxels: AABB) -> bool`
+- `is_automatic_loading_enabled() -> bool`
+- `is_block_enter_notification_enabled() -> bool`
+- `raycast(origin_x: float, origin_y: float, origin_z: float, dir_x: float, dir_y: float, dir_z: float, max_distance: float) -> PackedFloat32Array`
+- `save_block(position: Vector3i)`
+- `save_modified_blocks() -> VoxelSaveCompletionTracker`
+- `set_area_edit_notification_enabled(enabled: bool)`
+- `set_automatic_loading_enabled(enabled: bool)`
+- `set_block_enter_notification_enabled(enabled: bool)`
+- `set_bounds(bounds: AABB)`
+- `set_cast_shadow(mode: int)`
+- `set_collision_layer(layer: int)`
+- `set_collision_margin(margin: float)`
+- `set_collision_mask(mask: int)`
+- `set_debug_draw_enabled(enabled: bool)`
+- `set_debug_draw_shadow_occluders(enabled: bool)`
+- `set_debug_draw_visual_and_collision_blocks(enabled: bool)`
+- `set_debug_draw_volume_bounds(enabled: bool)`
+- `set_debug_draw_voxel_metadata(enabled: bool)`
+- `set_format(value: Resource)`
+- `set_generate_collision(enabled: bool)`
+- `set_generate_collisions(enabled: bool)`
+- `set_generator(value: Resource)`
+- `set_generator_use_gpu(enabled: bool)`
+- `set_gi_mode(mode: int)`
+- `set_lod_count(count: int)`
+- `set_material_override(value: Material)`
+- `set_max_view_distance(distance: int)`
+- `set_mesh_block_size(size: int)`
+- `set_mesher(value: Resource)`
+- `set_render_layers_mask(mask: int)`
+- `set_stream(value: Resource)`
+- `set_voxel_sdf(world_x: int, world_y: int, world_z: int, value: float) -> bool`
+- `try_set_block_data(position: Vector3i, voxels: VoxelBuffer) -> bool`
+- `voxel_to_data_block(voxel_pos: Vector3) -> Vector3i`
+
+**Properties**
+
+- `area_edit_notification_enabled: bool` = false
+- `automatic_loading_enabled: bool` = true
+- `block_enter_notification_enabled: bool` = false
+- `bounds: AABB` = AABB(-512, -512, -512, 2048, 2048, 2048)
+- `cast_shadow: int` = 1
+- `collision_layer: int` = 1
+- `collision_margin: float` = 0.04
+- `collision_mask: int` = 1
+- `debug_draw_enabled: bool` = false *(inspector only, not saved)*
+- `debug_draw_shadow_occluders: bool` = false *(inspector only, not saved)*
+- `debug_draw_visual_and_collision_blocks: bool` = false *(inspector only, not saved)*
+- `debug_draw_volume_bounds: bool` = false *(inspector only, not saved)*
+- `debug_draw_voxel_metadata: bool` = false *(inspector only, not saved)*
+- `format: Resource` = null
+- `generate_collisions: bool` = true
+- `generator: Resource` = null
+- `gi_mode: int` = 0
+- `material_override: Material` = null
+- `max_view_distance: int` = 192
+- `mesh_block_size: int` = 16
+- `mesher: Resource` = null
+- `render_layers_mask: int` = 1
+- `stream: Resource` = null
+- `use_gpu_generation: bool` = false
+
+**Signals**
+
+- `block_loaded(position: Vector3i)`
+- `block_unloaded(position: Vector3i)`
+- `mesh_block_entered(position: Vector3i)`
+- `mesh_block_exited(position: Vector3i)`
+
+**Constants**
+
+`DEBUG_DRAW_FLAGS_COUNT = 3`, `DEBUG_DRAW_VISUAL_AND_COLLISION_BLOCKS = 1`, `DEBUG_DRAW_VOLUME_BOUNDS = 0`, `DEBUG_DRAW_VOXEL_METADATA = 2`, `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`
+
+**This port's own:** `flush_pending_saves() -> bool`, `get_area_edit_notification_enabled() -> bool`, `get_block_enter_notification_enabled() -> bool`, `get_debug_draw_enabled() -> bool`, `get_debug_draw_shadow_occluders() -> bool`, `get_debug_draw_visual_and_collision_blocks() -> bool`, `get_debug_draw_volume_bounds() -> bool`, `get_debug_draw_voxel_metadata() -> bool`, `get_generate_collision() -> bool`, `get_lod_count() -> int`, `get_mesh_block_count() -> int`, `get_mesh_block_locations() -> PackedInt32Array`, `get_mesh_revision() -> int`, `get_version() -> String`, `get_voxel_sdf(world_x: int, world_y: int, world_z: int) -> float`, `raycast(origin_x: float, origin_y: float, origin_z: float, dir_x: float, dir_y: float, dir_z: float, max_distance: float) -> PackedFloat32Array`, `set_debug_draw_enabled(enabled: bool)`, `set_debug_draw_shadow_occluders(enabled: bool)`, `set_debug_draw_visual_and_collision_blocks(enabled: bool)`, `set_debug_draw_volume_bounds(enabled: bool)`, `set_debug_draw_voxel_metadata(enabled: bool)`, `set_generate_collision(enabled: bool)`, `set_lod_count(count: int)`, `set_voxel_sdf(world_x: int, world_y: int, world_z: int, value: float) -> bool`
+
+
+### VoxelLodTerrain
+
+Inherits `Node3D`. **Partial**: some of what upstream gives it is not here yet.
+
+A terrain of several levels of detail, split and joined as viewers move.
+
+**Methods**
+
+- `convert_to_nodes(flags: int) -> Node3D`
+- `debug_dump_as_scene(path: String, include_instancer: bool) -> int`
+- `debug_get_data_block_count() -> int`
+- `debug_get_data_block_info(block_pos: Vector3, lod: int) -> Dictionary`
+- `debug_get_draw_flag(flag_index: int) -> bool`
+- `debug_get_draw_shadow_occluders() -> bool`
+- `debug_get_mesh_block_count() -> int`
+- `debug_get_mesh_block_info(block_pos: Vector3, lod: int) -> Dictionary`
+- `debug_get_octrees_detailed() -> Array`
+- `debug_is_draw_enabled() -> bool`
+- `debug_print_sdf_top_down(center: Vector3i, extents: Vector3i) -> Array`
+- `debug_raycast_mesh_block(origin: Vector3, dir: Vector3) -> Array`
+- `debug_set_draw_enabled(enabled: bool)`
+- `debug_set_draw_flag(flag_index: int, enabled: bool)`
+- `debug_set_draw_shadow_occluders(enabled: bool)`
+- `flush_pending_saves() -> bool`
+- `get_cache_generated_blocks() -> bool`
+- `get_cast_shadow() -> int`
+- `get_collision_layer() -> int`
+- `get_collision_lod_count() -> int`
+- `get_collision_margin() -> float`
+- `get_collision_mask() -> int`
+- `get_collision_update_delay() -> int`
+- `get_data_block_region_extent() -> int`
+- `get_data_block_size() -> int`
+- `get_debug_draw_active_mesh_blocks() -> bool`
+- `get_debug_draw_active_visual_and_collision_blocks() -> bool`
+- `get_debug_draw_edit_boxes() -> bool`
+- `get_debug_draw_edited_blocks() -> bool`
+- `get_debug_draw_loaded_visual_and_collision_blocks() -> bool`
+- `get_debug_draw_mesh_updates() -> bool`
+- `get_debug_draw_modifier_bounds() -> bool`
+- `get_debug_draw_octree_bounds() -> bool`
+- `get_debug_draw_octree_nodes() -> bool`
+- `get_debug_draw_viewer_clipboxes() -> bool`
+- `get_debug_draw_volume_bounds() -> bool`
+- `get_debug_draw_voxel_metadata() -> bool`
+- `get_format() -> Resource`
+- `get_generate_collision() -> bool`
+- `get_generate_collisions() -> bool`
+- `get_generator() -> Resource`
+- `get_generator_use_gpu() -> bool`
+- `get_gi_mode() -> int`
+- `get_lod_count() -> int`
+- `get_lod_distance() -> float`
+- `get_lod_fade_duration() -> float`
+- `get_material() -> Material`
+- `get_material_override()`
+- `get_mesh_block_count() -> int`
+- `get_mesh_block_locations() -> PackedInt32Array`
+- `get_mesh_block_size() -> int`
+- `get_mesh_revision() -> int`
+- `get_mesher() -> Resource`
+- `get_normalmap_begin_lod_index() -> int`
+- `get_normalmap_generator_override()`
+- `get_normalmap_generator_override_begin_lod_index() -> int`
+- `get_normalmap_max_deviation_degrees() -> int`
+- `get_normalmap_tile_resolution_max() -> int`
+- `get_normalmap_tile_resolution_min() -> int`
+- `get_normalmap_use_gpu() -> bool`
+- `get_octahedral_normal_encoding() -> bool`
+- `get_octree_node_count() -> int`
+- `get_process_callback() -> int`
+- `get_render_layers_mask() -> int`
+- `get_secondary_lod_distance() -> float`
+- `get_statistics() -> Dictionary`
+- `get_stream() -> Resource`
+- `get_streaming_system() -> int`
+- `get_version() -> String`
+- `get_view_distance() -> int`
+- `get_voxel_bounds() -> AABB`
+- `get_voxel_tool() -> VoxelToolLodTerrain`
+- `is_area_meshed(area_in_voxels: AABB, lod_index: int) -> bool`
+- `is_full_load_mode_enabled() -> bool`
+- `is_normalmap_enabled() -> bool`
+- `is_threaded_update_enabled() -> bool`
+- `save_modified_blocks() -> VoxelSaveCompletionTracker`
+- `set_cache_generated_blocks(enabled: bool)`
+- `set_cast_shadow(mode: int)`
+- `set_collision_layer(layer: int)`
+- `set_collision_lod_count(count: int)`
+- `set_collision_margin(margin: float)`
+- `set_collision_mask(mask: int)`
+- `set_collision_update_delay(delay: int)`
+- `set_debug_draw_active_mesh_blocks(enabled: bool)`
+- `set_debug_draw_active_visual_and_collision_blocks(enabled: bool)`
+- `set_debug_draw_edit_boxes(enabled: bool)`
+- `set_debug_draw_edited_blocks(enabled: bool)`
+- `set_debug_draw_loaded_visual_and_collision_blocks(enabled: bool)`
+- `set_debug_draw_mesh_updates(enabled: bool)`
+- `set_debug_draw_modifier_bounds(enabled: bool)`
+- `set_debug_draw_octree_bounds(enabled: bool)`
+- `set_debug_draw_octree_nodes(enabled: bool)`
+- `set_debug_draw_viewer_clipboxes(enabled: bool)`
+- `set_debug_draw_volume_bounds(enabled: bool)`
+- `set_debug_draw_voxel_metadata(enabled: bool)`
+- `set_format(value: Resource)`
+- `set_full_load_mode_enabled(enabled: bool)`
+- `set_generate_collision(enabled: bool)`
+- `set_generate_collisions(enabled: bool)`
+- `set_generator(value: Resource)`
+- `set_generator_use_gpu(enabled: bool)`
+- `set_gi_mode(mode: int)`
+- `set_lod_count(count: int)`
+- `set_lod_distance(distance: float)`
+- `set_lod_fade_duration(duration: float)`
+- `set_material(value: Material)`
+- `set_material_override(value: Material)`
+- `set_mesh_block_size(size: int)`
+- `set_mesher(value: Resource)`
+- `set_normalmap_begin_lod_index(index: int)`
+- `set_normalmap_enabled(enabled: bool)`
+- `set_normalmap_generator_override(generator_override: Resource)`
+- `set_normalmap_generator_override_begin_lod_index(lod_index: int)`
+- `set_normalmap_max_deviation_degrees(degrees: int)`
+- `set_normalmap_tile_resolution_max(resolution: int)`
+- `set_normalmap_tile_resolution_min(resolution: int)`
+- `set_normalmap_use_gpu(enabled: bool)`
+- `set_octahedral_normal_encoding(enabled: bool)`
+- `set_process_callback(mode: int)`
+- `set_render_layers_mask(mask: int)`
+- `set_secondary_lod_distance(distance: float)`
+- `set_stream(value: Resource)`
+- `set_streaming_system(system: int)`
+- `set_threaded_update_enabled(enabled: bool)`
+- `set_view_distance(distance: int)`
+- `set_voxel_bounds(bounds: AABB)`
+- `voxel_to_data_block_position(voxel_position: Vector3, lod_index: int) -> Vector3i`
+- `voxel_to_mesh_block_position(voxel_position: Vector3, lod_index: int) -> Vector3i`
+
+**Properties**
+
+- `cache_generated_blocks: bool` = false
+- `cast_shadow: int` = 1
+- `collision_layer: int` = 1
+- `collision_lod_count: int` = 0
+- `collision_margin: float` = 0.04
+- `collision_mask: int` = 1
+- `collision_update_delay: int` = 0
+- `debug_draw_active_mesh_blocks: bool` = false *(inspector only, not saved)*
+- `debug_draw_active_visual_and_collision_blocks: bool` = false *(inspector only, not saved)*
+- `debug_draw_edit_boxes: bool` = false *(inspector only, not saved)*
+- `debug_draw_edited_blocks: bool` = false *(inspector only, not saved)*
+- `debug_draw_enabled: bool` = false *(inspector only, not saved)*
+- `debug_draw_loaded_visual_and_collision_blocks: bool` = false *(inspector only, not saved)*
+- `debug_draw_mesh_updates: bool` = false *(inspector only, not saved)*
+- `debug_draw_modifier_bounds: bool` = false *(inspector only, not saved)*
+- `debug_draw_octree_bounds: bool` = false *(inspector only, not saved)*
+- `debug_draw_octree_nodes: bool` = false *(inspector only, not saved)*
+- `debug_draw_shadow_occluders: bool` = false *(inspector only, not saved)*
+- `debug_draw_viewer_clipboxes: bool` = false *(inspector only, not saved)*
+- `debug_draw_volume_bounds: bool` = false *(inspector only, not saved)*
+- `debug_draw_voxel_metadata: bool` = false *(inspector only, not saved)*
+- `format: Resource` = null
+- `full_load_mode_enabled: bool` = false
+- `generate_collisions: bool` = true
+- `generator: Resource` = null
+- `gi_mode: int` = 0
+- `lod_count: int` = 4
+- `lod_distance: float` = 64.0
+- `lod_fade_duration: float` = 0.0
+- `material: Material` = null
+- `mesh_block_size: int` = 16
+- `mesher: Resource` = null
+- `normalmap_begin_lod_index: int` = 2
+- `normalmap_enabled: bool` = false
+- `normalmap_max_deviation_degrees: int` = 60
+- `normalmap_octahedral_encoding_enabled: bool` = false
+- `normalmap_tile_resolution_max: int` = 8
+- `normalmap_tile_resolution_min: int` = 4
+- `normalmap_use_gpu: bool` = false
+- `render_layers_mask: int` = 1
+- `secondary_lod_distance: float` = 48.0
+- `stream: Resource` = null
+- `streaming_system: int` = 1
+- `threaded_update_enabled: bool` = false
+- `use_gpu_generation: bool` = false
+- `view_distance: int` = 512
+- `voxel_bounds: AABB` = AABB(-512, -512, -512, 2560, 2560, 2560)
+
+**Signals**
+
+- `block_loaded(position: Vector3i)`
+- `block_unloaded(position: Vector3i)`
+- `mesh_block_entered(position: Vector3i)`
+- `mesh_block_exited(position: Vector3i)`
+
+**Constants**
+
+`DEBUG_DRAW_ACTIVE_MESH_BLOCKS = 7`, `DEBUG_DRAW_ACTIVE_VISUAL_AND_COLLISION_BLOCKS = 10`, `DEBUG_DRAW_EDITED_BLOCKS = 5`, `DEBUG_DRAW_EDIT_BOXES = 3`, `DEBUG_DRAW_FLAGS_COUNT = 12`, `DEBUG_DRAW_LOADED_VISUAL_AND_COLLISION_BLOCKS = 9`, `DEBUG_DRAW_MESH_UPDATES = 2`, `DEBUG_DRAW_MODIFIER_BOUNDS = 6`, `DEBUG_DRAW_OCTREE_BOUNDS = 1`, `DEBUG_DRAW_OCTREE_NODES = 0`, `DEBUG_DRAW_VIEWER_CLIPBOXES = 8`, `DEBUG_DRAW_VOLUME_BOUNDS = 4`, `DEBUG_DRAW_VOXEL_METADATA = 11`, `NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`, `PROCESS_CALLBACK_DISABLED = 2`, `PROCESS_CALLBACK_IDLE = 0`, `PROCESS_CALLBACK_PHYSICS = 1`, `STREAMING_SYSTEM_CLIPBOX = 1`, `STREAMING_SYSTEM_LEGACY_OCTREE = 0`
+
+**This port's own:** `flush_pending_saves() -> bool`, `get_debug_draw_active_mesh_blocks() -> bool`, `get_debug_draw_active_visual_and_collision_blocks() -> bool`, `get_debug_draw_edit_boxes() -> bool`, `get_debug_draw_edited_blocks() -> bool`, `get_debug_draw_loaded_visual_and_collision_blocks() -> bool`, `get_debug_draw_mesh_updates() -> bool`, `get_debug_draw_modifier_bounds() -> bool`, `get_debug_draw_octree_bounds() -> bool`, `get_debug_draw_octree_nodes() -> bool`, `get_debug_draw_viewer_clipboxes() -> bool`, `get_debug_draw_volume_bounds() -> bool`, `get_debug_draw_voxel_metadata() -> bool`, `get_generate_collision() -> bool`, `get_material_override()`, `get_mesh_block_count() -> int`, `get_mesh_block_locations() -> PackedInt32Array`, `get_mesh_revision() -> int`, `get_octree_node_count() -> int`, `get_version() -> String`, `set_debug_draw_active_mesh_blocks(enabled: bool)`, `set_debug_draw_active_visual_and_collision_blocks(enabled: bool)`, `set_debug_draw_edit_boxes(enabled: bool)`, `set_debug_draw_edited_blocks(enabled: bool)`, `set_debug_draw_loaded_visual_and_collision_blocks(enabled: bool)`, `set_debug_draw_mesh_updates(enabled: bool)`, `set_debug_draw_modifier_bounds(enabled: bool)`, `set_debug_draw_octree_bounds(enabled: bool)`, `set_debug_draw_octree_nodes(enabled: bool)`, `set_debug_draw_viewer_clipboxes(enabled: bool)`, `set_debug_draw_volume_bounds(enabled: bool)`, `set_debug_draw_voxel_metadata(enabled: bool)`, `set_generate_collision(enabled: bool)`, `set_material_override(value: Material)`, `block_loaded(...)`, `block_unloaded(...)`, `mesh_block_entered(...)`, `mesh_block_exited(...)`, `DEBUG_DRAW_VOXEL_METADATA`
+
+
+### VoxelViewer
+
+Inherits `Node3D`. **Complete**: it has every member upstream gives it.
+
+What a terrain loads around: its distances set the box, and it says whether it wants meshes and colliders there.
+
+**Methods**
+
+- `get_network_peer_id() -> int`
+- `get_view_distance() -> int`
+- `get_view_distance_vertical_ratio() -> float`
+- `is_enabled_in_editor() -> bool`
+- `is_requiring_collisions() -> bool`
+- `is_requiring_data_block_notifications() -> bool`
+- `is_requiring_visuals() -> bool`
+- `set_enabled_in_editor(enabled: bool)`
+- `set_network_peer_id(id: int)`
+- `set_requires_collisions(enabled: bool)`
+- `set_requires_data_block_notifications(enabled: bool)`
+- `set_requires_visuals(enabled: bool)`
+- `set_view_distance(distance: int)`
+- `set_view_distance_vertical_ratio(ratio: float)`
+
+**Properties**
+
+- `enabled_in_editor: bool` = false
+- `network_peer_id: int` = 0
+- `requires_collisions: bool` = true
+- `requires_data_block_notifications: bool` = false
+- `requires_visuals: bool` = true
+- `view_distance: int` = 128
+- `view_distance_vertical_ratio: float` = 1.0
+
+**This port's own:** `network_peer_id`
+
+
+### VoxelNode
+
+Inherits `Node3D`. **Partial**: some of what upstream gives it is not here yet.
+
+The base upstream gives its terrain nodes. The terrains are its siblings here and carry its members themselves; on a `VoxelNode` of its own they are kept but do nothing.
+
+**Methods**
+
+- `convert_to_nodes(flags: int) -> Node3D`
+- `get_auto_load() -> bool`
+- `get_format() -> VoxelFormat`
+- `get_generator() -> Resource`
+- `get_gi_mode() -> int`
+- `get_max_view_distance() -> int`
+- `get_mesher() -> Resource`
+- `get_render_layers_mask() -> int`
+- `get_shadow_casting() -> int`
+- `get_stream() -> Resource`
+- `get_view_distance_blocks() -> int`
+- `get_voxel_tool() -> VoxelTool`
+- `is_streaming() -> bool`
+- `save_modified_blocks() -> VoxelSaveCompletionTracker`
+- `set_auto_load(auto_load: bool)`
+- `set_format(format: VoxelFormat)`
+- `set_generator(generator: Resource)`
+- `set_gi_mode(mode: int)`
+- `set_max_view_distance(max_view_distance: int)`
+- `set_mesher(mesher: Resource)`
+- `set_render_layers_mask(mask: int)`
+- `set_shadow_casting(mode: int)`
+- `set_stream(stream: Resource)`
+
+**Properties**
+
+- `auto_load: bool` = true
+- `cast_shadow: int` = 1
+- `format: VoxelFormat` = null
+- `generator: Resource` = null
+- `gi_mode: int` = 0
+- `max_view_distance: int` = 192
+- `mesher: Resource` = null
+- `render_layers_mask: int` = 1
+- `stream: Resource` = null
+
+**Constants**
+
+`NODE_CONVERSION_INCLUDE_INSTANCER = 1`, `NODE_CONVERSION_INCLUDE_INVISIBLE_BLOCKS = 2`, `NODE_CONVERSION_INCLUDE_MATERIAL_OVERRIDES = 4`
+
+**This port's own:** `get_auto_load() -> bool`, `get_max_view_distance() -> int`, `get_view_distance_blocks() -> int`, `is_streaming() -> bool`, `set_auto_load(auto_load: bool)`, `set_max_view_distance(max_view_distance: int)`, `auto_load`, `max_view_distance`
+
+
+### VoxelEngine
+
+Inherits `Object`. **Partial**: some of what upstream gives it is not here yet.
+
+The foundation under the terrains: the threads tasks run on, with their count, stats and pending work, and the version of the module. A plain `Object`.
+
+**Methods**
+
+- `get_pending_count() -> int`
+- `get_stats() -> Dictionary`
+- `get_thread_count() -> int`
+- `get_threaded_graphics_resource_building_enabled() -> bool`
+- `get_version_edition() -> String`
+- `get_version_git_hash() -> String`
+- `get_version_major() -> int`
+- `get_version_minor() -> int`
+- `get_version_patch() -> int`
+- `get_version_status() -> String`
+- `get_version_v() -> Vector3i`
+- `process() -> int`
+- `run_tests(options: Dictionary)`
+- `set_thread_count(count: int)`
+- `start()`
+- `stop()`
+- `wait_for_all()`
+
+**Constants**
+
+`VOXEL_VERSION_MAJOR = 1`, `VOXEL_VERSION_MINOR = 2`, `VOXEL_VERSION_PATCH = 0`
+
+**This port's own:** `get_pending_count() -> int`, `process() -> int`, `start()`, `stop()`, `wait_for_all()`, `VOXEL_VERSION_MAJOR`, `VOXEL_VERSION_MINOR`, `VOXEL_VERSION_PATCH`
+
+
+### VoxelTerrainReplicator
+
+Inherits `Node`. This port's own class, with no counterpart upstream.
+
+Takes the edited blocks of an authoritative terrain and applies them on another, over a transport a script provides.
+
+**Methods**
+
+- `get_role() -> int`
+- `poll_outbound(peer_id: int) -> Array`
+- `receive_frame(frame: PackedByteArray) -> bool`
+- `remove_peer(peer_id: int)`
+- `reset_client()`
+- `set_peer_area(peer_id: int, center: Vector3, radius_blocks: int)`
+- `set_role(role: int)`
+
+**Properties**
+
+- `role: int` = 0
+
+**Constants**
+
+`ROLE_CLIENT = 1`, `ROLE_SERVER = 0`
+
 
 ## Generators
 
 ### VoxelGenerator
 
-Inherits: `Resource`
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
-Abstract base resource for voxel generators (subclasses: Waves, Flat, Noise, Heightmap, Graph).
-
-*Stub: not equivalent to the upstream C++ class.* Marker base with a single category getter; no generation API.
+The base of the generators: `generate_block` on it does nothing.
 
 **Methods**
 
-- `get_category() -> GString`
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `get_category() -> String`
 
-### VoxelGeneratorWaves
+**This port's own:** `get_category() -> String`
 
-Inherits: `Resource`
-
-A simple SDF terrain generator producing rolling waves along the X axis.
-
-**Properties**
-
-- `amplitude: f32`
-- `frequency: f32`
-- `period: f32`
 
 ### VoxelGeneratorFlat
 
-Inherits: `Resource`
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
-A flat terrain generator filling the SDF as a horizontal plane at a given height.
+A flat ground: every voxel below `height` is solid.
+
+**Methods**
+
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `get_channel() -> int`
+- `get_height() -> float`
+- `get_height_int() -> int`
+- `get_voxel_type() -> int`
+- `set_channel(value: int)`
+- `set_height(value: float)`
+- `set_height_int(value: int)`
+- `set_voxel_type(value: int)`
 
 **Properties**
 
-- `height: i64`
+- `channel: int` = 1
+- `height: float` = 0.0
+- `height_int: int` = 0
+- `voxel_type: int` = 1
+
+**This port's own:** `get_height_int() -> int`, `set_height_int(value: int)`, `height_int`
+
+
+### VoxelGeneratorWaves
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A ground of waves, by `pattern_size` and `pattern_offset`.
+
+**Methods**
+
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `get_amplitude() -> float`
+- `get_channel() -> int`
+- `get_frequency() -> float`
+- `get_height_range() -> float`
+- `get_height_start() -> float`
+- `get_iso_scale() -> float`
+- `get_offset() -> Vector2i`
+- `get_pattern_offset() -> Vector2`
+- `get_pattern_size() -> Vector2`
+- `get_period() -> float`
+- `set_amplitude(value: float)`
+- `set_channel(value: int)`
+- `set_frequency(value: float)`
+- `set_height_range(value: float)`
+- `set_height_start(value: float)`
+- `set_iso_scale(value: float)`
+- `set_offset(value: Vector2i)`
+- `set_pattern_offset(value: Vector2)`
+- `set_pattern_size(value: Vector2)`
+- `set_period(value: float)`
+
+**Properties**
+
+- `amplitude: float` = 30.0
+- `channel: int` = 1
+- `frequency: float` = 0.02
+- `height_range: float` = 30.0
+- `height_start: float` = -50.0
+- `iso_scale: float` = 1.0
+- `offset: Vector2i` = Vector2i(0, 0)
+- `pattern_offset: Vector2` = Vector2(0, 0)
+- `pattern_size: Vector2` = Vector2(30, 30)
+- `period: float` = 30.0
+
+**This port's own:** `get_amplitude() -> float`, `get_frequency() -> float`, `get_period() -> float`, `set_amplitude(value: float)`, `set_frequency(value: float)`, `set_period(value: float)`, `amplitude`, `frequency`, `period`
+
+
+### VoxelGeneratorNoise2D
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+A heightmap terrain from a 2D noise, shaped by a curve.
+
+**Methods**
+
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `get_channel() -> int`
+- `get_curve() -> Resource`
+- `get_height_range() -> float`
+- `get_height_start() -> float`
+- `get_iso_scale() -> float`
+- `get_noise() -> Resource`
+- `get_offset() -> Vector2i`
+- `set_channel(value: int)`
+- `set_curve(value: Resource)`
+- `set_height_range(value: float)`
+- `set_height_start(value: float)`
+- `set_iso_scale(value: float)`
+- `set_noise(value: Resource)`
+- `set_offset(value: Vector2i)`
+
+**Properties**
+
+- `channel: int` = 1
+- `curve: Resource` = null
+- `height_range: float` = 200.0
+- `height_start: float` = -50.0
+- `iso_scale: float` = 1.0
+- `noise: Resource` = null
+- `offset: Vector2i` = Vector2i(0, 0)
+
 
 ### VoxelGeneratorNoise
 
-- `seed: int` — generation seed
-- `set_frequency(f)` / `set_height_start(f)` / `set_height_range(f)`
-- `set_channel(i)` — 0 = TYPE, 1 = SDF (default)
-- `noise` — stored but not consumed; configure `seed`/`frequency` directly
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
-Inherits: `Resource`
-
-A 3D noise terrain generator producing caves and overhangs via 3D FastNoiseLite.
-
-**Properties**
-
-- `seed: i64`
-- `frequency: f32`
-- `height_start: f32`
-- `height_range: f32`
-
-### VoxelGeneratorHeightmap
-
-Inherits: `Resource`
-
-A heightmap terrain generator driven by 2D noise, producing rolling hills with controllable seed, frequency and height range.
-
-**Properties**
-
-- `seed: i64`
-- `frequency: f32`
-- `height_range: f32`
+A terrain from a 3D noise: `height_start` and `height_range` pick an isosurface of it.
 
 **Methods**
 
-- `sample_height(x: f32, z: f32) -> f32`
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `get_channel() -> int`
+- `get_frequency() -> float`
+- `get_height_range() -> float`
+- `get_height_start() -> float`
+- `get_noise() -> Resource`
+- `get_seed() -> int`
+- `set_channel(value: int)`
+- `set_frequency(value: float)`
+- `set_height_range(value: float)`
+- `set_height_start(value: float)`
+- `set_noise(value: Resource)`
+- `set_seed(seed: int)`
+
+**Properties**
+
+- `channel: int` = 1
+- `frequency: float` = 0.05
+- `height_range: float` = 200.0
+- `height_start: float` = -100.0
+- `noise: Resource` = null
+- `seed: int` = 0
+
+**This port's own:** `get_frequency() -> float`, `get_seed() -> int`, `set_frequency(value: float)`, `set_seed(seed: int)`, `frequency`, `seed`
+
 
 ### VoxelGeneratorImage
 
-Inherits: `Resource`
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
-A heightmap terrain generator driven by an image: pixel luminance becomes terrain height (`height_start + luminance * height_range`). Writes SDF (smooth) or Type (blocky) data depending on `channel`, so it can drive both transvoxel and cubes terrain.
-
-**Properties**
-
-- `height_range: f32`
-- `height_start: f32`
-- `channel: i32` — `0` = Type (blocky), `1` = Sdf (smooth)
-- `repeat: bool` — tile the image instead of clamping at its edges
+A terrain whose heights are the red channel of an image.
 
 **Methods**
 
-- `set_image(image: Gd<Image>) -> bool` — loads heights from a Godot `Image` (Rec. 709 luminance)
-- `set_heights(data: PackedByteArray, width: i32, height: i32) -> bool` — loads heights from raw bytes (`0..255`), row-major
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `get_channel() -> int`
+- `get_height_range() -> float`
+- `get_height_start() -> float`
+- `get_image() -> Image`
+- `get_iso_scale() -> float`
+- `get_offset() -> Vector2i`
+- `get_repeat() -> bool`
 - `has_image() -> bool`
+- `is_blur_enabled() -> bool`
+- `set_blur_enabled(value: bool)`
+- `set_channel(channel: int)`
+- `set_height_range(height_range: float)`
+- `set_height_start(height_start: float)`
+- `set_heights(data: PackedByteArray, width: int, height: int) -> bool`
+- `set_image(image: Image)`
+- `set_image_checked(image: Image) -> bool`
+- `set_iso_scale(value: float)`
+- `set_offset(offset: Vector2i)`
+- `set_repeat(repeat: bool)`
+
+**Properties**
+
+- `blur_enabled: bool` = false
+- `channel: int` = 1
+- `height_range: float` = 200.0
+- `height_start: float` = -50.0
+- `image: Image` = null
+- `iso_scale: float` = 1.0
+- `offset: Vector2i` = Vector2i(0, 0)
+- `repeat: bool` = true
+
+**This port's own:** `get_repeat() -> bool`, `has_image() -> bool`, `set_heights(data: PackedByteArray, width: int, height: int) -> bool`, `set_image_checked(image: Image) -> bool`, `set_repeat(repeat: bool)`, `repeat`
+
+
+### VoxelGeneratorHeightmap
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A terrain from a heightmap a script provides.
+
+**Methods**
+
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `get_channel() -> int`
+- `get_frequency() -> float`
+- `get_height_range() -> float`
+- `get_height_start() -> float`
+- `get_iso_scale() -> float`
+- `get_offset() -> Vector2i`
+- `get_seed() -> int`
+- `sample_height(x: float, z: float) -> float`
+- `set_channel(value: int)`
+- `set_frequency(value: float)`
+- `set_height_range(value: float)`
+- `set_height_start(value: float)`
+- `set_iso_scale(value: float)`
+- `set_offset(value: Vector2i)`
+- `set_seed(seed: int)`
+
+**Properties**
+
+- `channel: int` = 1
+- `frequency: float` = 0.02
+- `height_range: float` = 30.0
+- `height_start: float` = -50.0
+- `iso_scale: float` = 1.0
+- `offset: Vector2i` = Vector2i(0, 0)
+- `seed: int` = 0
+
+**This port's own:** `get_frequency() -> float`, `get_seed() -> int`, `sample_height(x: float, z: float) -> float`, `set_frequency(value: float)`, `set_seed(seed: int)`, `frequency`, `seed`
+
 
 ### VoxelGeneratorGraph
 
-Inherits: `Resource`
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-A graph-based terrain generator: build a node graph programmatically, compile it, and let it drive terrain (or sample it standalone).
+A terrain from a graph of nodes, built by script or loaded from the graph editor.
 
 **Methods**
 
-- `clear_graph()` — remove all nodes from the graph under construction
-- `add_node(kind: GString, a: i64, b: i64, c: i64, d: i64, value: f32) -> i64` — append a node (`InputX/Y/Z`, `Constant`, arithmetic, SDF ops, `Noise2D/3D`, `OutputSdf`, …); port arguments are node ids, `-1` = unconnected; returns the new node id or `-1` for an unknown kind
-- `get_graph_node_count() -> i32`
-- `compile_graph() -> bool` — whether the graph compiles (no cycles / dangling ports)
-- `get_graph_json() -> GString`
-- `set_graph_json(json: GString)` — parses a compact `{"nodes":[...]}` list (`kind`/`a`/`b`/`c`/`d`/`value`/`expr`); invalid JSON logs an error and keeps the previous graph
-- `compile_and_sample(x: f32, y: f32, z: f32) -> f32` — compile the current graph and sample SDF at a world point (`NaN` on failure)
-- `sample_sphere_sdf(cx: f32, cy: f32, cz: f32, r: f32, px: f32, py: f32, pz: f32) -> f32` — standalone helper; returns the signed distance (negative = inside), or `NaN` if the graph fails to compile
-- `get_node_count() -> i32`
-- `compile() -> Dictionary` — `{success, node_id, message}`
-- `clear()` — the canonical name of `clear_graph`
-- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `add_expression_node(expression: String, x: int, y: int, z: int) -> int`
+- `add_image2d_node(width: int, height: int, fill: float, x: int, y: int) -> int`
+- `add_node(kind: String, a: int, b: int, c: int, d: int, value: float) -> int`
+- `bake_sphere_bumpmap(im: Image, ref_radius: float, sdf_min: float, sdf_max: float)`
+- `bake_sphere_normalmap(im: Image, ref_radius: float, strength: float)`
+- `clear()`
+- `clear_graph()`
+- `compile() -> Dictionary`
+- `compile_and_sample(x: float, y: float, z: float) -> float`
+- `compile_graph() -> bool`
 - `debug_analyze_range(min_pos: Vector3, max_pos: Vector3) -> Vector2`
-- `raycast_sdf_approx(ray_origin: Vector3, ray_end: Vector3, stride: f64) -> f32`
-- `generate_image_from_sdf(im: Image, transform: Transform3D, size: Vector2)`
-- `bake_sphere_bumpmap(im: Image, ref_radius: f32, sdf_min: f32, sdf_max: f32)` — height map of the SDF over a sphere, in panorama projection
-- `bake_sphere_normalmap(im: Image, ref_radius: f32, strength: f32)` — normal map of the same surface
 - `debug_load_waves_preset()`
-- `debug_measure_microseconds_per_voxel(use_singular_queries: bool) -> f32`
+- `debug_measure_microseconds_per_voxel(use_singular_queries: bool) -> float`
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `generate_image_from_sdf(im: Image, transform: Transform3D, size: Vector2)`
+- `get_graph_json() -> String`
+- `get_graph_node_count() -> int`
+- `get_node_count() -> int`
+- `get_sdf_clip_threshold() -> float`
+- `get_subdivision_size() -> int`
+- `get_texture_mode() -> int`
+- `is_debug_clipped_blocks() -> bool`
+- `is_using_optimized_execution_map() -> bool`
+- `is_using_subdivision() -> bool`
+- `is_using_xz_caching() -> bool`
+- `raycast_sdf_approx(ray_origin: Vector3, ray_end: Vector3, stride: float) -> float`
+- `sample_sphere_sdf(cx: float, cy: float, cz: float, r: float, px: float, py: float, pz: float) -> float`
+- `set_debug_clipped_blocks(enabled: bool)`
+- `set_graph_json(json: String)`
+- `set_sdf_clip_threshold(threshold: float)`
+- `set_subdivision_size(size: int)`
+- `set_texture_mode(mode: int)`
+- `set_use_optimized_execution_map(enabled: bool)`
+- `set_use_subdivision(enabled: bool)`
+- `set_use_xz_caching(enabled: bool)`
 
 **Properties**
 
-`debug_block_clipping`, `sdf_clip_threshold`, `subdivision_size`,
-`texture_mode`, `use_optimized_execution_map`, `use_subdivision`,
-`use_xz_caching` — each with its `get_`/`set_` or `is_`/`set_` pair.
-
-**Constants**
-
-`TEXTURE_MODE_MIXEL4 = 0`, `TEXTURE_MODE_SINGLE = 1`.
+- `debug_block_clipping: bool` = false
+- `sdf_clip_threshold: float` = 1.5
+- `subdivision_size: int` = 16
+- `texture_mode: int` = 0
+- `use_optimized_execution_map: bool` = true
+- `use_subdivision: bool` = true
+- `use_xz_caching: bool` = true
 
 **Signals**
 
-`node_name_changed(node_id)` — declared, not emitted yet.
+- `node_name_changed(node_id: int)`
 
-Still missing: `get_main_function()`, which needs `VoxelGraphFunction`.
+**Constants**
+
+`TEXTURE_MODE_MIXEL4 = 0`, `TEXTURE_MODE_SINGLE = 1`
+
+**This port's own:** `add_expression_node(expression: String, x: int, y: int, z: int) -> int`, `add_image2d_node(width: int, height: int, fill: float, x: int, y: int) -> int`, `add_node(kind: String, a: int, b: int, c: int, d: int, value: float) -> int`, `clear_graph()`, `compile_and_sample(x: float, y: float, z: float) -> float`, `compile_graph() -> bool`, `get_graph_json() -> String`, `get_graph_node_count() -> int`, `get_node_count() -> int`, `sample_sphere_sdf(cx: float, cy: float, cz: float, r: float, px: float, py: float, pz: float) -> float`, `set_graph_json(json: String)`
+
+**Not in this port yet:** `get_main_function() -> VoxelGraphFunction`
+
 
 ### VoxelGeneratorMultipass
 
-Inherits: `Resource`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-Multipass terrain generator (layered generation with caching).
-
-**Properties**
-
-- `pass_count: i32`
+Generators applied one after the other in passes. It is not the deferred `VoxelGeneratorMultipassCB` of upstream.
 
 **Methods**
 
-- `generate_layers(buffer: Gd<RefCounted>, layer_height: i32) -> i64` — returns the total voxels set solid, or -1 if `buffer` is not a `VoxelBuffer`
+- `generate_layers(buffer: RefCounted, layer_height: int) -> int`
+- `get_pass_count() -> int`
+- `set_pass_count(count: int)`
 
-### VoxelGraphFunction
 
-Inherits: `Resource`
+### FastNoise2
 
-A reusable function within the voxel graph editor; compiles a sub-graph and samples it.
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-**Properties**
-
-- `name: GString` — accessed explicitly through `get_function_name` / `set_function_name`
+The noise of FastNoise2, sampled in 2D and 3D and as an image.
 
 **Methods**
 
-- `compile_and_sample(px: f32, py: f32, pz: f32) -> f32` — samples a cached unit-sphere SDF function; `NaN` if compile fails
+- `generate_image(image: Image, tileable: bool)`
+- `get_cellular_distance_function() -> int`
+- `get_cellular_index0() -> int`
+- `get_cellular_index1() -> int`
+- `get_cellular_jitter() -> float`
+- `get_cellular_return_type() -> int`
+- `get_encoded_node_tree() -> String`
+- `get_fractal_gain() -> float`
+- `get_fractal_lacunarity() -> float`
+- `get_fractal_octaves() -> int`
+- `get_fractal_ping_pong_strength() -> float`
+- `get_fractal_type() -> int`
+- `get_frequency() -> float`
+- `get_noise_2d_single(pos: Vector2) -> float`
+- `get_noise_3d_single(pos: Vector3) -> float`
+- `get_noise_type() -> int`
+- `get_period() -> float`
+- `get_remap_input_max() -> float`
+- `get_remap_input_min() -> float`
+- `get_remap_output_max() -> float`
+- `get_remap_output_min() -> float`
+- `get_seed() -> int`
+- `get_simd_level() -> int`
+- `get_simd_level_name(level: int) -> String`
+- `get_terrace_multiplier() -> float`
+- `get_terrace_smoothness() -> float`
+- `is_remap_enabled() -> bool`
+- `is_terrace_enabled() -> bool`
+- `sample_2d(x: float, z: float) -> float`
+- `sample_3d(x: float, y: float, z: float) -> float`
+- `set_cellular_distance_function(value: int)`
+- `set_cellular_index0(value: int)`
+- `set_cellular_index1(value: int)`
+- `set_cellular_jitter(value: float)`
+- `set_cellular_return_type(value: int)`
+- `set_encoded_node_tree(value: String)`
+- `set_fractal_gain(value: float)`
+- `set_fractal_lacunarity(value: float)`
+- `set_fractal_octaves(value: int)`
+- `set_fractal_ping_pong_strength(value: float)`
+- `set_fractal_type(value: int)`
+- `set_frequency(value: float)`
+- `set_noise_type(value: int)`
+- `set_period(value: float)`
+- `set_remap_enabled(enabled: bool)`
+- `set_remap_input_max(value: float)`
+- `set_remap_input_min(value: float)`
+- `set_remap_output_max(value: float)`
+- `set_remap_output_min(value: float)`
+- `set_seed(seed: int)`
+- `set_terrace_enabled(enabled: bool)`
+- `set_terrace_multiplier(value: float)`
+- `set_terrace_smoothness(value: float)`
+- `update_generator()`
+
+**Properties**
+
+- `cellular_distance_function: int` = 0
+- `cellular_index0: int` = 0
+- `cellular_index1: int` = 1
+- `cellular_jitter: float` = 1.0
+- `cellular_return_type: int` = 0
+- `encoded_node_tree: String` = ""
+- `fractal_gain: float` = 0.5
+- `fractal_lacunarity: float` = 2.0
+- `fractal_octaves: int` = 3
+- `fractal_ping_pong_strength: float` = 2.0
+- `fractal_type: int` = 0
+- `frequency: float` = 0.015625
+- `noise_type: int` = 0
+- `period: float` = 64.0
+- `remap_enabled: bool` = false
+- `remap_input_max: float` = 1.0
+- `remap_input_min: float` = -1.0
+- `remap_output_max: float` = 1.0
+- `remap_output_min: float` = -1.0
+- `seed: int` = 1337
+- `terrace_enabled: bool` = false
+- `terrace_multiplier: float` = 1.0
+- `terrace_smoothness: float` = 0.0
+
+**Constants**
+
+`CELLULAR_DISTANCE_EUCLIDEAN = 0`, `CELLULAR_DISTANCE_EUCLIDEAN_SQ = 1`, `CELLULAR_DISTANCE_HYBRID = 3`, `CELLULAR_DISTANCE_MANHATTAN = 2`, `CELLULAR_DISTANCE_MAX_AXIS = 4`, `CELLULAR_RETURN_INDEX_0 = 0`, `CELLULAR_RETURN_INDEX_0_ADD_1 = 1`, `CELLULAR_RETURN_INDEX_0_DIV_1 = 4`, `CELLULAR_RETURN_INDEX_0_MUL_1 = 3`, `CELLULAR_RETURN_INDEX_0_SUB_1 = 2`, `FRACTAL_FBM = 1`, `FRACTAL_NONE = 0`, `FRACTAL_PING_PONG = 3`, `FRACTAL_RIDGED = 2`, `SIMD_AVX = 128`, `SIMD_AVX2 = 256`, `SIMD_AVX512 = 512`, `SIMD_NEON = 65536`, `SIMD_NULL = 0`, `SIMD_SCALAR = 1`, `SIMD_SSE = 2`, `SIMD_SSE2 = 4`, `SIMD_SSE3 = 8`, `SIMD_SSE41 = 32`, `SIMD_SSE42 = 64`, `SIMD_SSSE3 = 16`, `TYPE_CELLULAR = 4`, `TYPE_CELLULAR_VALUE = 6`, `TYPE_ENCODED_NODE_TREE = 5`, `TYPE_OPEN_SIMPLEX_2 = 0`, `TYPE_PERLIN = 2`, `TYPE_SIMPLEX = 1`, `TYPE_VALUE = 3`
+
+**This port's own:** `get_frequency() -> float`, `sample_2d(x: float, z: float) -> float`, `sample_3d(x: float, y: float, z: float) -> float`, `set_frequency(value: float)`, `frequency`
+
+
+### ZN_FastNoiseLite
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+The noise of FastNoiseLite, with the settings of upstream's own copy of it.
+
+**Methods**
+
+- `get_cellular_distance_function() -> int`
+- `get_cellular_jitter() -> float`
+- `get_cellular_return_type() -> int`
+- `get_fractal_gain() -> float`
+- `get_fractal_lacunarity() -> float`
+- `get_fractal_octaves() -> int`
+- `get_fractal_ping_pong_strength() -> float`
+- `get_fractal_type() -> int`
+- `get_fractal_weighted_strength() -> float`
+- `get_frequency() -> float`
+- `get_noise_2d(x: float, y: float) -> float`
+- `get_noise_2dv(position: Vector2) -> float`
+- `get_noise_3d(x: float, y: float, z: float) -> float`
+- `get_noise_3dv(position: Vector3) -> float`
+- `get_noise_type() -> int`
+- `get_period() -> float`
+- `get_rotation_type_3d() -> int`
+- `get_seed() -> int`
+- `get_warp_noise() -> ZN_FastNoiseLiteGradient`
+- `sample_2d(x: float, y: float) -> float`
+- `sample_3d(x: float, y: float, z: float) -> float`
+- `set_cellular_distance_function(value: int)`
+- `set_cellular_jitter(value: float)`
+- `set_cellular_return_type(value: int)`
+- `set_fractal_gain(value: float)`
+- `set_fractal_lacunarity(value: float)`
+- `set_fractal_octaves(value: int)`
+- `set_fractal_ping_pong_strength(value: float)`
+- `set_fractal_type(value: int)`
+- `set_fractal_weighted_strength(value: float)`
+- `set_frequency(value: float)`
+- `set_noise_type(value: int)`
+- `set_period(value: float)`
+- `set_rotation_type_3d(value: int)`
+- `set_seed(seed: int)`
+- `set_warp_noise(warp_noise: ZN_FastNoiseLiteGradient)`
+
+**Properties**
+
+- `cellular_distance_function: int` = 1
+- `cellular_jitter: float` = 1.0
+- `cellular_return_type: int` = 1
+- `fractal_gain: float` = 0.5
+- `fractal_lacunarity: float` = 2.0
+- `fractal_octaves: int` = 3
+- `fractal_ping_pong_strength: float` = 2.0
+- `fractal_type: int` = 1
+- `fractal_weighted_strength: float` = 0.0
+- `frequency: float` = 0.015625
+- `noise_type: int` = 0
+- `period: float` = 64.0
+- `rotation_type_3d: int` = 0
+- `seed: int` = 0
+- `warp_noise: ZN_FastNoiseLiteGradient` = null
+
+**Constants**
+
+`CELLULAR_DISTANCE_EUCLIDEAN = 0`, `CELLULAR_DISTANCE_EUCLIDEAN_SQ = 1`, `CELLULAR_DISTANCE_HYBRID = 3`, `CELLULAR_DISTANCE_MANHATTAN = 2`, `CELLULAR_RETURN_CELL_VALUE = 0`, `CELLULAR_RETURN_DISTANCE = 1`, `CELLULAR_RETURN_DISTANCE_2 = 2`, `CELLULAR_RETURN_DISTANCE_2_ADD = 3`, `CELLULAR_RETURN_DISTANCE_2_DIV = 6`, `CELLULAR_RETURN_DISTANCE_2_MUL = 5`, `CELLULAR_RETURN_DISTANCE_2_SUB = 4`, `FRACTAL_FBM = 1`, `FRACTAL_NONE = 0`, `FRACTAL_PING_PONG = 3`, `FRACTAL_RIDGED = 2`, `ROTATION_3D_IMPROVE_XY_PLANES = 1`, `ROTATION_3D_IMPROVE_XZ_PLANES = 2`, `ROTATION_3D_NONE = 0`, `TYPE_CELLULAR = 2`, `TYPE_OPEN_SIMPLEX_2 = 0`, `TYPE_OPEN_SIMPLEX_2S = 1`, `TYPE_PERLIN = 3`, `TYPE_VALUE = 5`, `TYPE_VALUE_CUBIC = 4`
+
+**This port's own:** `get_frequency() -> float`, `sample_2d(x: float, y: float) -> float`, `sample_3d(x: float, y: float, z: float) -> float`, `set_frequency(value: float)`, `frequency`
+
+
+### ZN_FastNoiseLiteGradient
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+The gradient of a `ZN_FastNoiseLite`, for domain warp.
+
+**Methods**
+
+- `get_amplitude() -> float`
+- `get_fractal_gain() -> float`
+- `get_fractal_lacunarity() -> float`
+- `get_fractal_octaves() -> int`
+- `get_fractal_type() -> int`
+- `get_noise_type() -> int`
+- `get_period() -> float`
+- `get_rotation_type_3d() -> int`
+- `get_seed() -> int`
+- `set_amplitude(amplitude: float)`
+- `set_fractal_gain(fractal_gain: float)`
+- `set_fractal_lacunarity(fractal_lacunarity: float)`
+- `set_fractal_octaves(fractal_octaves: int)`
+- `set_fractal_type(fractal_type: int)`
+- `set_noise_type(noise_type: int)`
+- `set_period(period: float)`
+- `set_rotation_type_3d(rotation_type_3d: int)`
+- `set_seed(seed: int)`
+- `warp_2d(position: Vector2) -> Vector2`
+- `warp_3d(position: Vector3) -> Vector3`
+
+**Properties**
+
+- `amplitude: float` = 30.0
+- `fractal_gain: float` = 0.5
+- `fractal_lacunarity: float` = 2.0
+- `fractal_octaves: int` = 3
+- `fractal_type: int` = 0
+- `noise_type: int` = 2
+- `period: float` = 64.0
+- `rotation_type_3d: int` = 0
+- `seed: int` = 0
+
+**Constants**
+
+`FRACTAL_DOMAIN_WARP_INDEPENDENT = 2`, `FRACTAL_DOMAIN_WARP_PROGRESSIVE = 1`, `FRACTAL_NONE = 0`, `ROTATION_3D_IMPROVE_XY_PLANES = 1`, `ROTATION_3D_IMPROVE_XZ_PLANES = 2`, `ROTATION_3D_NONE = 0`, `TYPE_OPEN_SIMPLEX_2 = 0`, `TYPE_OPEN_SIMPLEX_2_REDUCED = 1`, `TYPE_VALUE = 2`
+
+
+### ZN_SpotNoise
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A noise of scattered spots: cells with a jittered point each, nearest to a position or within an area.
+
+**Methods**
+
+- `count_spots(grid_size: int) -> int`
+- `get_cell_size() -> float`
+- `get_density() -> float`
+- `get_jitter() -> float`
+- `get_noise_2d(x: float, y: float) -> float`
+- `get_noise_2dv(pos: Vector2) -> float`
+- `get_noise_3d(x: float, y: float, z: float) -> float`
+- `get_noise_3dv(pos: Vector3) -> float`
+- `get_radius() -> float`
+- `get_seed() -> int`
+- `get_spot_positions_in_area_2d(rect: Rect2) -> PackedVector2Array`
+- `get_spot_positions_in_area_3d(aabb: AABB) -> PackedVector3Array`
+- `get_spot_radius() -> float`
+- `set_cell_size(value: float)`
+- `set_density(value: float)`
+- `set_jitter(value: float)`
+- `set_radius(value: float)`
+- `set_seed(seed: int)`
+- `set_spot_radius(value: float)`
+
+**Properties**
+
+- `cell_size: float` = 32.0
+- `density: float` = 0.5
+- `jitter: float` = 0.9
+- `radius: float` = 2.0
+- `seed: int` = 1337
+- `spot_radius: float` = 3.0
+
+**This port's own:** `count_spots(grid_size: int) -> int`, `get_density() -> float`, `get_radius() -> float`, `set_density(value: float)`, `set_radius(value: float)`, `density`, `radius`
+
+
+### NoisePattern2D
+
+Inherits `Resource`. This port's own class, with no counterpart upstream.
+
+A 2D noise pattern of a seed and a scale.
+
+**Methods**
+
+- `get_scale() -> float`
+- `get_seed() -> int`
+- `sample_2d(x: float, z: float) -> float`
+- `set_scale(value: float)`
+- `set_seed(seed: int)`
+
+**Properties**
+
+- `scale: float` = 1.0
+- `seed: int` = 0
+
+
+## Meshers
+
+### VoxelMesher
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+The base of the meshers. `build_mesh` on it answers `null`, as upstream's does.
+
+**Methods**
+
+- `build_mesh(voxel_buffer: VoxelBuffer, materials: Array, additional_data: Dictionary) -> Mesh`
+- `get_category() -> String`
+- `get_maximum_padding() -> int`
+- `get_minimum_padding() -> int`
+- `get_padding() -> int`
+- `set_padding(padding: int)`
+
+**Properties**
+
+- `padding: int` = 1
+
+**This port's own:** `get_category() -> String`, `get_padding() -> int`, `set_padding(padding: int)`, `padding`
+
+
+### VoxelMesherTransvoxel
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+The smooth mesher: triangles between the voxels an SDF surface separates, with transitions between levels.
+
+**Methods**
+
+- `build_mesh(voxel_buffer: VoxelBuffer, materials: Array, additional_data: Dictionary) -> Mesh`
+- `build_transition_mesh(voxel_buffer: VoxelBuffer, direction: int) -> ArrayMesh`
+- `build_triangle_count(buffer: VoxelBuffer, lod_hint: bool) -> int`
+- `build_vertex_count(buffer: VoxelBuffer, lod_hint: bool) -> int`
+- `get_edge_clamp_margin() -> float`
+- `get_maximum_padding() -> int`
+- `get_mesh_optimization_error_threshold() -> float`
+- `get_mesh_optimization_target_ratio() -> float`
+- `get_minimum_padding() -> int`
+- `get_sdf_channel() -> int`
+- `get_textures_ignore_air_voxels() -> bool`
+- `get_texturing_mode() -> int`
+- `get_transitions_enabled() -> bool`
+- `is_mesh_optimization_enabled() -> bool`
+- `set_edge_clamp_margin(value: float)`
+- `set_mesh_optimization_enabled(enabled: bool)`
+- `set_mesh_optimization_error_threshold(value: float)`
+- `set_mesh_optimization_target_ratio(value: float)`
+- `set_sdf_channel(sdf_channel: int)`
+- `set_textures_ignore_air_voxels(enabled: bool)`
+- `set_texturing_mode(mode: int)`
+- `set_transitions_enabled(enabled: bool)`
+
+**Properties**
+
+- `edge_clamp_margin: float` = 0.02
+- `mesh_optimization_enabled: bool` = false
+- `mesh_optimization_error_threshold: float` = 0.005
+- `mesh_optimization_target_ratio: float` = 0.0
+- `sdf_channel: int` = 1
+- `textures_ignore_air_voxels: bool` = false
+- `texturing_mode: int` = 0
+- `transitions_enabled: bool` = true
+
+**Constants**
+
+`TEXTURES_BLEND_4_OVER_16 = 1`, `TEXTURES_MIXEL4_S4 = 1`, `TEXTURES_NONE = 0`, `TEXTURES_SINGLE_S4 = 2`
+
+**This port's own:** `build_triangle_count(buffer: VoxelBuffer, lod_hint: bool) -> int`, `build_vertex_count(buffer: VoxelBuffer, lod_hint: bool) -> int`, `get_sdf_channel() -> int`, `set_sdf_channel(sdf_channel: int)`, `sdf_channel`
+
+
+### VoxelMesherCubes
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+Cubes, one per voxel: greedily merged, or colored from a palette.
+
+**Methods**
+
+- `_get_opaque_material() -> Material`
+- `_get_transparent_material() -> Material`
+- `_set_opaque_material(material: Material)`
+- `_set_transparent_material(material: Material)`
+- `build_mesh(voxel_buffer: VoxelBuffer, materials: Array, additional_data: Dictionary) -> Mesh`
+- `build_vertex_count(buffer: VoxelBuffer) -> int`
+- `color_channel_index() -> int`
+- `generate_mesh_from_image(image: Image, voxel_size: float) -> Mesh`
+- `get_color_channel() -> int`
+- `get_color_mode() -> int`
+- `get_greedy() -> bool`
+- `get_maximum_padding() -> int`
+- `get_minimum_padding() -> int`
+- `get_palette() -> VoxelColorPalette`
+- `is_greedy() -> bool`
+- `is_greedy_meshing_enabled() -> bool`
+- `set_color_channel(color_channel: int)`
+- `set_color_mode(mode: int)`
+- `set_greedy(greedy: bool)`
+- `set_greedy_meshing_enabled(enabled: bool)`
+- `set_material_by_index(id: int, material: Material)`
+- `set_palette(palette: VoxelColorPalette)`
+
+**Properties**
+
+- `color_channel: int` = 2
+- `color_mode: int` = 0
+- `greedy: bool` = true
+- `greedy_meshing_enabled: bool` = true
+- `opaque_material: Material` = null
+- `palette: VoxelColorPalette` = null
+- `transparent_material: Material` = null
+
+**Constants**
+
+`COLOR_MESHER_PALETTE = 1`, `COLOR_RAW = 0`, `COLOR_SHADER_PALETTE = 2`, `MATERIAL_COUNT = 2`, `MATERIAL_OPAQUE = 0`, `MATERIAL_TRANSPARENT = 1`
+
+**This port's own:** `build_vertex_count(buffer: VoxelBuffer) -> int`, `color_channel_index() -> int`, `get_color_channel() -> int`, `get_greedy() -> bool`, `is_greedy() -> bool`, `set_color_channel(color_channel: int)`, `set_greedy(greedy: bool)`, `color_channel`, `greedy`
+
+
+### VoxelMesherBlocky
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+The mesher of blocky terrain: the model of a library for each voxel value.
+
+**Methods**
+
+- `build_mesh(voxel_buffer: VoxelBuffer, materials: Array, additional_data: Dictionary) -> Mesh`
+- `build_vertex_count(buffer: VoxelBuffer) -> int`
+- `get_bake_occlusion() -> bool`
+- `get_library() -> Resource`
+- `get_maximum_padding() -> int`
+- `get_minimum_padding() -> int`
+- `get_occlusion_darkness() -> float`
+- `get_occlusion_enabled() -> bool`
+- `get_shadow_occluder_negative_x() -> bool`
+- `get_shadow_occluder_negative_y() -> bool`
+- `get_shadow_occluder_negative_z() -> bool`
+- `get_shadow_occluder_positive_x() -> bool`
+- `get_shadow_occluder_positive_y() -> bool`
+- `get_shadow_occluder_positive_z() -> bool`
+- `get_shadow_occluder_side(side: int) -> bool`
+- `get_tint_mode() -> int`
+- `get_type_channel() -> int`
+- `is_baking_occlusion() -> bool`
+- `set_bake_occlusion(bake_occlusion: bool)`
+- `set_library(library: Resource)`
+- `set_occlusion_darkness(value: float)`
+- `set_occlusion_enabled(enabled: bool)`
+- `set_shadow_occluder_negative_x(enabled: bool)`
+- `set_shadow_occluder_negative_y(enabled: bool)`
+- `set_shadow_occluder_negative_z(enabled: bool)`
+- `set_shadow_occluder_positive_x(enabled: bool)`
+- `set_shadow_occluder_positive_y(enabled: bool)`
+- `set_shadow_occluder_positive_z(enabled: bool)`
+- `set_shadow_occluder_side(side: int, enabled: bool)`
+- `set_tint_mode(mode: int)`
+- `set_type_channel(type_channel: int)`
+- `type_channel_index() -> int`
+
+**Properties**
+
+- `bake_occlusion: bool` = true
+- `library: Resource` = null
+- `occlusion_darkness: float` = 0.8
+- `occlusion_enabled: bool` = true
+- `shadow_occluder_negative_x: bool` = false
+- `shadow_occluder_negative_y: bool` = false
+- `shadow_occluder_negative_z: bool` = false
+- `shadow_occluder_positive_x: bool` = false
+- `shadow_occluder_positive_y: bool` = false
+- `shadow_occluder_positive_z: bool` = false
+- `tint_mode: int` = 0
+- `type_channel: int` = 0
+
+**Constants**
+
+`SIDE_NEGATIVE_X = 0`, `SIDE_NEGATIVE_Y = 2`, `SIDE_NEGATIVE_Z = 4`, `SIDE_POSITIVE_X = 1`, `SIDE_POSITIVE_Y = 3`, `SIDE_POSITIVE_Z = 5`, `TINT_NONE = 0`, `TINT_RAW_COLOR = 1`
+
+**This port's own:** `build_vertex_count(buffer: VoxelBuffer) -> int`, `get_bake_occlusion() -> bool`, `get_shadow_occluder_negative_x() -> bool`, `get_shadow_occluder_negative_y() -> bool`, `get_shadow_occluder_negative_z() -> bool`, `get_shadow_occluder_positive_x() -> bool`, `get_shadow_occluder_positive_y() -> bool`, `get_shadow_occluder_positive_z() -> bool`, `get_type_channel() -> int`, `is_baking_occlusion() -> bool`, `set_bake_occlusion(bake_occlusion: bool)`, `set_shadow_occluder_negative_x(enabled: bool)`, `set_shadow_occluder_negative_y(enabled: bool)`, `set_shadow_occluder_negative_z(enabled: bool)`, `set_shadow_occluder_positive_x(enabled: bool)`, `set_shadow_occluder_positive_y(enabled: bool)`, `set_shadow_occluder_positive_z(enabled: bool)`, `set_type_channel(type_channel: int)`, `type_channel_index() -> int`, `bake_occlusion`, `type_channel`
+
+
+## Blocky models and types
+
+### VoxelBlockyLibrary
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+A library of blocky models, one per voxel value: the first should be empty, so that 0 is air.
+
+**Methods**
+
+- `_on_model_changed()`
+- `add_model(model: Resource) -> int`
+- `add_solid_model(r: float, g: float, b: float) -> int`
+- `bake()`
+- `clear()`
+- `get_bake_tangents() -> bool`
+- `get_materials() -> Array`
+- `get_model(index: int) -> Resource`
+- `get_model_count() -> int`
+- `get_model_index_from_resource_name(name: String) -> int`
+- `get_models() -> Array`
+- `is_empty() -> bool`
+- `set_bake_tangents(enabled: bool)`
+- `set_models(models: Array)`
+
+**Properties**
+
+- `bake_tangents: bool` = true
+- `models: Array` = []
+
+**Constants**
+
+`MAX_MATERIALS = 65536`, `MAX_MODELS = 65536`
+
+**This port's own:** `_on_model_changed()`, `add_solid_model(r: float, g: float, b: float) -> int`, `clear()`, `get_model_count() -> int`, `is_empty() -> bool`
+
+
+### VoxelBlockyTypeLibrary
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A library of blocky types. A type has a model and attributes; each combination of their values is one model, and the library gives each a model index in an id map that is saved with it. Index 0 is kept for `air`.
+
+**Methods**
+
+- `_get_id_map_data() -> PackedStringArray`
+- `_on_dependency_changed()`
+- `_set_id_map_data(data: PackedStringArray)`
+- `add_color_type(r: float, g: float, b: float, a: float) -> int`
+- `bake()`
+- `get_bake_tangents() -> bool`
+- `get_materials() -> Array`
+- `get_model_index_default(type_name: StringName) -> int`
+- `get_model_index_single_attribute(type_name: StringName, attrib_value: Variant) -> int`
+- `get_model_index_with_attributes(type_name: StringName, attribs_dict: Dictionary) -> int`
+- `get_type_count() -> int`
+- `get_type_from_name(type_name: StringName) -> VoxelBlockyType`
+- `get_type_name_and_attributes_from_model_index(model_index: int) -> Array`
+- `get_types() -> Array`
+- `has_type(id: int) -> bool`
+- `load_id_map_from_json(json: String) -> bool`
+- `load_id_map_from_string_array(str_array: PackedStringArray) -> bool`
+- `serialize_id_map_to_json() -> String`
+- `serialize_id_map_to_string_array() -> PackedStringArray`
+- `set_bake_tangents(enabled: bool)`
+- `set_types(types: Array)`
+
+**Properties**
+
+- `_id_map_data: PackedStringArray` = PackedStringArray() *(saved, not in the inspector)*
+- `bake_tangents: bool` = true
+- `types: Array` = []
+
+**Constants**
+
+`MAX_MATERIALS = 65536`, `MAX_MODELS = 65536`
+
+**This port's own:** `_on_dependency_changed()`, `add_color_type(r: float, g: float, b: float, a: float) -> int`, `get_type_count() -> int`, `has_type(id: int) -> bool`
+
+
+### VoxelBlockyType
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+One blocky type: a base model, the attributes that give it variants, and a model for each variant that has one of its own. A variant without one is the base model, turned when the attribute is a rotation.
+
+**Methods**
+
+- `_get_variant_models_data() -> Array`
+- `_on_dependency_changed()`
+- `_set_variant_models_data(data: Array)`
+- `get_attributes() -> Array`
+- `get_base_model() -> Resource`
+- `get_rotation_attribute() -> Resource`
+- `get_unique_name() -> StringName`
+- `set_attributes(attributes: Array)`
+- `set_base_model(model: Resource)`
+- `set_unique_name(name: StringName)`
+- `set_variant_model(key: Array, model: Resource)`
+
+**Properties**
+
+- `_variant_models_data: Array` = []
+- `attributes: Array` = []
+- `base_model: Resource` = null
+- `unique_name: StringName` = &"unnamed"
+
+**Constants**
+
+`MAX_ATTRIBUTES = 4`
+
+**This port's own:** `_on_dependency_changed()`
+
+
+### VoxelBlockyModel
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+The base of the blocky models: color, transparency, collision boxes and mask, and a material and a collision switch per surface. The kinds of models are its siblings here and each carries all of it.
+
+**Methods**
+
+- `get_collision_aabbs() -> Array`
+- `get_collision_mask() -> int`
+- `get_color() -> Color`
+- `get_culls_neighbors() -> bool`
+- `get_lod_skirts_enabled() -> bool`
+- `get_material_override(index: int) -> Material`
+- `get_mesh_ortho_rotation_index() -> int`
+- `get_tags_mask() -> int`
+- `get_transparency_index() -> int`
+- `is_mesh_collision_enabled(surface_index: int) -> bool`
+- `is_random_tickable() -> bool`
+- `rotate_90(axis: int, clockwise: bool)`
+- `set_collision_aabbs(aabbs: Array)`
+- `set_collision_mask(mask: int)`
+- `set_color(color: Color)`
+- `set_culls_neighbors(enabled: bool)`
+- `set_lod_skirts_enabled(enabled: bool)`
+- `set_material_override(index: int, material: Material)`
+- `set_mesh_collision_enabled(surface_index: int, enabled: bool)`
+- `set_mesh_ortho_rotation_index(i: int)`
+- `set_random_tickable(enabled: bool)`
+- `set_tags_mask(mask: int)`
+- `set_transparency_index(index: int)`
+
+**Properties**
+
+- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_mask: int` = 1
+- `color: Color` = Color(1, 1, 1, 1)
+- `culls_neighbors: bool` = true
+- `lod_skirts_enabled: bool` = true
+- `random_tickable: bool` = false
+- `tags_mask: int` = 1
+- `transparency_index: int` = 0
+
+**Constants**
+
+`SIDE_COUNT = 6`, `SIDE_NEGATIVE_X = 1`, `SIDE_NEGATIVE_Y = 2`, `SIDE_NEGATIVE_Z = 4`, `SIDE_POSITIVE_X = 0`, `SIDE_POSITIVE_Y = 3`, `SIDE_POSITIVE_Z = 5`
+
+
+### VoxelBlockyModelCube
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A cube with a tile per face. `height` makes it shorter; the six tiles are also the dynamic properties `tile_left`, `tile_right`, `tile_bottom`, `tile_top`, `tile_back` and `tile_front`.
+
+**Methods**
+
+- `get_atlas_size_in_tiles() -> Vector2i`
+- `get_collision_aabbs() -> Array`
+- `get_collision_mask() -> int`
+- `get_color() -> Color`
+- `get_culls_neighbors() -> bool`
+- `get_height() -> float`
+- `get_lod_skirts_enabled() -> bool`
+- `get_material_override(index: int) -> Material`
+- `get_mesh_ortho_rotation_index() -> int`
+- `get_tags_mask() -> int`
+- `get_tile(side: int) -> Vector2i`
+- `get_transparency_index() -> int`
+- `is_mesh_collision_enabled(surface_index: int) -> bool`
+- `is_random_tickable() -> bool`
+- `rotate_90(axis: int, clockwise: bool)`
+- `set_atlas_size_in_tiles(size: Vector2i)`
+- `set_collision_aabbs(aabbs: Array)`
+- `set_collision_mask(mask: int)`
+- `set_color(color: Color)`
+- `set_culls_neighbors(enabled: bool)`
+- `set_height(height: float)`
+- `set_lod_skirts_enabled(enabled: bool)`
+- `set_material_override(index: int, material: Material)`
+- `set_mesh_collision_enabled(surface_index: int, enabled: bool)`
+- `set_mesh_ortho_rotation_index(i: int)`
+- `set_random_tickable(enabled: bool)`
+- `set_tags_mask(mask: int)`
+- `set_tile(side: int, position: Vector2i)`
+- `set_transparency_index(index: int)`
+
+**Properties**
+
+- `atlas_size_in_tiles: Vector2i` = Vector2i(16, 16)
+- `collision_aabbs: Array` = Array[AABB]([AABB(0, 0, 0, 1, 1, 1)])
+- `collision_mask: int` = 1
+- `color: Color` = Color(1, 1, 1, 1)
+- `culls_neighbors: bool` = true
+- `height: float` = 1.0
+- `lod_skirts_enabled: bool` = true
+- `mesh_ortho_rotation_index: int` = 0
+- `random_tickable: bool` = false
+- `tags_mask: int` = 1
+- `transparency_index: int` = 0
+
+**Constants**
+
+`SIDE_COUNT = 6`, `SIDE_NEGATIVE_X = 1`, `SIDE_NEGATIVE_Y = 2`, `SIDE_NEGATIVE_Z = 4`, `SIDE_POSITIVE_X = 0`, `SIDE_POSITIVE_Y = 3`, `SIDE_POSITIVE_Z = 5`
+
+
+### VoxelBlockyModelEmpty
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+An empty model: no block.
+
+**Methods**
+
+- `get_collision_aabbs() -> Array`
+- `get_collision_mask() -> int`
+- `get_color() -> Color`
+- `get_culls_neighbors() -> bool`
+- `get_lod_skirts_enabled() -> bool`
+- `get_material_override(index: int) -> Material`
+- `get_mesh_ortho_rotation_index() -> int`
+- `get_tags_mask() -> int`
+- `get_transparency_index() -> int`
+- `is_mesh_collision_enabled(surface_index: int) -> bool`
+- `is_random_tickable() -> bool`
+- `rotate_90(axis: int, clockwise: bool)`
+- `set_collision_aabbs(aabbs: Array)`
+- `set_collision_mask(mask: int)`
+- `set_color(color: Color)`
+- `set_culls_neighbors(enabled: bool)`
+- `set_lod_skirts_enabled(enabled: bool)`
+- `set_material_override(index: int, material: Material)`
+- `set_mesh_collision_enabled(surface_index: int, enabled: bool)`
+- `set_mesh_ortho_rotation_index(i: int)`
+- `set_random_tickable(enabled: bool)`
+- `set_tags_mask(mask: int)`
+- `set_transparency_index(index: int)`
+
+**Properties**
+
+- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_mask: int` = 1
+- `color: Color` = Color(1, 1, 1, 1)
+- `culls_neighbors: bool` = true
+- `lod_skirts_enabled: bool` = true
+- `random_tickable: bool` = false
+- `tags_mask: int` = 1
+- `transparency_index: int` = 0
+
+**Constants**
+
+`SIDE_COUNT = 6`, `SIDE_NEGATIVE_X = 1`, `SIDE_NEGATIVE_Y = 2`, `SIDE_NEGATIVE_Z = 4`, `SIDE_POSITIVE_X = 0`, `SIDE_POSITIVE_Y = 3`, `SIDE_POSITIVE_Z = 5`
+
+
+### VoxelBlockyModelMesh
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A model baked from a mesh. Build the mesh in the 0..1 box of its voxel, as upstream asks: a mesh centered on the origin is drawn half a voxel off.
+
+**Methods**
+
+- `get_collision_aabbs() -> Array`
+- `get_collision_mask() -> int`
+- `get_color() -> Color`
+- `get_culls_neighbors() -> bool`
+- `get_lod_skirts_enabled() -> bool`
+- `get_material_override(index: int) -> Material`
+- `get_mesh() -> Mesh`
+- `get_mesh_ortho_rotation_index() -> int`
+- `get_side_vertex_tolerance() -> float`
+- `get_tags_mask() -> int`
+- `get_transparency_index() -> int`
+- `is_mesh_collision_enabled(surface_index: int) -> bool`
+- `is_random_tickable() -> bool`
+- `is_side_cutout_enabled() -> bool`
+- `rotate_90(axis: int, clockwise: bool)`
+- `set_collision_aabbs(aabbs: Array)`
+- `set_collision_mask(mask: int)`
+- `set_color(color: Color)`
+- `set_culls_neighbors(enabled: bool)`
+- `set_lod_skirts_enabled(enabled: bool)`
+- `set_material_override(index: int, material: Material)`
+- `set_mesh(mesh: Mesh)`
+- `set_mesh_collision_enabled(surface_index: int, enabled: bool)`
+- `set_mesh_ortho_rotation_index(i: int)`
+- `set_random_tickable(enabled: bool)`
+- `set_side_cutout_enabled(enabled: bool)`
+- `set_side_vertex_tolerance(tolerance: float)`
+- `set_tags_mask(mask: int)`
+- `set_transparency_index(index: int)`
+
+**Properties**
+
+- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_mask: int` = 1
+- `color: Color` = Color(1, 1, 1, 1)
+- `culls_neighbors: bool` = true
+- `lod_skirts_enabled: bool` = true
+- `mesh: Mesh` = null
+- `mesh_ortho_rotation_index: int` = 0
+- `random_tickable: bool` = false
+- `side_cutout_enabled: bool` = false
+- `side_vertex_tolerance: float` = 0.001
+- `tags_mask: int` = 1
+- `transparency_index: int` = 0
+
+**Constants**
+
+`SIDE_COUNT = 6`, `SIDE_NEGATIVE_X = 1`, `SIDE_NEGATIVE_Y = 2`, `SIDE_NEGATIVE_Z = 4`, `SIDE_POSITIVE_X = 0`, `SIDE_POSITIVE_Y = 3`, `SIDE_POSITIVE_Z = 5`
+
+
+### VoxelBlockyModelFluid
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+A fluid at a level. Fluids are not meshed in this port, so it draws nothing yet.
+
+**Methods**
+
+- `get_collision_aabbs() -> Array`
+- `get_collision_mask() -> int`
+- `get_color() -> Color`
+- `get_culls_neighbors() -> bool`
+- `get_fluid() -> VoxelBlockyFluid`
+- `get_level() -> int`
+- `get_lod_skirts_enabled() -> bool`
+- `get_material_override(index: int) -> Material`
+- `get_mesh_ortho_rotation_index() -> int`
+- `get_tags_mask() -> int`
+- `get_transparency_index() -> int`
+- `is_mesh_collision_enabled(surface_index: int) -> bool`
+- `is_random_tickable() -> bool`
+- `rotate_90(axis: int, clockwise: bool)`
+- `set_collision_aabbs(aabbs: Array)`
+- `set_collision_mask(mask: int)`
+- `set_color(color: Color)`
+- `set_culls_neighbors(enabled: bool)`
+- `set_fluid(fluid: VoxelBlockyFluid)`
+- `set_level(level: int)`
+- `set_lod_skirts_enabled(enabled: bool)`
+- `set_material_override(index: int, material: Material)`
+- `set_mesh_collision_enabled(surface_index: int, enabled: bool)`
+- `set_mesh_ortho_rotation_index(i: int)`
+- `set_random_tickable(enabled: bool)`
+- `set_tags_mask(mask: int)`
+- `set_transparency_index(index: int)`
+
+**Properties**
+
+- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_mask: int` = 1
+- `color: Color` = Color(1, 1, 1, 1)
+- `culls_neighbors: bool` = true
+- `fluid: VoxelBlockyFluid` = null
+- `level: int` = 0
+- `lod_skirts_enabled: bool` = true
+- `random_tickable: bool` = false
+- `tags_mask: int` = 1
+- `transparency_index: int` = 0
+
+**Constants**
+
+`MAX_LEVELS = 256`, `SIDE_COUNT = 6`, `SIDE_NEGATIVE_X = 1`, `SIDE_NEGATIVE_Y = 2`, `SIDE_NEGATIVE_Z = 4`, `SIDE_POSITIVE_X = 0`, `SIDE_POSITIVE_Y = 3`, `SIDE_POSITIVE_Z = 5`
+
+
+### VoxelBlockyFluid
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+A fluid: the material its models share and how they flow. Not meshed in this port yet.
+
+**Methods**
+
+- `get_dip_when_flowing_down() -> bool`
+- `get_material() -> Material`
+- `set_dip_when_flowing_down(enabled: bool)`
+- `set_material(material: Material)`
+
+**Properties**
+
+- `dip_when_flowing_down: bool` = false
+- `material: Material` = null
+
+
+### VoxelBlockyAttribute
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+The base of the attributes of a type. The kinds are its siblings here and each answers its four questions itself; a bare one is a one-valued attribute named `base`.
+
+**Methods**
+
+- `get_attribute_name() -> StringName`
+- `get_default_value() -> int`
+- `get_value_count() -> int`
+- `is_rotation() -> bool`
+
+**Constants**
+
+`MAX_VALUES = 256`
+
+
+### VoxelBlockyAttributeAxis
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+The axis a block lies along: `x`, `y` or `z`, Z by default. A rotation: the variants without a model of their own are the base model turned onto the axis.
+
+**Methods**
+
+- `from_vec3(v: Vector3) -> int`
+- `get_attribute_name() -> StringName`
+- `get_default_value() -> int`
+- `get_value_count() -> int`
+- `is_horizontal_only() -> bool`
+- `is_rotation() -> bool`
+- `set_horizontal_only(enabled: bool)`
+
+**Properties**
+
+- `horizontal_only: bool` = false
+
+**Constants**
+
+`AXIS_COUNT = 3`, `AXIS_X = 0`, `AXIS_Y = 1`, `AXIS_Z = 2`, `MAX_VALUES = 256`
+
+
+### VoxelBlockyAttributeRotation
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+How a block is turned: 12 of the 24 rotations of 90° that keep `up` up, all 24 with `horizontal_only`.
+
+**Methods**
+
+- `get_attribute_name() -> StringName`
+- `get_default_value() -> int`
+- `get_value_count() -> int`
+- `is_horizontal_roll_enabled() -> bool`
+- `is_rotation() -> bool`
+- `set_horizontal_roll_enabled(enabled: bool)`
+
+**Properties**
+
+- `horizontal_only: bool` = false
+
+**Constants**
+
+`MAX_VALUES = 256`
+
+
+### VoxelBlockyAttributeDirection
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+The way a block faces, on six sides; `-z` by default. A rotation.
+
+**Methods**
+
+- `from_vec3(v: Vector3) -> int`
+- `get_attribute_name() -> StringName`
+- `get_default_value() -> int`
+- `get_value_count() -> int`
+- `is_horizontal_only() -> bool`
+- `is_rotation() -> bool`
+- `set_horizontal_only(enabled: bool)`
+
+**Properties**
+
+- `horizontal_only: bool` = false
+
+**Constants**
+
+`DIR_COUNT = 6`, `DIR_NEGATIVE_X = 0`, `DIR_NEGATIVE_Y = 2`, `DIR_NEGATIVE_Z = 4`, `DIR_POSITIVE_X = 1`, `DIR_POSITIVE_Y = 3`, `DIR_POSITIVE_Z = 5`, `MAX_VALUES = 256`
+
+
+### VoxelBlockyAttributeCustom
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+An attribute of your own: `value_count` named values, each a variant of the type.
+
+**Methods**
+
+- `get_attribute_name() -> StringName`
+- `get_default_value() -> int`
+- `get_value_count() -> int`
+- `is_rotation() -> bool`
+- `set_attribute_name(name: StringName)`
+- `set_default_value(value: int)`
+- `set_value_count(count: int)`
+- `set_value_name(value: int, value_name: StringName)`
+
+**Properties**
+
+- `attribute_name: StringName` = &""
+- `default_value: int` = 0
+- `value_count: int` = 2
+
+**Constants**
+
+`MAX_VALUES = 256`
+
 
 ## Streams
 
 ### VoxelStream
 
-Inherits: `Resource`
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-The base upstream gives its streams, with the methods and properties they answer. gdext classes cannot inherit each other, so `VoxelStreamMemory` and `VoxelStreamRegionFiles` are registered as its siblings and carry them themselves. A `VoxelStream` of its own holds no blocks: loading answers `RESULT_BLOCK_NOT_FOUND`, and saving does nothing.
-
-**Properties**
-
-- `compression_mode: int`, `save_generator_output: bool`: kept only here. The streams honor them where they apply.
+The base of the streams. On a `VoxelStream` of its own loading finds no block and saving does nothing.
 
 **Methods**
 
-- `load_voxel_block(out_buffer, block_position, lod_index) -> int`: `RESULT_BLOCK_NOT_FOUND`, as the base holds no blocks
-- `save_voxel_block(buffer, block_position, lod_index)`: does nothing
-- `get_used_channels_mask() -> int`, `get_block_size() -> Vector3`, `get_category() -> String`, `flush()`
+- `flush()`
+- `get_block_size() -> Vector3`
+- `get_category() -> String`
+- `get_compression_mode() -> int`
+- `get_save_generator_output() -> bool`
+- `get_used_channels_mask() -> int`
+- `load_voxel_block(out_buffer: VoxelBuffer, block_position: Vector3i, lod_index: int) -> int`
+- `save_voxel_block(buffer: VoxelBuffer, block_position: Vector3i, lod_index: int)`
+- `set_compression_mode(mode: int)`
+- `set_save_generator_output(enabled: bool)`
+
+**Properties**
+
+- `compression_mode: int` = 2
+- `save_generator_output: bool` = false
 
 **Constants**
 
-- `RESULT_ERROR = 0`, `RESULT_BLOCK_NOT_FOUND = 1`, `RESULT_BLOCK_FOUND = 2`
+`RESULT_BLOCK_FOUND = 2`, `RESULT_BLOCK_NOT_FOUND = 1`, `RESULT_ERROR = 0`
+
+**This port's own:** `get_category() -> String`
+
 
 ### VoxelStreamMemory
 
-Inherits: `Resource`
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-A stream that keeps voxel blocks in memory, by position and level. `artificial_save_latency_usec` makes every save take that long, to fake a slow drive. With `save_generator_output`, a terrain keeps in the stream each block a generator fills as it loads it, so that it is loaded, not generated again. `compression_mode` is registered, as upstream inherits it, but not honored: this stream keeps its blocks uncompressed.
-
-**Properties**
-
-- `artificial_save_latency_usec: int` (default 0)
-- `save_generator_output: bool` (default false)
-- `compression_mode: int`: kept, not honored
+A stream that keeps its blocks in memory.
 
 **Methods**
 
-- `get_block_count() -> int`, `clear()`
-- `get_artificial_save_latency_usec() -> int`, `set_artificial_save_latency_usec(latency_usec)`
-- `load_voxel_block(out_buffer, block_position, lod_index) -> int`, `save_voxel_block(buffer, block_position, lod_index)`, `flush()`
+- `clear()`
+- `flush()`
+- `get_artificial_save_latency_usec() -> int`
+- `get_block_count() -> int`
+- `get_compression_mode() -> int`
+- `get_save_generator_output() -> bool`
+- `load_voxel_block(out_buffer: VoxelBuffer, block_position: Vector3i, lod_index: int) -> int`
+- `save_voxel_block(buffer: VoxelBuffer, block_position: Vector3i, lod_index: int)`
+- `set_artificial_save_latency_usec(latency_usec: int)`
+- `set_compression_mode(mode: int)`
+- `set_save_generator_output(enabled: bool)`
+
+**Properties**
+
+- `artificial_save_latency_usec: int` = 0
+- `compression_mode: int` = 2
+- `save_generator_output: bool` = false
+
+**This port's own:** `clear()`, `get_block_count() -> int`
+
+**Not in this port yet:** `get_block_size() -> Vector3`, `get_used_channels_mask() -> int`, `RESULT_ERROR`, `RESULT_BLOCK_FOUND`, `RESULT_BLOCK_NOT_FOUND`
+
 
 ### VoxelStreamRegionFiles
 
-Inherits: `Resource`
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-Saves/loads voxel data to `.vxr` region files on disk; assign to `VoxelTerrain.stream` to enable persistence.
+A stream that keeps its blocks in region files on disk.
+
+**Methods**
+
+- `convert_files(new_settings: Dictionary)`
+- `flush()`
+- `get_block_size_po2() -> int`
+- `get_compression_mode() -> int`
+- `get_directory() -> String`
+- `get_region_size() -> Vector3`
+- `get_region_size_po2() -> int`
+- `get_save_generator_output() -> bool`
+- `get_sector_size() -> int`
+- `load_voxel_block(out_buffer: VoxelBuffer, block_position: Vector3i, lod_index: int) -> int`
+- `save_voxel_block(buffer: VoxelBuffer, block_position: Vector3i, lod_index: int)`
+- `set_block_size_po2(po2: int)`
+- `set_compression_mode(mode: int)`
+- `set_directory(directory: String)`
+- `set_region_size_po2(po2: int)`
+- `set_save_generator_output(enabled: bool)`
+- `set_sector_size(size: int)`
 
 **Properties**
 
-- `directory: GString`
+- `block_size_po2: int` = 4
+- `compression_mode: int` = 2
+- `directory: String` = "user://voxel_data"
+- `region_size_po2: int` = 5
+- `save_generator_output: bool` = false
+- `sector_size: int` = 512
+
+**Not in this port yet:** `get_block_size() -> Vector3`, `get_used_channels_mask() -> int`, `RESULT_ERROR`, `RESULT_BLOCK_FOUND`, `RESULT_BLOCK_NOT_FOUND`
+
 
 ### VoxelStreamSQLite
 
-Inherits: `Resource`
+Inherits `Resource`. **Deferred**: upstream's class is intentionally not available here.
 
-SQLite stream configuration.
-
-*Stub: not equivalent to the upstream C++ class.* Only validates the database path extension; no SQLite I/O is implemented.
-
-**Properties**
-
-- `database_path: GString`
+Registered, but SQLite streams are deferred in this port: the path is kept and nothing is read or written.
 
 **Methods**
 
+- `get_database_path() -> String`
 - `has_valid_extension() -> bool`
-
-### VoxelVoxLoader
-
-Inherits: `Resource`
-
-MagicaVoxel `.vox` loader support class.
-
-*Stub: not equivalent to the upstream C++ class.* Only reports extension support; actual `.vox` parsing is exposed by `VoxImporterPlugin` instead.
-
-**Methods**
-
-- `supports_extension(ext: GString) -> bool`
-
-## Meshers & models
-
-### VoxelMesher
-
-Inherits: `Resource`
-
-Abstract base resource for voxel meshers (subclasses: Transvoxel, Blocky, Cubes).
-
-*Stub: not equivalent to the upstream C++ class.* Marker base with a padding property and a category getter; no meshing API.
+- `set_database_path(database_path: String)`
 
 **Properties**
 
-- `padding: i32`
+- `database_path: String` = "res://data/voxels.db"
 
-**Methods**
+**This port's own:** `has_valid_extension() -> bool`
 
-- `get_category() -> GString`
+**Not in this port yet:** `flush()`, `get_block_size() -> Vector3`, `get_used_channels_mask() -> int`, `load_voxel_block(out_buffer: VoxelBuffer, block_position: Vector3i, lod_index: int) -> int`, `save_voxel_block(buffer: VoxelBuffer, block_position: Vector3i, lod_index: int)`, `is_key_cache_enabled() -> bool`, `set_key_cache_enabled(enabled: bool)`, `compression_mode: int`, `save_generator_output: bool`, `preferred_coordinate_format: int`, `RESULT_ERROR`, `RESULT_BLOCK_FOUND`, `RESULT_BLOCK_NOT_FOUND`, `COORDINATE_FORMAT_INT64_X16_Y16_Z16_L16`, `COORDINATE_FORMAT_INT64_X19_Y19_Z19_L7`, `COORDINATE_FORMAT_STRING_CSD`, `COORDINATE_FORMAT_BLOB80_X25_Y25_Z25_L5`, `COORDINATE_FORMAT_COUNT`
 
-### VoxelMesherTransvoxel
-
-Inherits: `Resource`
-
-Configuration for the transvoxel smooth terrain mesher.
-
-**Properties**
-
-- `sdf_channel: i32`
-
-**Methods**
-
-- `build_vertex_count(buffer: Gd<RefCounted>, lod_hint: bool) -> i64` — returns -1 if `buffer` is not a `VoxelBuffer`
-- `build_triangle_count(buffer: Gd<RefCounted>, lod_hint: bool) -> i64`
-
-### VoxelMesherBlocky
-
-Inherits: `Resource`
-
-Configuration for the blocky (Minecraft-style) terrain mesher.
-
-**Properties**
-
-- `bake_occlusion: bool`
-- `occlusion_darkness: f32`
-- `type_channel: i32`
-
-**Methods**
-
-- `is_baking_occlusion() -> bool`
-- `type_channel_index() -> i32`
-- `build_vertex_count(buffer: Gd<RefCounted>) -> i64`
-
-### VoxelMesherCubes
-
-Inherits: `Resource`
-
-Configuration for the cubes (greedy mesh) terrain mesher.
-
-**Properties**
-
-- `greedy: bool`
-- `color_channel: i32`
-
-**Methods**
-
-- `is_greedy() -> bool`
-- `color_channel_index() -> i32`
-- `build_vertex_count(buffer: Gd<RefCounted>) -> i64`
-
-### VoxelColorPalette
-
-Inherits: `Resource`
-
-A 256-entry RGBA color palette used by the cubes mesher (8 bits per channel).
-
-**Methods**
-
-- `set_color(index: i32, r: i32, g: i32, b: i32, a: i32)`
-- `get_color(index: i32) -> PackedInt32Array` — `[r, g, b, a]`
-- `clear()`
-
-### VoxelBlockyLibrary
-
-Inherits: `Resource`
-
-A library of baked blocky models, maintaining the real model table consumed by the blocky mesher.
-
-**Methods**
-
-- `add_solid_model(r: f32, g: f32, b: f32) -> i32`
-- `add_model(model: Resource) -> i32` — stores the resource; `get_model` returns the same instance
-- `get_model(index: i32) -> Variant`
-- `get_model_count() -> i32`
-- `is_empty() -> bool`
-
-### VoxelBlockyTypeLibrary
-
-Inherits: `Resource`
-
-A library of blocky types (vs models), used by the type-based blocky mesher.
-
-**Methods**
-
-- `add_color_type(r: f32, g: f32, b: f32, a: f32) -> i32`
-- `get_type_count() -> i32`
-- `has_type(id: i32) -> bool`
-
-### VoxelBlockyType
-
-Inherits: `Resource`
-
-Defines a single blocky voxel type (model + attributes).
-
-**Properties**
-
-- `name: GString` — accessed explicitly through `get_type_name` / `set_type_name`
-- `transparent: bool`
-- `solid: bool`
-
-**Methods**
-
-- `is_passable() -> bool`
-- `is_opaque_solid() -> bool`
-
-### VoxelBlockyModel
-
-Inherits: `Resource`
-
-A baked blocky model (geometry + AO), part of a blocky library.
-
-**Properties**
-
-- `material_index: i32`
-
-**Methods**
-
-- `has_material() -> bool`
-
-### VoxelBlockyModelCube
-
-Inherits: `Resource`
-
-A cube-shaped blocky model with a solid color.
-
-**Properties**
-
-- `r: f32`
-- `g: f32`
-- `b: f32`
-- `a: f32`
-
-**Methods**
-
-- `is_solid() -> bool`
-- `set_color(r: f32, g: f32, b: f32, a: f32)`
-
-### VoxelBlockyModelEmpty
-
-Inherits: `Resource`
-
-An empty (air) blocky model, the sentinel for passable cells.
-
-**Methods**
-
-- `is_air() -> bool`
-
-### VoxelBlockyModelMesh
-
-Inherits: `Resource`
-
-A mesh-based blocky model with optional transparency.
-
-**Properties**
-
-- `r: f32`
-- `g: f32`
-- `b: f32`
-- `transparent: bool`
-
-**Methods**
-
-- `is_transparent() -> bool`
-- `set_color(r: f32, g: f32, b: f32)`
-
-### VoxelBlockyModelFluid
-
-Inherits: `Resource`
-
-A fluid blocky model (water/lava) with a fluid level.
-
-**Properties**
-
-- `fluid_level: i32` — 0–8
-
-**Methods**
-
-- `is_fluid() -> bool`
-
-### VoxelBlockyFluid
-
-Inherits: `Resource`
-
-A fluid type for blocky terrain, reporting flow state.
-
-**Properties**
-
-- `flowing: bool`
-- `flow_level: i32` — 0–8, 8 = full block
-
-### VoxelBlockyAttribute
-
-Inherits: `Resource`
-
-Base for blocky type attributes (axis, rotation, direction, custom).
-
-**Methods**
-
-- `get_attribute_name() -> GString`
-
-### VoxelBlockyAttributeAxis
-
-Inherits: `Resource`
-
-Axis attribute for blocky types (X/Y/Z).
-
-**Properties**
-
-- `axis: i32` — 0 = X, 1 = Y, 2 = Z
-
-### VoxelBlockyAttributeRotation
-
-Inherits: `Resource`
-
-Rotation attribute for blocky types (degrees, normalized to [0, 360) on read).
-
-**Properties**
-
-- `rotation: i32`
-
-### VoxelBlockyAttributeDirection
-
-Inherits: `Resource`
-
-Direction attribute for blocky types (cardinal direction).
-
-**Methods**
-
-- `get_direction_name() -> GString` — 0 = North, 1 = East, 2 = South, 3 = West
-
-### VoxelBlockyAttributeCustom
-
-Inherits: `Resource`
-
-Custom attribute for blocky types (user-defined data).
-
-**Properties**
-
-- `custom_value: i64`
-
-### VoxelMeshSDF
-
-Inherits: `Resource`
-
-A mesh baked into an SDF volume, for use by mesh-based modifiers.
-
-*Stub: not equivalent to the upstream C++ class.* No mesh baking exists; `sample_sdf` evaluates an axis-aligned box SDF stand-in derived from `extents`.
-
-**Properties**
-
-- `extents: f32`
-- `resolution: i32`
-
-**Methods**
-
-- `sample_sdf(x: f32, y: f32, z: f32) -> f32`
 
 ## Instancing
 
 ### VoxelInstancer
 
-Inherits: `Node3D`
+Inherits `Node3D`. **Partial**: some of what upstream gives it is not here yet.
 
-Scatters the items of a `VoxelInstanceLibrary` over a parent `VoxelTerrain` or `VoxelLodTerrain`. See [instancing](../instancing.md) for the behaviour.
-
-**Properties**
-
-- `library: VoxelInstanceLibrary` — the items; without one, the items are those `add_item` made
-- `density_multiplier: f32`
-- `mesh_lod_update_budget_microseconds: int`
+Scatters the items of a `VoxelInstanceLibrary` over the meshes of a terrain: one `MultiMeshInstance3D` per block for a mesh item, a scene per instance for a scene item.
 
 **Methods**
 
-- `get_library() -> VoxelInstanceLibrary`, `set_library(library)`
-- `get_density_multiplier() -> f32`, `set_density_multiplier(density_multiplier)`
-- `get_mesh_lod_update_budget_microseconds() -> int`, `set_mesh_lod_update_budget_microseconds(micros)`
-- `add_item(name: String, density: f64, min_scale: f64, max_scale: f64) -> int` — refused while the node has a library
+- `add_item(name: String, density: float, min_scale: float, max_scale: float) -> int`
+- `debug_dump_as_scene(fpath: String)`
+- `debug_get_block_count() -> int`
+- `debug_get_block_infos(world_position: Vector3, item_id: int) -> Dictionary`
+- `debug_get_draw_flag(flag: int) -> bool`
+- `debug_get_instance_counts() -> Dictionary`
+- `debug_is_draw_enabled() -> bool`
+- `debug_set_draw_enabled(enabled: bool)`
+- `debug_set_draw_flag(flag: int, enabled: bool)`
+- `get_density_multiplier() -> float`
 - `get_item_count() -> int`
-- `set_seed(seed: int)`
-- `set_item_mesh(index: int, mesh: Mesh)` — for an item made by `add_item`; clears its scene
-- `set_item_scene(index: int, scene: PackedScene)` — the scene's `Node3D` root is instantiated per instance; clears the mesh
-- `get_item_scene(index: int) -> PackedScene?`
-- `scatter_from_buffer(buffer: VoxelBuffer) -> int` — scatters over the buffer's surface and replaces the node's children
-- `scatter_test(count: int) -> int`
-- `sync_stream() -> int` — brings the instance blocks in step with the parent's mesh blocks; returns the instance count
+- `get_item_scene(index: int) -> PackedScene`
+- `get_library() -> VoxelInstanceLibrary`
+- `get_mesh_lod_update_budget_microseconds() -> int`
 - `get_streamed_block_count() -> int`
 - `get_streamed_instance_count() -> int`
-- `debug_get_block_count() -> int`
-- `debug_get_instance_counts() -> Dictionary` — `{item id: count}`
-- `debug_get_block_infos(world_position: Vector3, item_id: int) -> Dictionary`
-- `remove_instances_in_sphere(center: Vector3, radius: f64)`
-- `debug_set_draw_enabled(enabled: bool)`, `debug_is_draw_enabled() -> bool` — show or hide the debug draw, a child `MeshInstance3D` of lines drawn through the terrain; off by default
-- `debug_set_draw_flag(flag: int, enabled: bool)`, `debug_get_draw_flag(flag: int) -> bool` — `DEBUG_DRAW_ALL_BLOCKS` draws a box around every block the node holds (orange-red when it holds no instance), `DEBUG_DRAW_EDITED_BLOCKS` a box around each block an edit of the terrain built again (green) and each block holding a removal nothing saved (yellow). An unknown flag is refused with an error.
-- `debug_dump_as_scene(fpath: String)` — saves what the node shows as a scene: a root named `VoxelInstancerRoot`, one child per MultiMesh item holding a `MultiMeshInstance3D` per block, with the item's mesh, look and instances. Scene items are left out, as upstream does.
+- `remove_instances_in_sphere(center: Vector3, radius: float)`
+- `scatter_from_buffer(buffer: VoxelBuffer) -> int`
+- `scatter_test(count: int) -> int`
+- `set_density_multiplier(density_multiplier: float)`
+- `set_item_mesh(index: int, mesh: Mesh)`
+- `set_item_scene(index: int, scene: PackedScene)`
+- `set_library(library: VoxelInstanceLibrary)`
+- `set_mesh_lod_update_budget_microseconds(micros: int)`
+- `set_seed(seed: int)`
+- `sync_stream() -> int`
+
+**Properties**
+
+- `density_multiplier: float` = 1.0
+- `library: VoxelInstanceLibrary` = null
+- `mesh_lod_update_budget_microseconds: int` = 500
 
 **Constants**
 
-`MAX_LOD = 8`, `UP_MODE_POSITIVE_Y = 0`, `UP_MODE_SPHERE = 1`,
-`DEBUG_DRAW_ALL_BLOCKS = 0`, `DEBUG_DRAW_EDITED_BLOCKS = 1`,
-`DEBUG_DRAW_FLAGS_COUNT = 2`. The `UP_MODE_*` constants are the upstream
-ones, kept for scripts; `up_mode` is not implemented.
+`DEBUG_DRAW_ALL_BLOCKS = 0`, `DEBUG_DRAW_EDITED_BLOCKS = 1`, `DEBUG_DRAW_FLAGS_COUNT = 2`, `MAX_LOD = 8`, `UP_MODE_POSITIVE_Y = 0`, `UP_MODE_SPHERE = 1`
+
+**This port's own:** `add_item(name: String, density: float, min_scale: float, max_scale: float) -> int`, `get_density_multiplier() -> float`, `get_item_count() -> int`, `get_item_scene(index: int) -> PackedScene`, `get_streamed_block_count() -> int`, `get_streamed_instance_count() -> int`, `scatter_from_buffer(buffer: VoxelBuffer) -> int`, `scatter_test(count: int) -> int`, `set_density_multiplier(density_multiplier: float)`, `set_item_mesh(index: int, mesh: Mesh)`, `set_item_scene(index: int, scene: PackedScene)`, `set_seed(seed: int)`, `sync_stream() -> int`, `density_multiplier`
+
+**Not in this port yet:** `collision_update_budget_microseconds: int`, `fading_duration: float`, `fading_enabled: bool`, `up_mode: int`
+
 
 ### VoxelInstanceLibrary
 
-Inherits: `Resource`
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
-A library of items for instancing, kept by id from `0` to `MAX_ID` (`65535`).
+The items an instancer places, by id.
 
 **Methods**
 
-- `add_item(id: int, item: Resource)` — the item must be a `VoxelInstanceLibraryItem`, `VoxelInstanceLibraryMultiMeshItem` or `VoxelInstanceLibrarySceneItem`
-- `add_named_item(name: String, density: f32, min_scale: f32, max_scale: f32, snap_to_normal: bool) -> int` — makes an item at the lowest free id
-- `remove_item(id: int)`, `clear()`
-- `get_item(id: int) -> Resource?`, `find_item_by_name(name: String) -> int` — `-1` when not found
+- `_get_data() -> Array`
+- `_get_selected_item() -> Resource`
+- `_set_data(data: Array)`
+- `_set_selected_item(item: Resource)`
+- `add_item(id: int, item: Resource)`
+- `add_named_item(name: String, density: float, min_scale: float, max_scale: float, snap_to_normal: bool) -> int`
+- `clear()`
+- `find_item_by_name(name: String) -> int`
 - `get_all_item_ids() -> PackedInt32Array`
-- `get_item_count() -> int`, `is_empty() -> bool`
-
-gdext cannot make one extension class inherit another, so the kinds of item
-are siblings here and the library takes and returns them as `Resource`.
-
-### VoxelInstanceLibraryItem
-
-Inherits: `Resource`
-
-The base of the three kinds of item, and a usable item on its own, drawn as
-a MultiMesh of boxes.
+- `get_item(id: int) -> Resource`
+- `get_item_count() -> int`
+- `is_empty() -> bool`
+- `remove_item(id: int)`
 
 **Properties**
 
-- `name: String`
-- `density: f32` — probability that a surface point gets an instance, `0..=1`
-- `min_scale: f32`, `max_scale: f32`
-- `snap_to_normal: bool`
-- `floating_sdf_offset_along_normal: f32`, `floating_sdf_threshold: f32`
-- `lod_index: int`
-- `generator: Resource` — kept; no generator runs in this port yet
-- `persistent: bool` — kept; instances are not saved in the stream yet
-
-**Methods**
-
-- `get_item_name() -> String`, `set_item_name(name)`
-- `get_density() -> f32`, `set_density(density)`
-- `get_min_scale() -> f32`, `set_min_scale(scale)`, `get_max_scale() -> f32`, `set_max_scale(scale)`
-- `get_snap_to_normal() -> bool`, `set_snap_to_normal(enabled)`
-- `get_floating_sdf_offset_along_normal() -> f32`, `set_floating_sdf_offset_along_normal(offset)`
-- `get_floating_sdf_threshold() -> f32`, `set_floating_sdf_threshold(threshold)`
-- `get_lod_index() -> int`, `set_lod_index(index)`
-- `get_generator() -> Resource`, `set_generator(generator)`
-- `is_persistent() -> bool`, `set_persistent(persistent)`
-- `get_average_scale() -> f32`, `get_scale_range() -> f32`
-- `is_disabled() -> bool`
-
-### VoxelInstanceLibraryMultiMeshItem
-
-Inherits: `Resource`
-
-An item drawn with `MultiMeshInstance3D` nodes, with up to four meshes as
-levels of detail. Everything of `VoxelInstanceLibraryItem`, and:
-
-**Properties**
-
-- `mesh: Mesh`, `mesh_lod1: Mesh`, `mesh_lod2: Mesh`, `mesh_lod3: Mesh`
-- `mesh_lod0_distance_ratio: f32` … `mesh_lod3_distance_ratio: f32` — defaults `0.2`, `0.35`, `0.6`, `1`
-- `material_override: Material`, `render_layer: int`, `cast_shadow: int`, `gi_mode: int`
-- `hide_beyond_max_lod: bool`
-- `removal_behavior: int`, `removal_scene: PackedScene`
-- `scene: PackedScene` — when assigned, the item takes its meshes and look from it
-
-**Methods**
-
-- `get_mesh(mesh_lod_index: int) -> Mesh`, `set_mesh(mesh, mesh_lod_index)`
-- `_get_mesh_lod0() -> Mesh` … `_get_mesh_lod3() -> Mesh`, and `_set_mesh_lod0(mesh)` … `_set_mesh_lod3(mesh)`: the accessors of `mesh`, `mesh_lod1`…, under the names upstream binds
-- `get_mesh_lod_distance_ratio(mesh_lod_index: int) -> f32`, `set_mesh_lod_distance_ratio(mesh_lod_index, ratio)`
-- `_get_mesh_lod0_distance_ratio() -> f32` … and `_set_mesh_lod0_distance_ratio(ratio)` …
-- `_get_mesh_lod_distance_ratios() -> PackedFloat32Array`, `_set_mesh_lod_distance_ratios(ratios)`
-- `get_material_override() -> Material`, `set_material_override(material)`
-- `get_render_layer() -> int`, `set_render_layer(render_layer)`
-- `get_cast_shadows_setting() -> int`, `set_cast_shadows_setting(mode)`
-- `get_gi_mode() -> int`, `set_gi_mode(mode)`
-- `get_hide_beyond_max_lod() -> bool`, `set_hide_beyond_max_lod(enabled)`
-- `get_removal_behavior() -> int`, `set_removal_behavior(behavior)`
-- `get_removal_scene() -> PackedScene`, `set_removal_scene(scene)`
-- `get_scene() -> PackedScene`, `set_scene(scene)`
-- `setup_from_template(node: Node)` — takes the meshes and look from the `MeshInstance3D` children of `node`
-- `_on_instance_removed(instancer: VoxelInstancer, transform: Transform3D)` — override in a script
+- `_data: Array` = [] *(saved, not in the inspector)*
+- `_selected_item: Resource` = null *(inspector only, not saved)*
 
 **Constants**
 
-`MAX_MESH_LODS = 4`, `REMOVAL_BEHAVIOR_NONE = 0`,
-`REMOVAL_BEHAVIOR_INSTANTIATE = 1`, `REMOVAL_BEHAVIOR_CALLBACK = 2`.
+`MAX_ID = 65535`
 
-The collision members of the upstream class are not registered: they need
-the physics path.
+**This port's own:** `add_named_item(name: String, density: float, min_scale: float, max_scale: float, snap_to_normal: bool) -> int`, `get_item_count() -> int`, `is_empty() -> bool`
 
-### VoxelInstanceLibrarySceneItem
 
-Inherits: `Resource`
+### VoxelInstanceLibraryItem
 
-An item that instantiates a scene once per instance. Everything of
-`VoxelInstanceLibraryItem`, and:
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-- `scene: PackedScene`
-- `get_scene() -> PackedScene`, `set_scene(scene)`
+The settings every item of a library has: how dense, how large, how it sits on the ground.
 
-### VoxelInstanceComponent
+**Methods**
 
-Inherits: `Resource`
-
-An instance component attached to a node for scatter rendering.
-
-*Stub: not equivalent to the upstream C++ class.* Only a visibility flag; no rendering integration.
+- `get_average_scale() -> float`
+- `get_density() -> float`
+- `get_floating_sdf_offset_along_normal() -> float`
+- `get_floating_sdf_threshold() -> float`
+- `get_generator() -> Resource`
+- `get_item_name() -> String`
+- `get_lod_index() -> int`
+- `get_max_scale() -> float`
+- `get_min_scale() -> float`
+- `get_scale_range() -> float`
+- `get_snap_to_normal() -> bool`
+- `is_disabled() -> bool`
+- `is_persistent() -> bool`
+- `set_density(density: float)`
+- `set_floating_sdf_offset_along_normal(offset: float)`
+- `set_floating_sdf_threshold(threshold: float)`
+- `set_generator(generator: Resource)`
+- `set_item_name(name: String)`
+- `set_lod_index(index: int)`
+- `set_max_scale(scale: float)`
+- `set_min_scale(scale: float)`
+- `set_persistent(persistent: bool)`
+- `set_snap_to_normal(enabled: bool)`
 
 **Properties**
 
-- `visible: bool`
+- `density: float` = 0.1
+- `floating_sdf_offset_along_normal: float` = -0.1
+- `floating_sdf_threshold: float` = 0.0
+- `generator: Resource` = null
+- `lod_index: int` = 0
+- `max_scale: float` = 1.2
+- `min_scale: float` = 0.8
+- `name: String` = "Item"
+- `persistent: bool` = false
+- `snap_to_normal: bool` = true
+
+**This port's own:** `get_average_scale() -> float`, `get_density() -> float`, `get_max_scale() -> float`, `get_min_scale() -> float`, `get_scale_range() -> float`, `get_snap_to_normal() -> bool`, `is_disabled() -> bool`, `set_density(density: float)`, `set_max_scale(scale: float)`, `set_min_scale(scale: float)`, `set_snap_to_normal(enabled: bool)`, `density`, `max_scale`, `min_scale`, `snap_to_normal`
+
+
+### VoxelInstanceLibraryMultiMeshItem
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+An item drawn as a `MultiMesh`, with meshes of several levels of detail.
+
+**Methods**
+
+- `_get_mesh_lod0() -> Mesh`
+- `_get_mesh_lod0_distance_ratio() -> float`
+- `_get_mesh_lod1() -> Mesh`
+- `_get_mesh_lod1_distance_ratio() -> float`
+- `_get_mesh_lod2() -> Mesh`
+- `_get_mesh_lod2_distance_ratio() -> float`
+- `_get_mesh_lod3() -> Mesh`
+- `_get_mesh_lod3_distance_ratio() -> float`
+- `_get_mesh_lod_distance_ratios() -> PackedFloat32Array`
+- `_on_instance_removed(instancer: VoxelInstancer, transform: Transform3D)`
+- `_set_mesh_lod0(mesh: Mesh)`
+- `_set_mesh_lod0_distance_ratio(ratio: float)`
+- `_set_mesh_lod1(mesh: Mesh)`
+- `_set_mesh_lod1_distance_ratio(ratio: float)`
+- `_set_mesh_lod2(mesh: Mesh)`
+- `_set_mesh_lod2_distance_ratio(ratio: float)`
+- `_set_mesh_lod3(mesh: Mesh)`
+- `_set_mesh_lod3_distance_ratio(ratio: float)`
+- `_set_mesh_lod_distance_ratios(ratios: PackedFloat32Array)`
+- `get_average_scale() -> float`
+- `get_cast_shadows_setting() -> int`
+- `get_density() -> float`
+- `get_floating_sdf_offset_along_normal() -> float`
+- `get_floating_sdf_threshold() -> float`
+- `get_generator() -> Resource`
+- `get_gi_mode() -> int`
+- `get_hide_beyond_max_lod() -> bool`
+- `get_item_name() -> String`
+- `get_lod_index() -> int`
+- `get_material_override() -> Material`
+- `get_max_scale() -> float`
+- `get_mesh(mesh_lod_index: int) -> Mesh`
+- `get_mesh_lod_distance_ratio(mesh_lod_index: int) -> float`
+- `get_min_scale() -> float`
+- `get_removal_behavior() -> int`
+- `get_removal_scene() -> PackedScene`
+- `get_render_layer() -> int`
+- `get_scale_range() -> float`
+- `get_scene() -> PackedScene`
+- `get_snap_to_normal() -> bool`
+- `is_disabled() -> bool`
+- `is_persistent() -> bool`
+- `set_cast_shadows_setting(mode: int)`
+- `set_density(density: float)`
+- `set_floating_sdf_offset_along_normal(offset: float)`
+- `set_floating_sdf_threshold(threshold: float)`
+- `set_generator(generator: Resource)`
+- `set_gi_mode(mode: int)`
+- `set_hide_beyond_max_lod(enabled: bool)`
+- `set_item_name(name: String)`
+- `set_lod_index(index: int)`
+- `set_material_override(material: Material)`
+- `set_max_scale(scale: float)`
+- `set_mesh(mesh: Mesh, mesh_lod_index: int)`
+- `set_mesh_lod_distance_ratio(mesh_lod_index: int, ratio: float)`
+- `set_min_scale(scale: float)`
+- `set_persistent(persistent: bool)`
+- `set_removal_behavior(behavior: int)`
+- `set_removal_scene(scene: PackedScene)`
+- `set_render_layer(render_layer: int)`
+- `set_scene(scene: PackedScene)`
+- `set_snap_to_normal(enabled: bool)`
+- `setup_from_template(node: Node)`
+
+**Properties**
+
+- `_mesh_lod_distance_ratios: PackedFloat32Array` = PackedFloat32Array(0.2, 0.35, 0.6, 1) *(saved, not in the inspector)*
+- `cast_shadow: int` = 1
+- `density: float` = 0.1
+- `floating_sdf_offset_along_normal: float` = -0.1
+- `floating_sdf_threshold: float` = 0.0
+- `generator: Resource` = null
+- `gi_mode: int` = 1
+- `hide_beyond_max_lod: bool` = false
+- `lod_index: int` = 0
+- `material_override: Material` = null
+- `max_scale: float` = 1.2
+- `mesh: Mesh` = null
+- `mesh_lod0_distance_ratio: float` = 0.2 *(inspector only, not saved)*
+- `mesh_lod1: Mesh` = null
+- `mesh_lod1_distance_ratio: float` = 0.35 *(inspector only, not saved)*
+- `mesh_lod2: Mesh` = null
+- `mesh_lod2_distance_ratio: float` = 0.6 *(inspector only, not saved)*
+- `mesh_lod3: Mesh` = null
+- `mesh_lod3_distance_ratio: float` = 1.0 *(inspector only, not saved)*
+- `min_scale: float` = 0.8
+- `name: String` = "Item"
+- `persistent: bool` = false
+- `removal_behavior: int` = 0
+- `removal_scene: PackedScene` = null
+- `render_layer: int` = 1
+- `scene: PackedScene` = null
+- `snap_to_normal: bool` = true
+
+**Constants**
+
+`MAX_MESH_LODS = 4`, `REMOVAL_BEHAVIOR_CALLBACK = 2`, `REMOVAL_BEHAVIOR_INSTANTIATE = 1`, `REMOVAL_BEHAVIOR_NONE = 0`
+
+**This port's own:** `get_average_scale() -> float`, `get_density() -> float`, `get_max_scale() -> float`, `get_mesh_lod_distance_ratio(mesh_lod_index: int) -> float`, `get_min_scale() -> float`, `get_scale_range() -> float`, `get_snap_to_normal() -> bool`, `is_disabled() -> bool`, `set_density(density: float)`, `set_max_scale(scale: float)`, `set_mesh_lod_distance_ratio(mesh_lod_index: int, ratio: float)`, `set_min_scale(scale: float)`, `set_snap_to_normal(enabled: bool)`, `density`, `max_scale`, `min_scale`, `snap_to_normal`
+
+**Not in this port yet:** `get_collider_group_names() -> StringName[]`, `set_collider_group_names(names: StringName[])`, `collision_distance: float`, `collision_layer: int`, `collision_mask: int`, `collision_shapes: Array`
+
+
+### VoxelInstanceLibrarySceneItem
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+An item that is a scene, instantiated once per instance.
+
+**Methods**
+
+- `get_average_scale() -> float`
+- `get_density() -> float`
+- `get_floating_sdf_offset_along_normal() -> float`
+- `get_floating_sdf_threshold() -> float`
+- `get_generator() -> Resource`
+- `get_item_name() -> String`
+- `get_lod_index() -> int`
+- `get_max_scale() -> float`
+- `get_min_scale() -> float`
+- `get_scale_range() -> float`
+- `get_scene() -> PackedScene`
+- `get_snap_to_normal() -> bool`
+- `is_disabled() -> bool`
+- `is_persistent() -> bool`
+- `set_density(density: float)`
+- `set_floating_sdf_offset_along_normal(offset: float)`
+- `set_floating_sdf_threshold(threshold: float)`
+- `set_generator(generator: Resource)`
+- `set_item_name(name: String)`
+- `set_lod_index(index: int)`
+- `set_max_scale(scale: float)`
+- `set_min_scale(scale: float)`
+- `set_persistent(persistent: bool)`
+- `set_scene(scene: PackedScene)`
+- `set_snap_to_normal(enabled: bool)`
+
+**Properties**
+
+- `density: float` = 0.1
+- `floating_sdf_offset_along_normal: float` = -0.1
+- `floating_sdf_threshold: float` = 0.0
+- `generator: Resource` = null
+- `lod_index: int` = 0
+- `max_scale: float` = 1.2
+- `min_scale: float` = 0.8
+- `name: String` = "Item"
+- `persistent: bool` = false
+- `scene: PackedScene` = null
+- `snap_to_normal: bool` = true
+
+**This port's own:** `get_average_scale() -> float`, `get_density() -> float`, `get_max_scale() -> float`, `get_min_scale() -> float`, `get_scale_range() -> float`, `get_snap_to_normal() -> bool`, `is_disabled() -> bool`, `set_density(density: float)`, `set_max_scale(scale: float)`, `set_min_scale(scale: float)`, `set_snap_to_normal(enabled: bool)`, `density`, `max_scale`, `min_scale`, `snap_to_normal`
+
+
+### VoxelInstanceComponent
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A component of a spawned instance. Upstream gives it no members; here it keeps whether the instance is visible.
+
+**Methods**
+
+- `is_visible() -> bool`
+- `set_visible(v: bool)`
+
+**This port's own:** `is_visible() -> bool`, `set_visible(v: bool)`
+
 
 ## Modifiers
 
 ### VoxelModifier
 
-Inherits: `Node3D`
+Inherits `Node3D`. **Complete**: it has every member upstream gives it.
 
-Base Node3D for SDF modifiers; children modify terrain SDF data.
-
-*Stub: not equivalent to the upstream C++ class.* Base marker with shared properties only; no modifier application API.
-
-**Properties**
-
-- `operation: i32`
-- `smoothness: f32`
+The base of the modifiers: `operation` and `smoothness`. The kinds are its siblings here and carry both themselves.
 
 **Methods**
 
-- `get_category() -> GString`
+- `get_category() -> String`
+- `get_operation() -> int`
+- `get_smoothness() -> float`
+- `set_operation(operation: int)`
+- `set_smoothness(smoothness: float)`
+
+**Properties**
+
+- `operation: int` = 0
+- `smoothness: float` = 0.0
+
+**Constants**
+
+`OPERATION_ADD = 0`, `OPERATION_REMOVE = 1`
+
+**This port's own:** `get_category() -> String`
+
 
 ### VoxelModifierSphere
 
-Inherits: `Node3D`
+Inherits `Node3D`. **Complete**: it has every member upstream gives it.
 
-A sphere-shaped SDF modifier node; carve (subtract) or merge (union) a sphere into generated terrain.
-
-**Properties**
-
-- `radius: f32`
-- `operation: i32` — 0 = add (union), 1 = subtract
-- `smoothness: f32` — 0 = hard blend, larger = smoother
+Adds or removes a sphere where it is placed, as a child of a `VoxelLodTerrain`.
 
 **Methods**
 
-- `apply_to_buffer(buffer: Gd<RefCounted>, origin_x: f32, origin_y: f32, origin_z: f32) -> i64` — returns the number of voxels whose SDF changed, or -1 if `buffer` is not a `VoxelBuffer`
+- `apply_to_buffer(buffer: RefCounted, origin_x: float, origin_y: float, origin_z: float) -> int`
+- `get_operation() -> int`
+- `get_radius() -> float`
+- `get_smoothness() -> float`
+- `set_operation(operation: int)`
+- `set_radius(radius: float)`
+- `set_smoothness(smoothness: float)`
+
+**Properties**
+
+- `operation: int` = 0
+- `radius: float` = 10.0
+- `smoothness: float` = 0.0
+
+**Constants**
+
+`OPERATION_ADD = 0`, `OPERATION_REMOVE = 1`
+
+**This port's own:** `apply_to_buffer(buffer: RefCounted, origin_x: float, origin_y: float, origin_z: float) -> int`
+
 
 ### VoxelModifierMesh
 
-Inherits: `Node3D`
+Inherits `Node3D`. **Complete**: it has every member upstream gives it.
 
-A mesh-based SDF modifier node whose shape is an oriented box centered on the node's position.
+Adds or removes the shape of a mesh baked with `VoxelMeshSDF`.
+
+**Methods**
+
+- `apply_to_buffer(buffer: RefCounted, origin_x: float, origin_y: float, origin_z: float) -> int`
+- `get_isolevel() -> float`
+- `get_mesh_sdf() -> VoxelMeshSDF`
+- `get_operation() -> int`
+- `get_smoothness() -> float`
+- `set_isolevel(isolevel: float)`
+- `set_mesh_sdf(mesh_sdf: VoxelMeshSDF)`
+- `set_operation(operation: int)`
+- `set_smoothness(smoothness: float)`
 
 **Properties**
 
-- `operation: i32` — 0 = add (union), 1 = subtract
-- `extents: f32` — half-extents of the box shape in voxel units
+- `isolevel: float` = 0.0
+- `mesh_sdf: VoxelMeshSDF` = null
+- `operation: int` = 0
+- `smoothness: float` = 0.0
+
+**Constants**
+
+`OPERATION_ADD = 0`, `OPERATION_REMOVE = 1`
+
+**This port's own:** `apply_to_buffer(buffer: RefCounted, origin_x: float, origin_y: float, origin_z: float) -> int`
+
+
+### VoxelMeshSDF
+
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
+
+A mesh baked into a signed distance field, for `VoxelModifierMesh` and the `do_mesh` of a tool.
 
 **Methods**
 
-- `apply_to_buffer(buffer: Gd<RefCounted>, origin_x: f32, origin_y: f32, origin_z: f32) -> i64` — returns the number of voxels whose SDF changed, or -1 if `buffer` is not a `VoxelBuffer`
-
-## Noise & curves
-
-### ZN_FastNoiseLite
-
-Inherits: `Resource`
-
-FastNoiseLite noise resource; samples raw 3D noise configured from the resource's seed/frequency/noise type.
+- `_get_data() -> Dictionary`
+- `_poll_bake()`
+- `_set_data(data: Dictionary)`
+- `bake()`
+- `bake_async(scene_tree: SceneTree)`
+- `debug_check_sdf(mesh: Mesh) -> Array`
+- `get_aabb() -> AABB`
+- `get_bake_mode() -> int`
+- `get_cell_count() -> int`
+- `get_margin_ratio() -> float`
+- `get_mesh() -> Mesh`
+- `get_partition_subdiv() -> int`
+- `get_voxel_buffer() -> VoxelBuffer`
+- `is_baked() -> bool`
+- `is_baking() -> bool`
+- `is_boundary_sign_fix_enabled() -> bool`
+- `set_bake_mode(mode: int)`
+- `set_boundary_sign_fix_enabled(enabled: bool)`
+- `set_cell_count(count: int)`
+- `set_margin_ratio(ratio: float)`
+- `set_mesh(mesh: Mesh)`
+- `set_partition_subdiv(subdiv: int)`
 
 **Properties**
 
-- `seed: i32`
-- `frequency: f32`
-- `noise_type: i32` — 0 = OpenSimplex2, 1 = OpenSimplex2S, 2 = Cellular, 3 = Perlin, 4 = ValueCubic, 5 = Value
+- `_data: Dictionary` = {} *(saved, not in the inspector)*
+- `bake_mode: int` = 1
+- `boundary_sign_fix_enabled: bool` = true
+- `cell_count: int` = 64
+- `margin_ratio: float` = 0.25
+- `mesh: Mesh` = null
+- `partition_subdiv: int` = 32
+
+**Signals**
+
+- `baked()`
+
+**Constants**
+
+`BAKE_MODE_ACCURATE_NAIVE = 0`, `BAKE_MODE_ACCURATE_PARTITIONED = 1`, `BAKE_MODE_APPROX_FLOODFILL = 3`, `BAKE_MODE_APPROX_INTERP = 2`, `BAKE_MODE_COUNT = 4`
+
+**This port's own:** `_poll_bake()`
+
+
+## Editing tools and physics
+
+### VoxelTool
+
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
+
+The base of the tools. It edits nothing by itself: every brush reports an error when called on it.
 
 **Methods**
 
-- `sample_3d(x: f32, y: f32, z: f32) -> f32`
-
-### FastNoise2
-
-Inherits: `Resource`
-
-FastNoise2-style noise resource; the upstream FastNoise2 C++ library is not ported, so sampling delegates to the fastnoise-lite sampler.
+- `color_to_u16(color: Color) -> int`
+- `color_to_u16_weights(color: Color) -> int`
+- `color_to_u32(color: Color) -> int`
+- `copy(src_pos: Vector3i, dst_buffer: VoxelBuffer, channels_mask: int, with_metadata: bool)`
+- `do_box(begin: Vector3i, end: Vector3i)`
+- `do_mesh(mesh_sdf: VoxelMeshSDF, transform: Transform3D, isolevel: float)`
+- `do_path(points: PackedVector3Array, radii: PackedFloat32Array)`
+- `do_point(pos: Vector3i)`
+- `do_sphere(center: Vector3, radius: float)`
+- `for_each_voxel_metadata_in_area(voxel_area: AABB, callback: Callable)`
+- `get_channel() -> int`
+- `get_eraser_value() -> int`
+- `get_mode() -> int`
+- `get_sdf_scale() -> float`
+- `get_sdf_strength() -> float`
+- `get_texture_falloff() -> float`
+- `get_texture_index() -> int`
+- `get_texture_opacity() -> float`
+- `get_value() -> int`
+- `get_voxel(pos: Vector3i) -> int`
+- `get_voxel_f(pos: Vector3i) -> float`
+- `get_voxel_metadata(pos: Vector3i)`
+- `grow_sphere(sphere_center: Vector3, sphere_radius: float, strength: float)`
+- `is_area_editable(box_: AABB) -> bool`
+- `normalize_color(color: Color) -> Color`
+- `paste(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int)`
+- `paste_masked(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int, mask_channel: int, mask_value: int)`
+- `paste_masked_writable_list(position: Vector3i, voxels: VoxelBuffer, channels_mask: int, src_mask_channel: int, src_mask_value: int, dst_mask_channel: int, dst_writable_list: PackedInt32Array)`
+- `raycast(origin: Vector3, direction: Vector3, max_distance: float, collision_mask: int) -> VoxelRaycastResult`
+- `set_channel(v: int)`
+- `set_eraser_value(v: int)`
+- `set_mode(m: int)`
+- `set_raycast_normal_enabled(enabled: bool)`
+- `set_sdf_scale(scale: float)`
+- `set_sdf_strength(strength: float)`
+- `set_texture_falloff(falloff: float)`
+- `set_texture_index(index: int)`
+- `set_texture_opacity(opacity: float)`
+- `set_value(v: int)`
+- `set_voxel(pos: Vector3i, v: int)`
+- `set_voxel_f(pos: Vector3i, v: float)`
+- `set_voxel_metadata(pos: Vector3i, meta: Variant)`
+- `smooth_sphere(sphere_center: Vector3, sphere_radius: float, blur_radius: int)`
+- `u16_indices_to_vec4i(e: int) -> Vector4i`
+- `u16_weights_to_color(e: int) -> Color`
+- `vec4i_to_u16_indices(v: Vector4i) -> int`
 
 **Properties**
 
-- `seed: i32`
-- `frequency: f32`
+- `channel: int` = 0
+- `eraser_value: int` = 0
+- `mode: int` = 0
+- `sdf_scale: float` = 1.0
+- `sdf_strength: float` = 1.0
+- `texture_falloff: float` = 0.5
+- `texture_index: int` = 0
+- `texture_opacity: float` = 1.0
+- `value: int` = 0
+
+**Constants**
+
+`MODE_ADD = 0`, `MODE_REMOVE = 1`, `MODE_SET = 2`, `MODE_TEXTURE_PAINT = 3`
+
+**This port's own:** `for_each_voxel_metadata_in_area(voxel_area: AABB, callback: Callable)`
+
+
+### VoxelToolBuffer
+
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
+
+The tool of a `VoxelBuffer`, editing it in place.
 
 **Methods**
 
-- `sample_3d(x: f32, y: f32, z: f32) -> f32`
-- `sample_2d(x: f32, z: f32) -> f32`
-
-### ZN_SpotNoise
-
-Inherits: `Resource`
-
-Spot noise resource generating discrete spot points via a deterministic noise-threshold acceptance test.
+- `color_to_u16(color: Color) -> int`
+- `color_to_u16_weights(color: Color) -> int`
+- `color_to_u32(color: Color) -> int`
+- `copy(src_pos: Vector3i, dst_buffer: VoxelBuffer, channels_mask: int, with_metadata: bool)`
+- `do_box(begin: Vector3i, end: Vector3i)`
+- `do_mesh(mesh_sdf: VoxelMeshSDF, transform: Transform3D, isolevel: float)`
+- `do_path(points: PackedVector3Array, radii: PackedFloat32Array)`
+- `do_point(pos: Vector3i)`
+- `do_sphere(center: Vector3, radius: float)`
+- `for_each_voxel_metadata_in_area(voxel_area: AABB, callback: Callable)`
+- `get_channel() -> int`
+- `get_eraser_value() -> int`
+- `get_mode() -> int`
+- `get_sdf_scale() -> float`
+- `get_sdf_strength() -> float`
+- `get_texture_falloff() -> float`
+- `get_texture_index() -> int`
+- `get_texture_opacity() -> float`
+- `get_value() -> int`
+- `get_voxel(pos: Vector3i) -> int`
+- `get_voxel_f(pos: Vector3i) -> float`
+- `get_voxel_metadata(pos: Vector3i)`
+- `grow_sphere(sphere_center: Vector3, sphere_radius: float, strength: float)`
+- `is_area_editable(box_: AABB) -> bool`
+- `normalize_color(color: Color) -> Color`
+- `paste(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int)`
+- `paste_masked(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int, mask_channel: int, mask_value: int)`
+- `paste_masked_writable_list(position: Vector3i, voxels: VoxelBuffer, channels_mask: int, src_mask_channel: int, src_mask_value: int, dst_mask_channel: int, dst_writable_list: PackedInt32Array)`
+- `raycast(origin: Vector3, direction: Vector3, max_distance: float, collision_mask: int) -> VoxelRaycastResult`
+- `set_channel(v: int)`
+- `set_eraser_value(v: int)`
+- `set_mode(m: int)`
+- `set_raycast_normal_enabled(enabled: bool)`
+- `set_sdf_scale(scale: float)`
+- `set_sdf_strength(strength: float)`
+- `set_texture_falloff(falloff: float)`
+- `set_texture_index(index: int)`
+- `set_texture_opacity(opacity: float)`
+- `set_value(v: int)`
+- `set_voxel(pos: Vector3i, v: int)`
+- `set_voxel_f(pos: Vector3i, v: float)`
+- `set_voxel_metadata(pos: Vector3i, meta: Variant)`
+- `smooth_sphere(sphere_center: Vector3, sphere_radius: float, blur_radius: int)`
+- `u16_indices_to_vec4i(e: int) -> Vector4i`
+- `u16_weights_to_color(e: int) -> Color`
+- `vec4i_to_u16_indices(v: Vector4i) -> int`
 
 **Properties**
 
-- `density: f32`
-- `radius: f32`
-- `seed: i32`
+- `channel: int` = 0
+- `eraser_value: int` = 0
+- `mode: int` = 0
+- `sdf_scale: float` = 1.0
+- `sdf_strength: float` = 1.0
+- `texture_falloff: float` = 0.5
+- `texture_index: int` = 0
+- `texture_opacity: float` = 1.0
+- `value: int` = 0
+
+**Constants**
+
+`MODE_ADD = 0`, `MODE_REMOVE = 1`, `MODE_SET = 2`, `MODE_TEXTURE_PAINT = 3`
+
+**This port's own:** `for_each_voxel_metadata_in_area(voxel_area: AABB, callback: Callable)`
+
+
+### VoxelToolTerrain
+
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
+
+The tool of a `VoxelTerrain`: every voxel it writes is an edit of the terrain.
 
 **Methods**
 
-- `count_spots(grid_size: i32) -> i32`
-
-### NoisePattern2D
-
-Inherits: `Resource`
-
-A 2D noise pattern resource scaled by a configurable factor.
+- `color_to_u16(color: Color) -> int`
+- `color_to_u16_weights(color: Color) -> int`
+- `color_to_u32(color: Color) -> int`
+- `copy(src_pos: Vector3i, dst_buffer: VoxelBuffer, channels_mask: int, with_metadata: bool)`
+- `do_box(begin: Vector3i, end: Vector3i)`
+- `do_hemisphere(center: Vector3, radius: float, flat_direction: Vector3, smoothness: float)`
+- `do_mesh(mesh_sdf: VoxelMeshSDF, transform: Transform3D, isolevel: float)`
+- `do_path(points: PackedVector3Array, radii: PackedFloat32Array)`
+- `do_point(pos: Vector3i)`
+- `do_sphere(center: Vector3, radius: float)`
+- `for_each_voxel_metadata_in_area(voxel_area: AABB, callback: Callable)`
+- `get_channel() -> int`
+- `get_eraser_value() -> int`
+- `get_mode() -> int`
+- `get_sdf_scale() -> float`
+- `get_sdf_strength() -> float`
+- `get_texture_falloff() -> float`
+- `get_texture_index() -> int`
+- `get_texture_opacity() -> float`
+- `get_value() -> int`
+- `get_voxel(pos: Vector3i) -> int`
+- `get_voxel_f(pos: Vector3i) -> float`
+- `get_voxel_metadata(pos: Vector3i)`
+- `grow_sphere(sphere_center: Vector3, sphere_radius: float, strength: float)`
+- `is_area_editable(box_: AABB) -> bool`
+- `normalize_color(color: Color) -> Color`
+- `paste(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int)`
+- `paste_masked(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int, mask_channel: int, mask_value: int)`
+- `paste_masked_writable_list(position: Vector3i, voxels: VoxelBuffer, channels_mask: int, src_mask_channel: int, src_mask_value: int, dst_mask_channel: int, dst_writable_list: PackedInt32Array)`
+- `raycast(origin: Vector3, direction: Vector3, max_distance: float, collision_mask: int) -> VoxelRaycastResult`
+- `run_blocky_random_tick(area: AABB, voxel_count: int, callback: Callable, batch_count: int, tags_mask: int)`
+- `set_channel(v: int)`
+- `set_eraser_value(v: int)`
+- `set_mode(m: int)`
+- `set_raycast_normal_enabled(enabled: bool)`
+- `set_sdf_scale(scale: float)`
+- `set_sdf_strength(strength: float)`
+- `set_texture_falloff(falloff: float)`
+- `set_texture_index(index: int)`
+- `set_texture_opacity(opacity: float)`
+- `set_value(v: int)`
+- `set_voxel(pos: Vector3i, v: int)`
+- `set_voxel_f(pos: Vector3i, v: float)`
+- `set_voxel_metadata(pos: Vector3i, meta: Variant)`
+- `smooth_sphere(sphere_center: Vector3, sphere_radius: float, blur_radius: int)`
+- `u16_indices_to_vec4i(e: int) -> Vector4i`
+- `u16_weights_to_color(e: int) -> Color`
+- `vec4i_to_u16_indices(v: Vector4i) -> int`
 
 **Properties**
 
-- `scale: f32`
-- `seed: i32`
+- `channel: int` = 0
+- `eraser_value: int` = 0
+- `mode: int` = 0
+- `sdf_scale: float` = 1.0
+- `sdf_strength: float` = 1.0
+- `texture_falloff: float` = 0.5
+- `texture_index: int` = 0
+- `texture_opacity: float` = 1.0
+- `value: int` = 0
+
+**Constants**
+
+`MODE_ADD = 0`, `MODE_REMOVE = 1`, `MODE_SET = 2`, `MODE_TEXTURE_PAINT = 3`
+
+
+### VoxelToolLodTerrain
+
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
+
+The tool of a `VoxelLodTerrain`.
 
 **Methods**
 
-- `sample_2d(x: f32, z: f32) -> f32`
+- `color_to_u16(color: Color) -> int`
+- `color_to_u16_weights(color: Color) -> int`
+- `color_to_u32(color: Color) -> int`
+- `copy(src_pos: Vector3i, dst_buffer: VoxelBuffer, channels_mask: int, with_metadata: bool)`
+- `do_box(begin: Vector3i, end: Vector3i)`
+- `do_graph(graph: VoxelGeneratorGraph, transform: Transform3D, area_size: Vector3)`
+- `do_hemisphere(center: Vector3, radius: float, flat_direction: Vector3, smoothness: float)`
+- `do_mesh(mesh_sdf: VoxelMeshSDF, transform: Transform3D, isolevel: float)`
+- `do_path(points: PackedVector3Array, radii: PackedFloat32Array)`
+- `do_point(pos: Vector3i)`
+- `do_sphere(center: Vector3, radius: float)`
+- `do_sphere_async(center: Vector3, radius: float)`
+- `for_each_voxel_metadata_in_area(voxel_area: AABB, callback: Callable)`
+- `get_channel() -> int`
+- `get_eraser_value() -> int`
+- `get_mode() -> int`
+- `get_raycast_binary_search_iterations() -> int`
+- `get_sdf_scale() -> float`
+- `get_sdf_strength() -> float`
+- `get_texture_falloff() -> float`
+- `get_texture_index() -> int`
+- `get_texture_opacity() -> float`
+- `get_value() -> int`
+- `get_voxel(pos: Vector3i) -> int`
+- `get_voxel_f(pos: Vector3i) -> float`
+- `get_voxel_f_interpolated(position: Vector3) -> float`
+- `get_voxel_metadata(pos: Vector3i)`
+- `grow_sphere(sphere_center: Vector3, sphere_radius: float, strength: float)`
+- `is_area_editable(box_: AABB) -> bool`
+- `normalize_color(color: Color) -> Color`
+- `paste(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int)`
+- `paste_masked(dst_pos: Vector3i, src_buffer: VoxelBuffer, channels_mask: int, mask_channel: int, mask_value: int)`
+- `paste_masked_writable_list(position: Vector3i, voxels: VoxelBuffer, channels_mask: int, src_mask_channel: int, src_mask_value: int, dst_mask_channel: int, dst_writable_list: PackedInt32Array)`
+- `raycast(origin: Vector3, direction: Vector3, max_distance: float, collision_mask: int) -> VoxelRaycastResult`
+- `run_blocky_random_tick(area: AABB, voxel_count: int, callback: Callable, batch_count: int, tags_mask: int)`
+- `separate_floating_chunks(box_: AABB, parent_node: Node) -> Array`
+- `set_channel(v: int)`
+- `set_eraser_value(v: int)`
+- `set_mode(m: int)`
+- `set_raycast_binary_search_iterations(iterations: int)`
+- `set_raycast_normal_enabled(enabled: bool)`
+- `set_sdf_scale(scale: float)`
+- `set_sdf_strength(strength: float)`
+- `set_texture_falloff(falloff: float)`
+- `set_texture_index(index: int)`
+- `set_texture_opacity(opacity: float)`
+- `set_value(v: int)`
+- `set_voxel(pos: Vector3i, v: int)`
+- `set_voxel_f(pos: Vector3i, v: float)`
+- `set_voxel_metadata(pos: Vector3i, meta: Variant)`
+- `smooth_sphere(sphere_center: Vector3, sphere_radius: float, blur_radius: int)`
+- `stamp_sdf(mesh_sdf: VoxelMeshSDF, transform: Transform3D, isolevel: float, sdf_scale: float)`
+- `u16_indices_to_vec4i(e: int) -> Vector4i`
+- `u16_weights_to_color(e: int) -> Color`
+- `vec4i_to_u16_indices(v: Vector4i) -> int`
 
-### ZN_Curve
+**Properties**
 
-Inherits: `Resource`
+- `channel: int` = 0
+- `eraser_value: int` = 0
+- `mode: int` = 0
+- `sdf_scale: float` = 1.0
+- `sdf_strength: float` = 1.0
+- `texture_falloff: float` = 0.5
+- `texture_index: int` = 0
+- `texture_opacity: float` = 1.0
+- `value: int` = 0
 
-A baked curve resource with linearly-interpolated sampling.
+**Constants**
+
+`MODE_ADD = 0`, `MODE_REMOVE = 1`, `MODE_SET = 2`, `MODE_TEXTURE_PAINT = 3`
+
+**This port's own:** `for_each_voxel_metadata_in_area(voxel_area: AABB, callback: Callable)`
+
+
+### VoxelBoxMover
+
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
+
+Tells how far a box-shaped character may move without crossing a voxel box.
 
 **Methods**
 
-- `sample(t: f32) -> f32`
-- `set_identity(count: i32)`
-- `get_point_count() -> i32`
-- `set_points(values: PackedFloat32Array)`
+- `get_collision_mask() -> int`
+- `get_max_step_height() -> float`
+- `get_motion(pos: Vector3, motion: Vector3, aabb: AABB, terrain: Node) -> Vector3`
+- `has_stepped_up() -> bool`
+- `intersects(aabb: AABB, terrain: Object) -> bool`
+- `is_step_climbing_enabled() -> bool`
+- `set_collision_mask(mask: int)`
+- `set_max_step_height(height: float)`
+- `set_step_climbing_enabled(enabled: bool)`
 
-## Editor plugins
 
-### VoxImporterPlugin
+### VoxelAStarGrid3D
 
-Inherits: `EditorPlugin`
+Inherits `RefCounted`. **Complete**: it has every member upstream gives it.
 
-Editor plugin for importing `.vox` (MagicaVoxel) files; parses the binary format and converts the first model into voxel data or an `ArrayMesh`.
-
-**Methods**
-
-- `parse_vox_bytes(bytes: PackedByteArray) -> PackedFloat32Array` — flat `[x, y, z, r, g, b]` per voxel (6 floats each)
-- `parse_vox_to_mesh(bytes: PackedByteArray) -> Gd<ArrayMesh>`
-
-### VoxelGraphEditorPlugin
-
-Inherits: `EditorPlugin`
-
-Editor plugin hosting the procedural voxel graph editor as a bottom panel.
+A* pathfinding for agents walking on blocky terrain.
 
 **Methods**
 
-- `compile_sample_sphere(radius: f32, px: f32, py: f32, pz: f32) -> f32` — builds and compiles a sphere-SDF graph and samples it; `NaN` if compile fails
-- `get_node_count() -> i32` — node count of the default demo graph (constant 6)
+- `_poll_async_search()`
+- `debug_get_visited_positions() -> Array`
+- `find_path(from_position: Vector3i, to_position: Vector3i) -> Array`
+- `find_path_async(from_position: Vector3i, to_position: Vector3i)`
+- `get_region() -> AABB`
+- `is_running_async() -> bool`
+- `set_region(box_: AABB)`
+- `set_terrain(terrain: VoxelTerrain)`
 
-### VoxelInstancerEditorPlugin
+**Signals**
 
-Inherits: `EditorPlugin`
+- `async_search_completed(path: Array)`
 
-Editor plugin for the voxel instancer (scatter placement), adding a bottom-panel view.
+**This port's own:** `_poll_async_search()`
 
-**Methods**
 
-- `count_surface_points(buffer: Gd<RefCounted>) -> i64` — returns -1 if `buffer` is not a `VoxelBuffer`
+## Graph and editor helpers
 
-### VoxelTerrainEditorPlugin
+### VoxelGraphFunction
 
-Inherits: `EditorPlugin`
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-Editor plugin for editing voxel terrain, adding a bottom-panel view.
-
-**Methods**
-
-- `carve_sphere_into(buffer: Gd<RefCounted>, cx: f32, cy: f32, cz: f32, radius: f32) -> i64` — returns the number of voxels set solid, or -1 if `buffer` is not a `VoxelBuffer`
-
-### VoxelLodTerrainEditorPlugin
-
-Inherits: `EditorPlugin`
-
-Editor plugin for multi-LOD terrain editing, adding a bottom-panel view.
+A function of the graph editor: a name, and a graph that compiles and samples.
 
 **Methods**
 
-- `carve_box_into(buffer: Gd<RefCounted>, min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) -> i64` — returns the number of voxels set solid, or -1 if `buffer` is not a `VoxelBuffer`
+- `compile_and_sample(px: float, py: float, pz: float) -> float`
+- `get_name() -> String`
+- `set_name(name: String)`
+
+**Constants**
+
+`NODE_ABS = 11`, `NODE_ADD = 5`, `NODE_CLAMP = 20`, `NODE_COMMENT = 50`, `NODE_CONSTANT = 0`, `NODE_CURVE = 25`, `NODE_CUSTOM_INPUT = 52`, `NODE_CUSTOM_OUTPUT = 53`, `NODE_DISTANCE_2D = 18`, `NODE_DISTANCE_3D = 19`, `NODE_DIVIDE = 8`, `NODE_EXPRESSION = 46`, `NODE_FAST_NOISE_2D = 39`, `NODE_FAST_NOISE_2_2D = 57`, `NODE_FAST_NOISE_2_3D = 58`, `NODE_FAST_NOISE_3D = 40`, `NODE_FAST_NOISE_GRADIENT_2D = 41`, `NODE_FAST_NOISE_GRADIENT_3D = 42`, `NODE_FLOOR = 10`, `NODE_FRACT = 13`, `NODE_FUNCTION = 51`, `NODE_IMAGE_2D = 29`, `NODE_INPUT_SDF = 49`, `NODE_INPUT_X = 1`, `NODE_INPUT_Y = 2`, `NODE_INPUT_Z = 3`, `NODE_MAX = 17`, `NODE_MIN = 16`, `NODE_MIX = 22`, `NODE_MULTIPLY = 7`, `NODE_NOISE_2D = 27`, `NODE_NOISE_3D = 28`, `NODE_NORMALIZE_3D = 38`, `NODE_OUTPUT_SDF = 4`, `NODE_OUTPUT_SINGLE_TEXTURE = 45`, `NODE_OUTPUT_WEIGHT = 43`, `NODE_POW = 48`, `NODE_POWI = 47`, `NODE_RELAY = 54`, `NODE_REMAP = 23`, `NODE_SDF_BOX = 31`, `NODE_SDF_PLANE = 30`, `NODE_SDF_PREVIEW = 34`, `NODE_SDF_SMOOTH_SUBTRACT = 37`, `NODE_SDF_SMOOTH_UNION = 36`, `NODE_SDF_SPHERE = 32`, `NODE_SDF_SPHERE_HEIGHTMAP = 35`, `NODE_SDF_TORUS = 33`, `NODE_SELECT = 26`, `NODE_SIN = 9`, `NODE_SMOOTHSTEP = 24`, `NODE_SPOTS_2D = 55`, `NODE_SPOTS_3D = 56`, `NODE_SQRT = 12`, `NODE_STEPIFY = 14`, `NODE_SUBTRACT = 6`, `NODE_TYPE_COUNT = 59`, `NODE_WRAP = 15`
+
+**This port's own:** `compile_and_sample(px: float, py: float, pz: float) -> float`, `get_name() -> String`, `set_name(name: String)`
+
+**Not in this port yet:** `add_connection(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int)`, `can_connect(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int) -> bool`, `clear()`, `create_function_node(function: VoxelGraphFunction, position: Vector2, id: int) -> int`, `create_node(type_id: int, position: Vector2, id: int) -> int`, `find_node_by_name(name: StringName) -> int`, `get_connections() -> Array`, `get_node_default_input(node_id: int, input_index: int) -> Variant`, `get_node_default_inputs_autoconnect(node_id: int) -> bool`, `get_node_gui_position(node_id: int) -> Vector2`, `get_node_gui_size(node_id: int) -> Vector2`, `get_node_ids() -> PackedInt32Array`, `get_node_input_index(node_id: int, input_name: String) -> int`, `get_node_name(node_id: int) -> StringName`, `get_node_output_index(node_id: int, output_name: String) -> int`, `get_node_param(node_id: int, param_index: int) -> Variant`, `get_node_type_count() -> int`, `get_node_type_id(node_id: int) -> int`, `get_node_type_info(type_id: int) -> Dictionary`, `paste_graph_with_pre_generated_ids(graph: VoxelGraphFunction, node_ids: PackedInt32Array, gui_offset: Vector2)`, `remove_connection(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int)`, `remove_node(node_id: int)`, `set_expression_node_inputs(node_id: int, names: PackedStringArray)`, `set_node_default_input(node_id: int, input_index: int, value: Variant)`, `set_node_default_input_by_name(node_id: int, input_name: String, value: Variant)`, `set_node_default_inputs_autoconnect(node_id: int, enabled: bool)`, `set_node_gui_position(node_id: int, position: Vector2)`, `set_node_gui_size(node_id: int, size: Vector2)`, `set_node_name(node_id: int, name: StringName)`, `set_node_param(node_id: int, param_index: int, value: Variant)`, `set_node_param_by_name(node_id: int, param_name: String, value: Variant)`, `set_node_param_null(node_id: int, param_index: int)`, `input_definitions: Array`, `output_definitions: Array`, `compiled(...)`, `node_name_changed(...)`
+
 
 ### VoxelGraphNode
 
-Inherits: `Resource`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-A graph node descriptor for the graph editor.
-
-*Stub: not equivalent to the upstream C++ class.* Only validates the node type name prefix; no ports or parameters.
-
-**Properties**
-
-- `node_type: GString`
+The type of a node of a graph.
 
 **Methods**
 
+- `get_node_type() -> String`
 - `is_valid_category() -> bool`
+- `set_node_type(node_type: String)`
+
+**Properties**
+
+- `node_type: String` = "InputX"
+
 
 ### VoxelGraphConnection
 
-Inherits: `Resource`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-A connection between two graph nodes, storing source/target node ids and ports.
-
-*Stub: not equivalent to the upstream C++ class.* Plain endpoint storage with no graph integration.
+A connection between two ports of a graph.
 
 **Methods**
 
-- `set_connection(src: i32, dst: i32, src_p: i32, dst_p: i32)`
 - `is_self_loop() -> bool`
+- `set_connection(src: int, dst: int, src_p: int, dst_p: int)`
+
 
 ### VoxelGraphPreview
 
-Inherits: `Resource`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-Graph preview configuration for the graph editor.
-
-*Stub: not equivalent to the upstream C++ class.* Only validates the resolution; no preview rendering.
-
-**Properties**
-
-- `resolution: i32`
+The resolution of a preview of a graph.
 
 **Methods**
 
+- `get_resolution() -> int`
 - `is_resolution_valid() -> bool`
+- `set_resolution(resolution: int)`
+
+**Properties**
+
+- `resolution: int` = 64
+
 
 ### VoxelGraphNodesDocData
 
-Inherits: `Resource`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-Documentation data for graph nodes.
-
-*Stub: not equivalent to the upstream C++ class.* A bare doc-entry counter.
+A list of documentation entries for the kinds of graph nodes.
 
 **Methods**
 
-- `add_doc() -> i32`
-- `get_doc_count() -> i32`
+- `add_doc() -> int`
+- `get_doc_count() -> int`
+
 
 ### VoxelGraphEditorWindow
 
-Inherits: `Resource`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-The graph editor window state (open/dirty tracking).
-
-*Stub: not equivalent to the upstream C++ class.* Only flag bookkeeping; no window or graph content.
+Whether the window of a graph is open, and whether the graph has unsaved changes.
 
 **Methods**
 
-- `open()`
 - `close()`
-- `get_is_open() -> bool`
 - `get_is_dirty() -> bool`
+- `get_is_open() -> bool`
 - `mark_dirty()`
 - `mark_saved()`
+- `open()`
 
-## Utilities/misc
 
-### VoxelEngine
+### ZN_Curve
 
-Inherits: `Object`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-The voxel engine singleton; wraps a threaded task runner for background task processing.
-
-**Properties**
-
-- `thread_count: i32`
+A curve through points, sampled by `VoxelGeneratorNoise2D` and by graph nodes.
 
 **Methods**
 
-- `start()`
-- `stop()`
-- `process() -> i32` — drains completed tasks and returns the count drained
-- `get_pending_count() -> i32`
-- `wait_for_all()`
+- `get_point_count() -> int`
+- `sample(t: float) -> float`
+- `set_identity(count: int)`
+- `set_points(values: PackedFloat32Array)`
 
-### VoxelTaskIndicator
 
-Inherits: `RefCounted`
+### VoxelVoxLoader
 
-Indicates whether background tasks are pending.
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-*Stub: not equivalent to the upstream C++ class.* A bare pending-task counter with no task-runner integration.
-
-**Properties**
-
-- `task_count: i32`
+Loads a `.vox` model of MagicaVoxel.
 
 **Methods**
 
-- `is_busy() -> bool`
-- `add_task()`
-- `remove_task()`
+- `load_from_file(fpath: String, voxels: VoxelBuffer, palette: VoxelColorPalette, dst_channel: int) -> int`
+- `supports_extension(ext: String) -> bool`
 
-### VoxelEditorCameraCache
+**This port's own:** `supports_extension(ext: String) -> bool`
 
-Inherits: `RefCounted`
-
-Caches the editor camera position so plugins can restore it.
-
-*Stub: not equivalent to the upstream C++ class.* Stores a single position instead of a full camera transform.
-
-**Methods**
-
-- `store(x: f32, y: f32, z: f32)`
-- `has_cached() -> bool`
-- `get_x() -> f32`
-- `get_y() -> f32`
-- `get_z() -> f32`
 
 ### VoxelAboutWindow
 
-Inherits: `Resource`
+Inherits `Resource`. This port's own class, with no counterpart upstream.
 
-The "About" window resource, reporting the voxel-core version string for display.
-
-*Stub: not equivalent to the upstream C++ class.* Only exposes the version string; no window UI.
+The version the about window shows.
 
 **Methods**
 
-- `get_version() -> GString`
+- `get_version() -> String`
+
+
+### VoxelEditorCameraCache
+
+Inherits `RefCounted`. This port's own class, with no counterpart upstream.
+
+Remembers one camera position for the editor.
+
+**Methods**
+
+- `get_x() -> float`
+- `get_y() -> float`
+- `get_z() -> float`
+- `has_cached() -> bool`
+- `store(x: float, y: float, z: float)`

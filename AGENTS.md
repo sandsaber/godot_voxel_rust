@@ -82,7 +82,9 @@ internally (`VoxelBufferGD`); ClassDB and GDScript see the canonical name.
 
 ## Build, test, verify
 
-All commands run from `rust/`:
+All commands run from `rust/` — from anywhere else, cargo does not see
+`rust/rust-toolchain.toml` and builds with another compiler than the pinned
+one:
 
 ```sh
 cargo build --workspace                 # build everything
@@ -106,7 +108,9 @@ Toolchain is pinned in `rust/rust-toolchain.toml` (Rust 1.96.1).
 - **integration** (`tests/end_to_end_pipeline.rs`) — the full pure-Rust pipeline.
 - **transvoxel parity / sphere / tables** and the threaded edit/load/mesh stress
   test.
-- **TSan** (`tsan/`) — data-race checks (needs `cargo +nightly -Zbuild-std`).
+- **TSan** (`tsan/`) — data-race checks, on nightly with the standard library
+  instrumented; the doctests are left out, which cannot take the flag:
+  `RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test -p tsan -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests`.
 - **voxel-gdext unit/manifest tests** and Godot behavioral smoke scenes.
 
 Test counts evolve during hardening. Trust current command output instead of a
@@ -120,26 +124,70 @@ checkout build it first via the driver:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 12 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 15 checks
 # (api_test, runtime paging, smoke scene, runtime correctness,
 #  3-LOD variable LOD, blocky terrain, voxel tools, instancer streaming,
-#  instancer library, mesher API, modifiers)
+#  instancer library, mesher API, modifiers, LOD terrain API, blocky parity,
+#  type library, persistence)
 ```
 
-It runs `api_test.gd` (class registration + `#[func]` surface),
+It runs `api_test.gd` (class registration, the `#[func]` surface, and that
+every declared property is shown in the inspector or saved, with its hint),
 `runtime_scene.tscn` (terrain + generator + viewer paging), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
-persistence), `voxel_tool.tscn` (buffer/terrain/LOD tools and the baked mesh
-SDF), `mesher_api.tscn` (mesher build/material/palette behavior and
+persistence), `voxel_tool.tscn` (buffer/terrain/LOD tools, the baked mesh SDF
+and A*), `mesher_api.tscn` (mesher build/material/palette behavior and
 `VoxelRaycastResult` members), `instancer_library.tscn` (an instancer taking
 its items from a `VoxelInstanceLibrary`: mesh levels of detail, removals,
-edits under the instances, its debug draw and scene dump) and
-`modifiers.tscn` (sphere and mesh modifiers
-changing a `VoxelLodTerrain`) and `lod_terrain_api.tscn` (the look of a
-`VoxelLodTerrain`, collision by level, its region extent, debug draw and
-scene dump). Requires `godot` (4.7+) on `PATH`.
+edits under the instances, its debug draw and scene dump),
+`modifiers.tscn` (sphere and mesh modifiers changing a `VoxelLodTerrain`),
+`lod_terrain_api.tscn` (the look of a `VoxelLodTerrain`, collision by level,
+its region extent, debug draw and scene dump), `blocky_parity.tscn` (cube
+tiles through the terrain, the blocky library, a model's save and load,
+rays against collision boxes, surface materials and the box mover),
+`type_library.tscn` (blocky attributes, the ids and lookups of a
+`VoxelBlockyTypeLibrary`, the rotations of its types, a save and a load, the
+id map text and a terrain meshed with it) and `persistence.tscn` (every
+stored property of every registered Resource and Node class survives a save
+and a load). A permanent check is a `.tscn` with its `.gd` in the smoke
+project, listed in `run_smoke_test.sh`; a throwaway probe lives outside the
+repository.
+Requires `godot` (4.7+) on `PATH`.
+
+The registered surface is checked against the pinned upstream and renders
+the documentation's class reference, both from dumps Godot makes of the
+extension:
+
+```sh
+cd rust/voxel-gdext/smoke_test
+godot --headless --path . --script api_dump.gd -- /tmp/api_dump.json
+godot --headless --path . --script class_dump.gd -- /tmp/class_dump.json
+cd ../..
+python3 voxel-gdext/api/compare_upstream.py /tmp/api_dump.json   # what is missing or different
+python3 voxel-gdext/api/render_class_reference.py /tmp/class_dump.json \
+    > ../doc/source/api/class_reference.md                        # do not edit by hand
+```
+
+`compare_upstream.py` reads the properties upstream registers (usage, order,
+groups, hints) out of the git history, so it needs the upstream objects; its
+lists of untyped arrays and of base classes the port cannot stand in for are
+the documented deviations. `port_status.json` is validated by
+`voxel-gdext/tests/port_status.rs`: a class is `complete` only with every
+pinned member and a behavioral test the test can find and that the smoke
+driver runs.
 
 ## Conventions
+
+- **Classes cannot inherit each other.** gdext 0.5 cannot make one class of
+  the extension inherit another, so where upstream has a base class the
+  classes that extend it are its siblings here (`VoxelTool` and its tools,
+  `VoxelBlockyModel` and its kinds, `VoxelGenerator` and its generators), and
+  each registers the base's surface itself. A property upstream types with
+  such a base takes `Resource` here and checks the class.
+- **A `#[var]` alone is saved nowhere.** It registers a property with no
+  usage: no inspector shows it and no scene saves it. Every property also
+  carries `#[export]`, and where upstream makes an exception,
+  `#[var(usage_flags = [STORAGE])]` or `[EDITOR]` next to it.
 
 - **No `unsafe`** in `voxel-core` production code (`#![deny(unsafe_op_in_unsafe_fn)]`;
   the only `unsafe` is in test helpers and `voxel-gdext`'s required
