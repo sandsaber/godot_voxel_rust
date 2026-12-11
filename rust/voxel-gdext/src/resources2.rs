@@ -1077,6 +1077,10 @@ impl VoxelModifierMeshGD {
 /// The rendering/event bookkeeping reuses the shared `crate::terrain` helpers
 /// (`reduce_render_events`, `apply_pending_render_op`, `RenderState`, ...) so
 /// both runtimes keep identical upload/remove semantics.
+/// Frames a mesh update or an edited area stays drawn by its debug flag, as
+/// upstream keeps them.
+const DEBUG_LINGER_FRAMES: u8 = 10;
+
 #[derive(GodotClass)]
 #[class(base = Node3D, tool, rename = VoxelLodTerrain)]
 pub struct VoxelLodTerrainGD {
@@ -1084,6 +1088,12 @@ pub struct VoxelLodTerrainGD {
     core: Option<voxel_core::terrain::VoxelTerrainCore>,
     mesh_instances: HashMap<crate::terrain::MeshBlockRenderId, crate::terrain::RenderedMeshBlock>,
     render_state: crate::terrain::RenderState,
+    /// Blocks whose newest collider waits for `collision_update_delay`.
+    deferred_collision_updates: Vec<crate::terrain::MeshBlockRenderId>,
+    /// Blocks whose mesh changed lately, with the frames they stay drawn.
+    debug_mesh_update_items: Vec<(crate::terrain::MeshBlockRenderId, u8)>,
+    /// Areas edited lately, with the frames they stay drawn.
+    debug_edit_items: Vec<(voxel_core::math::Box3i, u8)>,
     /// See `VoxelTerrain::mesh_revision` — same contract for the LOD node.
     mesh_revision: u64,
     generator_resource: Option<Gd<Resource>>,
@@ -1338,6 +1348,9 @@ impl INode3D for VoxelLodTerrainGD {
             mesh_instances: HashMap::new(),
             mesh_revision: 0,
             render_state: crate::terrain::RenderState::default(),
+            deferred_collision_updates: Vec::new(),
+            debug_mesh_update_items: Vec::new(),
+            debug_edit_items: Vec::new(),
             generator_resource: None,
             mesher_resource: None,
             stream: Default::default(),
@@ -1360,7 +1373,7 @@ impl INode3D for VoxelLodTerrainGD {
             full_load_mode_enabled_value: false,
             threaded_update_enabled_value: false,
             use_gpu_generation_value: false,
-            streaming_system_value: 0,
+            streaming_system_value: 1,
             process_callback_value: 0,
             normalmap_enabled_value: false,
             normalmap_begin_lod_index_value: 2,
@@ -1436,6 +1449,8 @@ impl INode3D for VoxelLodTerrainGD {
     }
 
     fn ready(&mut self) {
+        // A scene may load with the physics callback, or none.
+        self.apply_process_callback();
         if self.core.is_some() {
             godot_print!("VoxelLodTerrain ready — reusing retained terrain core");
             return;
@@ -1546,7 +1561,61 @@ impl INode3D for VoxelLodTerrainGD {
         }
     }
 
-    fn process(&mut self, _delta: f64) {
+    fn process(&mut self, delta: f64) {
+        if self.process_callback_value != Self::PROCESS_CALLBACK_IDLE as i32 {
+            return;
+        }
+        self.advance(delta);
+    }
+
+    fn physics_process(&mut self, delta: f64) {
+        if self.process_callback_value != Self::PROCESS_CALLBACK_PHYSICS as i32 {
+            return;
+        }
+        self.advance(delta);
+    }
+
+    fn exit_tree(&mut self) {
+        self.deferred_collision_updates.clear();
+        self.debug_mesh_update_items.clear();
+        self.debug_edit_items.clear();
+        match crate::terrain::shutdown_core_retaining_on_error(&mut self.core, |core| {
+            core.shutdown_and_flush()
+        }) {
+            Ok(_) => {
+                // Godot calls `_ready` only once by default; a torn-down node
+                // needs a new core if it is later re-added.
+                self.base_mut().request_ready();
+            }
+            Err(error) => {
+                godot_error!("VoxelLodTerrain shutdown failed: {error}");
+                if let Some(core) = self.core.as_ref() {
+                    crate::terrain::log_save_failures(
+                        "VoxelLodTerrain shutdown retained save",
+                        core,
+                    );
+                }
+            }
+        }
+        for (_, mut rendered) in self.mesh_instances.drain() {
+            rendered.instance.queue_free();
+        }
+        // Every mesh block is gone, so the counter advances.
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
+        crate::debug_draw::refresh_debug_overlay(
+            &mut self.to_gd().upcast::<Node3D>(),
+            None,
+            false,
+            crate::debug_draw::DebugDrawFlags::default(),
+            &[],
+        );
+        self.render_state.reset();
+    }
+}
+
+impl VoxelLodTerrainGD {
+    /// One step of streaming on the main thread, by the callback in use.
+    fn advance(&mut self, _delta: f64) {
         let view_cap = self.view_distance_value;
         let viewers = crate::terrain::collect_child_viewers(
             self.base().get_children().iter_shared(),
@@ -1607,40 +1676,12 @@ impl INode3D for VoxelLodTerrainGD {
         for op in pending_ops {
             self.apply_render_op(op);
         }
-        self.refresh_debug_draw();
-    }
-
-    fn exit_tree(&mut self) {
-        match crate::terrain::shutdown_core_retaining_on_error(&mut self.core, |core| {
-            core.shutdown_and_flush()
-        }) {
-            Ok(_) => {
-                // Godot calls `_ready` only once by default; a torn-down node
-                // needs a new core if it is later re-added.
-                self.base_mut().request_ready();
-            }
-            Err(error) => {
-                godot_error!("VoxelLodTerrain shutdown failed: {error}");
-                if let Some(core) = self.core.as_ref() {
-                    crate::terrain::log_save_failures(
-                        "VoxelLodTerrain shutdown retained save",
-                        core,
-                    );
-                }
-            }
-        }
-        for (_, mut rendered) in self.mesh_instances.drain() {
-            rendered.instance.queue_free();
-        }
-        // Every mesh block is gone, so the counter advances.
-        self.mesh_revision = self.mesh_revision.wrapping_add(1);
-        crate::debug_draw::refresh_debug_overlay(
-            &mut self.to_gd().upcast::<Node3D>(),
-            None,
-            false,
-            crate::debug_draw::DebugDrawFlags::default(),
+        let policy = self.collision_policy();
+        policy.apply_due_colliders(
+            &mut self.mesh_instances,
+            &mut self.deferred_collision_updates,
         );
-        self.render_state.reset();
+        self.refresh_debug_draw();
     }
 }
 
@@ -2264,10 +2305,21 @@ impl VoxelLodTerrainGD {
         i64::from(self.process_callback_value.clamp(0, 2))
     }
 
-    /// Sets which process callback runs the main-thread update.
+    /// Sets which callback runs the terrain's update on the main thread:
+    /// idle, physics, or none.
     #[func]
     fn set_process_callback(&mut self, mode: i64) {
         self.process_callback_value = i32::try_from(mode).unwrap_or(0).clamp(0, 2);
+        self.apply_process_callback();
+    }
+
+    /// Tell Godot which of the two callbacks this node answers.
+    fn apply_process_callback(&mut self) {
+        let callback = self.process_callback_value;
+        self.base_mut()
+            .set_process(callback == Self::PROCESS_CALLBACK_IDLE as i32);
+        self.base_mut()
+            .set_physics_process(callback == Self::PROCESS_CALLBACK_PHYSICS as i32);
     }
 
     /// Returns a `VoxelToolLodTerrain` bound to this node, for voxel queries
@@ -2386,7 +2438,14 @@ impl VoxelLodTerrainGD {
             );
             return;
         }
-        self.lod_fade_duration_value = duration;
+        if duration > 0.0 {
+            // Fading is a shader effect, and this port ships no shaders.
+            godot_error!(
+                "VoxelLodTerrain.set_lod_fade_duration: LOD fading is not ported, it needs a shader; the duration stays 0"
+            );
+            return;
+        }
+        self.lod_fade_duration_value = 0.0;
     }
 
     /// Maximum view distance (voxels).
@@ -2477,11 +2536,11 @@ impl VoxelLodTerrainGD {
 
     #[func]
     fn set_collision_update_delay(&mut self, delay: i32) {
-        self.collision_update_delay_value = delay.max(0);
+        self.collision_update_delay_value = delay.clamp(0, 4000);
     }
 
-    /// Whether generated voxel data is cached around viewers. Stubbed: stored
-    /// faithfully.
+    /// Whether generated voxel data is kept around viewers. Upstream at the
+    /// pinned commit only stores it too: nothing reads the setting there.
     #[func]
     fn get_cache_generated_blocks(&self) -> bool {
         self.cache_generated_blocks_value
@@ -2492,8 +2551,8 @@ impl VoxelLodTerrainGD {
         self.cache_generated_blocks_value = enabled;
     }
 
-    /// Whether full-load mode is enabled (all data kept in memory). Stubbed:
-    /// stored faithfully.
+    /// Whether all data is loaded in memory instead of streamed. That mode
+    /// is not ported, so this stays off.
     #[func]
     fn is_full_load_mode_enabled(&self) -> bool {
         self.full_load_mode_enabled_value
@@ -2501,10 +2560,18 @@ impl VoxelLodTerrainGD {
 
     #[func]
     fn set_full_load_mode_enabled(&mut self, enabled: bool) {
-        self.full_load_mode_enabled_value = enabled;
+        if enabled {
+            godot_error!(
+                "VoxelLodTerrain.set_full_load_mode_enabled: full load mode is not ported; the terrain keeps streaming"
+            );
+            return;
+        }
+        self.full_load_mode_enabled_value = false;
     }
 
-    /// Whether threaded updates are enabled. Stubbed: stored faithfully.
+    /// Whether more of the update runs in a thread. This port always plans
+    /// on the main thread within a budget, and loads, generates and meshes on
+    /// its threads, so this stays off.
     #[func]
     fn is_threaded_update_enabled(&self) -> bool {
         self.threaded_update_enabled_value
@@ -2512,10 +2579,17 @@ impl VoxelLodTerrainGD {
 
     #[func]
     fn set_threaded_update_enabled(&mut self, enabled: bool) {
-        self.threaded_update_enabled_value = enabled;
+        if enabled {
+            godot_error!(
+                "VoxelLodTerrain.set_threaded_update_enabled: the threaded update is not ported; this terrain already loads, generates and meshes on threads"
+            );
+            return;
+        }
+        self.threaded_update_enabled_value = false;
     }
 
-    /// Whether GPU block generation is enabled. Stubbed: stored faithfully.
+    /// Whether blocks are generated on the GPU. The GPU path is deferred,
+    /// so this stays off.
     #[func]
     fn get_generator_use_gpu(&self) -> bool {
         self.use_gpu_generation_value
@@ -2525,13 +2599,15 @@ impl VoxelLodTerrainGD {
     fn set_generator_use_gpu(&mut self, enabled: bool) {
         if enabled {
             godot_error!(
-                "VoxelLodTerrain.set_generator_use_gpu: GPU generation is intentionally deferred in this build"
+                "VoxelLodTerrain.set_generator_use_gpu: GPU generation is deferred in this port; it stays off"
             );
+            return;
         }
-        self.use_gpu_generation_value = enabled;
+        self.use_gpu_generation_value = false;
     }
 
-    /// Streaming algorithm selection (0=legacy octree, 1=clipbox).
+    /// Which algorithm loads blocks around viewers. Only the clipbox system
+    /// is ported, so this always answers `STREAMING_SYSTEM_CLIPBOX`.
     #[func]
     fn get_streaming_system(&self) -> i32 {
         self.streaming_system_value
@@ -2539,7 +2615,13 @@ impl VoxelLodTerrainGD {
 
     #[func]
     fn set_streaming_system(&mut self, system: i32) {
-        self.streaming_system_value = system.clamp(0, 1);
+        if system != Self::STREAMING_SYSTEM_CLIPBOX as i32 {
+            godot_error!(
+                "VoxelLodTerrain.set_streaming_system: only the clipbox streaming system is ported, not {system}; the terrain keeps clipboxes"
+            );
+            return;
+        }
+        self.streaming_system_value = Self::STREAMING_SYSTEM_CLIPBOX as i32;
     }
 
     /// Whether distant normalmap generation is enabled. Stubbed: stored
@@ -2668,8 +2750,12 @@ impl VoxelLodTerrainGD {
             }
             x if x == Self::DEBUG_DRAW_MESH_UPDATES => {
                 self.debug_draw_mesh_updates_value = enabled;
+                self.debug_mesh_update_items.clear();
             }
-            x if x == Self::DEBUG_DRAW_EDIT_BOXES => self.debug_draw_edit_boxes_value = enabled,
+            x if x == Self::DEBUG_DRAW_EDIT_BOXES => {
+                self.debug_draw_edit_boxes_value = enabled;
+                self.forget_lingered_edits();
+            }
             x if x == Self::DEBUG_DRAW_VOLUME_BOUNDS => {
                 self.debug_draw_volume_bounds_value = enabled;
             }
@@ -2704,8 +2790,7 @@ impl VoxelLodTerrainGD {
         self.refresh_debug_draw();
     }
 
-    /// Returns the current value of a `DebugDrawFlag`. No debug rendering is
-    /// performed in the headless binding; reports the stored flag value.
+    /// Returns the current value of a `DebugDrawFlag`.
     /// Getter for the canonical `debug_draw_active_mesh_blocks` debug draw flag.
     #[func]
     fn get_debug_draw_active_mesh_blocks(&self) -> bool {
@@ -2715,6 +2800,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_active_mesh_blocks(&mut self, enabled: bool) {
         self.debug_draw_active_mesh_blocks_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_active_visual_and_collision_blocks` debug draw flag.
@@ -2726,6 +2812,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_active_visual_and_collision_blocks(&mut self, enabled: bool) {
         self.debug_draw_active_visual_and_collision_blocks_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_edit_boxes` debug draw flag.
@@ -2737,6 +2824,8 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_edit_boxes(&mut self, enabled: bool) {
         self.debug_draw_edit_boxes_value = enabled;
+        self.forget_lingered_edits();
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_edited_blocks` debug draw flag.
@@ -2748,6 +2837,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_edited_blocks(&mut self, enabled: bool) {
         self.debug_draw_edited_blocks_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_loaded_visual_and_collision_blocks` debug draw flag.
@@ -2759,6 +2849,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_loaded_visual_and_collision_blocks(&mut self, enabled: bool) {
         self.debug_draw_loaded_visual_and_collision_blocks_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_mesh_updates` debug draw flag.
@@ -2770,6 +2861,8 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_mesh_updates(&mut self, enabled: bool) {
         self.debug_draw_mesh_updates_value = enabled;
+        self.debug_mesh_update_items.clear();
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_modifier_bounds` debug draw flag.
@@ -2781,6 +2874,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_modifier_bounds(&mut self, enabled: bool) {
         self.debug_draw_modifier_bounds_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_octree_bounds` debug draw flag.
@@ -2792,6 +2886,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_octree_bounds(&mut self, enabled: bool) {
         self.debug_draw_octree_bounds_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_octree_nodes` debug draw flag.
@@ -2803,6 +2898,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_octree_nodes(&mut self, enabled: bool) {
         self.debug_draw_octree_nodes_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_viewer_clipboxes` debug draw flag.
@@ -2814,6 +2910,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_viewer_clipboxes(&mut self, enabled: bool) {
         self.debug_draw_viewer_clipboxes_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// Getter for the canonical `debug_draw_volume_bounds` debug draw flag.
@@ -2825,6 +2922,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_volume_bounds(&mut self, enabled: bool) {
         self.debug_draw_volume_bounds_value = enabled;
+        self.refresh_debug_draw();
     }
 
     /// The layers the meshes of the terrain render on. Upstream default 1.
@@ -2887,6 +2985,7 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_debug_draw_voxel_metadata(&mut self, enabled: bool) {
         self.debug_draw_voxel_metadata_value = enabled;
+        self.refresh_debug_draw();
     }
 
     #[func]
@@ -2972,12 +3071,19 @@ impl VoxelLodTerrainGD {
             look: self.look(),
             collision: self.collision_policy(),
         };
+        if let crate::terrain::PendingRenderOp::Upload { id, .. } = &op {
+            if self.debug_draw_enabled_value && self.debug_draw_mesh_updates_value {
+                self.debug_mesh_update_items
+                    .push((*id, DEBUG_LINGER_FRAMES));
+            }
+        }
         let mut base_node = self.to_gd().upcast::<Node3D>();
         crate::terrain::apply_pending_render_op(
             op,
             &mut self.mesh_instances,
             &mut base_node,
             style,
+            &mut self.deferred_collision_updates,
         );
     }
 
@@ -2985,12 +3091,87 @@ impl VoxelLodTerrainGD {
         crate::terrain::CollisionPolicy {
             enabled: self.generate_collision,
             lod_count: self.collision_lod_count(),
+            update_delay_msec: self.collision_update_delay_value.max(0) as u32,
             settings: crate::terrain::CollisionBodySettings::from_inspector(
                 self.collision_layer_value,
                 self.collision_mask_value,
                 self.collision_margin_value,
             ),
         }
+    }
+
+    /// Edits before now were not asked for: they must not show up when the
+    /// edit boxes flag turns on.
+    fn forget_lingered_edits(&mut self) {
+        self.debug_edit_items.clear();
+        if let Some(core) = self.core.as_mut() {
+            core.take_edited_areas();
+        }
+    }
+
+    /// The boxes that live for a few frames: lately updated meshes, lately
+    /// edited areas, and the bounds of the modifiers. Each frame of drawing
+    /// brings the first two one frame closer to gone.
+    fn lingered_debug_boxes(&mut self) -> Vec<crate::debug_draw::DebugBox> {
+        const LINGER: f32 = DEBUG_LINGER_FRAMES as f32;
+        let mut boxes = Vec::new();
+        if self.debug_draw_mesh_updates_value {
+            for (id, remaining) in &self.debug_mesh_update_items {
+                let edge = 16i32 << id.lod_index;
+                let p = id.position_in_blocks * edge;
+                // Fades from cyan to black, as upstream does.
+                let t = f32::from(*remaining) / LINGER;
+                boxes.push(crate::debug_draw::DebugBox {
+                    origin: [p.x as f32, p.y as f32, p.z as f32],
+                    size: [edge as f32; 3],
+                    color: [0.0, t, t, 1.0],
+                });
+            }
+            for (_, remaining) in &mut self.debug_mesh_update_items {
+                *remaining = remaining.saturating_sub(1);
+            }
+            self.debug_mesh_update_items
+                .retain(|(_, remaining)| *remaining > 0);
+        }
+        if self.debug_draw_edit_boxes_value {
+            if let Some(core) = self.core.as_mut() {
+                let areas = core.take_edited_areas();
+                self.debug_edit_items
+                    .extend(areas.into_iter().map(|area| (area, DEBUG_LINGER_FRAMES)));
+            }
+            for (area, remaining) in &self.debug_edit_items {
+                // Fades from yellow to black, as upstream does.
+                let t = f32::from(*remaining) / LINGER;
+                boxes.push(crate::debug_draw::DebugBox {
+                    origin: [
+                        area.position.x as f32,
+                        area.position.y as f32,
+                        area.position.z as f32,
+                    ],
+                    size: [area.size.x as f32, area.size.y as f32, area.size.z as f32],
+                    color: [t, t, 0.0, 1.0],
+                });
+            }
+            for (_, remaining) in &mut self.debug_edit_items {
+                *remaining = remaining.saturating_sub(1);
+            }
+            self.debug_edit_items
+                .retain(|(_, remaining)| *remaining > 0);
+        }
+        if self.debug_draw_modifier_bounds_value {
+            for (minimum, maximum) in self.modifiers.aabbs() {
+                boxes.push(crate::debug_draw::DebugBox {
+                    origin: [minimum.x, minimum.y, minimum.z],
+                    size: [
+                        maximum.x - minimum.x,
+                        maximum.y - minimum.y,
+                        maximum.z - minimum.z,
+                    ],
+                    color: [0.0, 0.0, 1.0, 1.0],
+                });
+            }
+        }
+        boxes
     }
 
     /// How many levels have collision: `0` for all of them.
@@ -3018,6 +3199,7 @@ impl VoxelLodTerrainGD {
             None,
             false,
             crate::debug_draw::DebugDrawFlags::default(),
+            &[],
         );
     }
 
@@ -3027,6 +3209,7 @@ impl VoxelLodTerrainGD {
             // entirely when the overlay is off (the default).
             return;
         }
+        let extra = self.lingered_debug_boxes();
         let snapshot = self.core.as_ref().map(|core| core.debug_snapshot());
         let flags = crate::debug_draw::DebugDrawFlags {
             octree_nodes: self.debug_draw_octree_nodes_value,
@@ -3044,6 +3227,7 @@ impl VoxelLodTerrainGD {
             snapshot.as_ref(),
             self.debug_draw_enabled_value,
             flags,
+            &extra,
         );
     }
 

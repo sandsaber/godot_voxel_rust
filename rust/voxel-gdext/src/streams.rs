@@ -161,6 +161,10 @@ impl MemoryStreamHandle {
         self.paged.set_latency_usec(usec);
     }
 
+    fn set_save_generator_output(&self, enabled: bool) {
+        self.stream.set_save_generator_output(enabled);
+    }
+
     fn block_count(&self) -> usize {
         self.stream.len()
     }
@@ -228,8 +232,9 @@ impl VoxelStreamMemory {
         self.compression_mode_value = mode;
     }
 
-    /// Whether generator output is persisted on save, not only modified
-    /// blocks. Inherited from `VoxelStream`.
+    /// Whether the blocks a generator fills are kept in the stream as the
+    /// terrain loads them, so they are loaded, not generated again, next
+    /// time. Inherited from `VoxelStream`.
     #[func]
     fn get_save_generator_output(&self) -> bool {
         self.save_generator_output_value
@@ -238,6 +243,7 @@ impl VoxelStreamMemory {
     #[func]
     fn set_save_generator_output(&mut self, enabled: bool) {
         self.save_generator_output_value = enabled;
+        self.handle.set_save_generator_output(enabled);
     }
     #[func]
     fn get_block_count(&self) -> i32 {
@@ -419,6 +425,7 @@ struct RegionFilesSettings {
     region_size_po2: i32,
     sector_size: i32,
     compression_mode: i32,
+    save_generator_output: bool,
     /// `Err` while a property holds a value a region file cannot store, or
     /// while `directory` is empty.
     validity: Result<(), RegionFilesSettingsError>,
@@ -443,7 +450,7 @@ impl RegionFilesHandle {
             let stream = settings.validity.ok().map(|_| {
                 // A region of less than one block holds nothing, and so does
                 // a sector.
-                Arc::new(
+                let stream = Arc::new(
                     RegionFilesStream::with_block_size(
                         settings.directory.clone(),
                         1i32 << settings.region_size_po2,
@@ -451,11 +458,24 @@ impl RegionFilesHandle {
                         settings.block_size_po2 as u8,
                     )
                     .with_compression(compression_from_mode(settings.compression_mode)),
-                )
+                );
+                stream.set_save_generator_output(settings.save_generator_output);
+                stream
             });
             *cache = Some((settings.clone(), stream.clone()));
         }
         cache.as_ref().and_then(|(_, stream)| stream.clone())
+    }
+
+    /// Give `enabled` to the stream built for the current settings, if there
+    /// is one: a terrain paging through it keeps the same stream.
+    fn set_save_generator_output(&self, enabled: bool) {
+        let cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((settings, Some(stream))) = cache.as_ref() {
+            if settings.validity.is_ok() {
+                stream.set_save_generator_output(enabled);
+            }
+        }
     }
 }
 
@@ -573,8 +593,9 @@ impl VoxelStreamRegionFiles {
         self.compression_mode_value = mode;
     }
 
-    /// Whether generator output is persisted on save, not only modified
-    /// blocks. Inherited from `VoxelStream`.
+    /// Whether the blocks a generator fills are written to the files as the
+    /// terrain loads them, so they are loaded, not generated again, next
+    /// time. Inherited from `VoxelStream`.
     #[func]
     fn get_save_generator_output(&self) -> bool {
         self.save_generator_output_value
@@ -583,6 +604,7 @@ impl VoxelStreamRegionFiles {
     #[func]
     fn set_save_generator_output(&mut self, enabled: bool) {
         self.save_generator_output_value = enabled;
+        self.handle.set_save_generator_output(enabled);
     }
     /// The properties as the core stream needs them.
     fn settings(&self) -> RegionFilesSettings {
@@ -600,6 +622,7 @@ impl VoxelStreamRegionFiles {
             region_size_po2: self.region_size_po2_value,
             sector_size: self.sector_size_value,
             compression_mode: self.compression_mode_value,
+            save_generator_output: self.save_generator_output_value,
             validity,
         }
     }

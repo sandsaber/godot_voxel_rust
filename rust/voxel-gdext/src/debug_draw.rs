@@ -108,10 +108,12 @@ fn block_box(position: voxel_core::math::Vector3i, lod: u8, mesh_block_size: i32
     )
 }
 
-/// Collect the boxes that the current flag set wants to show.
+/// Collect the boxes that the current flag set wants to show, the ones the
+/// node holds itself last.
 pub(crate) fn collect_debug_boxes(
     snapshot: &TerrainDebugSnapshot,
     flags: DebugDrawFlags,
+    node_boxes: &[DebugBox],
 ) -> Vec<DebugBox> {
     let mut boxes = Vec::new();
     let push = |boxes: &mut Vec<DebugBox>, debug_box: Option<DebugBox>| {
@@ -222,6 +224,10 @@ pub(crate) fn collect_debug_boxes(
             );
         }
     }
+    // Boxes the terrain keeps for a few frames, or reads from its children.
+    for debug_box in node_boxes {
+        push(&mut boxes, Some(*debug_box));
+    }
     boxes
 }
 
@@ -292,9 +298,10 @@ pub(crate) fn refresh_debug_overlay(
     snapshot: Option<&TerrainDebugSnapshot>,
     enabled: bool,
     flags: DebugDrawFlags,
+    node_boxes: &[DebugBox],
 ) {
     let boxes = match (enabled, snapshot) {
-        (true, Some(snapshot)) => collect_debug_boxes(snapshot, flags),
+        (true, Some(snapshot)) => collect_debug_boxes(snapshot, flags, node_boxes),
         _ => Vec::new(),
     };
     let existing = host
@@ -404,14 +411,15 @@ mod tests {
             edited_blocks: Vec::new(),
             metadata_voxels: Vec::new(),
         };
-        assert!(collect_debug_boxes(&snapshot, DebugDrawFlags::default()).is_empty());
+        assert!(collect_debug_boxes(&snapshot, DebugDrawFlags::default(), &[]).is_empty());
         assert_eq!(
             collect_debug_boxes(
                 &snapshot,
                 DebugDrawFlags {
                     volume_bounds: true,
                     ..DebugDrawFlags::default()
-                }
+                },
+                &[]
             )
             .len(),
             1
@@ -422,7 +430,8 @@ mod tests {
                 DebugDrawFlags {
                     octree_nodes: true,
                     ..DebugDrawFlags::default()
-                }
+                },
+                &[]
             )
             .len(),
             1
@@ -433,7 +442,8 @@ mod tests {
                 DebugDrawFlags {
                     viewer_clipboxes: true,
                     ..DebugDrawFlags::default()
-                }
+                },
+                &[]
             )
             .len(),
             1
@@ -476,7 +486,7 @@ mod tests {
 
     /// The origin of every box, with its color.
     fn boxes_of(flags: DebugDrawFlags) -> Vec<([f32; 3], [f32; 4])> {
-        collect_debug_boxes(&snapshot_with_blocks(), flags)
+        collect_debug_boxes(&snapshot_with_blocks(), flags, &[])
             .into_iter()
             .map(|debug_box| (debug_box.origin, debug_box.color))
             .collect()

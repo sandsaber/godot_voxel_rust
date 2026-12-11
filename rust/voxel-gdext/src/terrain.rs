@@ -220,6 +220,10 @@ pub(crate) struct RenderedMeshBlock {
     pub(crate) revision: u64,
     pub(crate) instance: Gd<MeshInstance3D>,
     pub(crate) activity: RenderActivity,
+    /// When this block last got a new collider, in milliseconds.
+    pub(crate) last_collider_update_msec: Option<u64>,
+    /// The collider a new mesh asked for, waiting for the update delay.
+    pub(crate) deferred_collision: Option<PendingCollisionGeometry>,
 }
 
 /// Owned render data copied while the core is borrowed, then uploaded only
@@ -1409,6 +1413,7 @@ impl INode3D for VoxelTerrain {
             None,
             false,
             crate::debug_draw::DebugDrawFlags::default(),
+            &[],
         );
         self.render_state.reset();
     }
@@ -3686,8 +3691,10 @@ impl VoxelTerrain {
     fn collision_policy(&self) -> CollisionPolicy {
         CollisionPolicy {
             enabled: self.generate_collision,
-            // One level of detail, which always gets collision.
+            // One level of detail, which always gets collision, as soon as
+            // meshed: no update delay here.
             lod_count: 0,
+            update_delay_msec: 0,
             settings: self.collision_settings(),
         }
     }
@@ -3819,7 +3826,16 @@ impl VoxelTerrain {
             collision: self.collision_policy(),
         };
         let mut base_node = self.to_gd().upcast::<Node3D>();
-        apply_pending_render_op(op, &mut self.mesh_instances, &mut base_node, style);
+        // No update delay on this terrain: nothing ever waits.
+        let mut deferred = Vec::new();
+        apply_pending_render_op(
+            op,
+            &mut self.mesh_instances,
+            &mut base_node,
+            style,
+            &mut deferred,
+        );
+        debug_assert!(deferred.is_empty());
     }
 
     fn look(&self) -> NodeLook {
@@ -3842,6 +3858,7 @@ impl VoxelTerrain {
             None,
             false,
             crate::debug_draw::DebugDrawFlags::default(),
+            &[],
         );
     }
 
@@ -3879,6 +3896,9 @@ impl VoxelTerrain {
             snapshot.as_ref(),
             self.debug_draw_enabled_value,
             flags,
+            // This terrain keeps nothing of its own: all its flags read the
+            // snapshot.
+            &[],
         );
     }
 }
@@ -4002,6 +4022,8 @@ pub(crate) fn apply_pending_render_op(
     mesh_instances: &mut HashMap<MeshBlockRenderId, RenderedMeshBlock>,
     base: &mut Gd<Node3D>,
     style: RenderBlockStyle,
+    // Blocks whose collider waits for the update delay, filled by uploads.
+    deferred_collision_updates: &mut Vec<MeshBlockRenderId>,
 ) {
     let RenderBlockStyle {
         material_override,
@@ -4039,6 +4061,8 @@ pub(crate) fn apply_pending_render_op(
                     revision: 0,
                     instance,
                     activity,
+                    last_collider_update_msec: None,
+                    deferred_collision: None,
                 }
             });
             let mesh = build_array_mesh(&surfaces);
@@ -4055,14 +4079,30 @@ pub(crate) fn apply_pending_render_op(
             apply_transition_mask(&mut rendered.instance, transition_mask);
             // A level without collision gets no body: shapes are expensive,
             // and a block gets its collision when it is next meshed.
-            clear_block_collision(&mut rendered.instance);
-            if !collision.is_empty() && collision_policy.wanted_at(id.lod_index) {
-                create_block_collision(
+            let wanted = !collision.is_empty() && collision_policy.wanted_at(id.lod_index);
+            if wanted
+                && !collider_update_is_due(
+                    rendered.last_collider_update_msec,
+                    collision_policy.update_delay_msec,
+                )
+            {
+                // Too soon after its last collider: the newest waits, and the
+                // collider of the previous mesh stays until then.
+                rendered.deferred_collision = Some(collision);
+                deferred_collision_updates.push(id);
+            } else {
+                // The newest mesh decides alone: a collider it does not ask
+                // for cancels the one an earlier mesh left waiting.
+                rendered.deferred_collision = None;
+                set_block_collision(
                     &mut rendered.instance,
-                    &collision,
+                    wanted.then_some(&collision),
                     &id,
                     collision_policy.settings,
                 );
+                if wanted {
+                    rendered.last_collider_update_msec = Some(now_msec());
+                }
             }
             rendered.revision = revision;
             rendered.activity = activity;
@@ -4103,6 +4143,9 @@ pub(crate) struct CollisionPolicy {
     pub(crate) enabled: bool,
     /// How many levels have collision: `0` for all of them.
     pub(crate) lod_count: u8,
+    /// How long a block waits between two updates of its collider: newer
+    /// meshes still show at once, their collider waits for the newest.
+    pub(crate) update_delay_msec: u32,
     pub(crate) settings: CollisionBodySettings,
 }
 
@@ -4111,6 +4154,35 @@ impl CollisionPolicy {
     /// `lod_count` is `0`, the first `lod_count` ones otherwise.
     pub(crate) fn wanted_at(&self, lod_index: u8) -> bool {
         self.enabled && (self.lod_count == 0 || lod_index < self.lod_count)
+    }
+
+    /// Give the colliders that waited long enough their newest mesh, in the
+    /// order the meshes came. Blocks gone, or that no longer wait, leave the
+    /// list; the others stay for a later call.
+    pub(crate) fn apply_due_colliders(
+        &self,
+        mesh_instances: &mut HashMap<MeshBlockRenderId, RenderedMeshBlock>,
+        deferred_collision_updates: &mut Vec<MeshBlockRenderId>,
+    ) {
+        if deferred_collision_updates.is_empty() {
+            return;
+        }
+        let kept = std::mem::take(deferred_collision_updates);
+        for id in kept {
+            let Some(rendered) = mesh_instances.get_mut(&id) else {
+                continue;
+            };
+            let Some(collision) = rendered.deferred_collision.take() else {
+                continue;
+            };
+            if collider_update_is_due(rendered.last_collider_update_msec, self.update_delay_msec) {
+                set_block_collision(&mut rendered.instance, Some(&collision), &id, self.settings);
+                rendered.last_collider_update_msec = Some(now_msec());
+            } else {
+                rendered.deferred_collision = Some(collision);
+                deferred_collision_updates.push(id);
+            }
+        }
     }
 
     /// Show or hide what the block already has: its mesh when its visuals
@@ -4188,6 +4260,20 @@ pub(crate) fn add_instancer_nodes(base: &Gd<Node>, root: &mut Gd<Node3D>) {
             let instances = instancer.bind().dump_nodes();
             root.add_child(&instances);
         }
+    }
+}
+
+/// Milliseconds since the process started, as Godot counts them.
+pub(crate) fn now_msec() -> u64 {
+    godot::classes::Time::singleton().get_ticks_msec()
+}
+
+/// Whether a block may get a new collider: always without an update delay,
+/// and otherwise once `delay_msec` passed since its last one.
+fn collider_update_is_due(last_update_msec: Option<u64>, delay_msec: u32) -> bool {
+    match (last_update_msec, delay_msec) {
+        (_, 0) | (None, _) => true,
+        (Some(last), delay) => now_msec().saturating_sub(last) >= u64::from(delay),
     }
 }
 
@@ -4331,18 +4417,33 @@ fn build_array_mesh(surfaces: &[PendingRenderSurface]) -> Option<Gd<ArrayMesh>> 
     (mesh.get_surface_count() > 0).then_some(mesh)
 }
 
-/// Builds a physics body from the collision payload, independently of
-/// whether this block has a visual mesh. Transvoxel payloads contain only
-/// regular triangles, never LOD transition skirts.
-pub(crate) fn create_block_collision(
+/// Give `instance` the collider `collision` describes, or none when it is
+/// `None` or empty. The body of the block keeps its nodes and only takes the
+/// new shape, so an edit costs none of the churn of freeing and creating
+/// nodes. A collider is built from regular triangles only, never LOD
+/// transition skirts.
+pub(crate) fn set_block_collision(
     instance: &mut Gd<MeshInstance3D>,
-    collision: &PendingCollisionGeometry,
+    collision: Option<&PendingCollisionGeometry>,
     id: &MeshBlockRenderId,
     settings: CollisionBodySettings,
 ) {
-    if collision.is_empty() {
-        return;
+    let mut existing: Option<Gd<StaticBody3D>> = None;
+    for child in instance.get_children().iter_shared() {
+        if let Ok(body) = child.clone().try_cast::<StaticBody3D>() {
+            existing = Some(body);
+            break;
+        }
     }
+    let Some(collision) = collision.filter(|collision| !collision.is_empty()) else {
+        if let Some(mut body) = existing {
+            // Detach before queue_free, as a same-frame upload must not find
+            // the dying body.
+            instance.remove_child(&body.clone().upcast::<Node>());
+            body.queue_free();
+        }
+        return;
+    };
     let mut shape = ConcavePolygonShape3D::new_gd();
     // ConcavePolygonShape3D wants a flat triangle soup: one Vector3 per
     // corner, three corners per triangle.
@@ -4355,32 +4456,39 @@ pub(crate) fn create_block_collision(
     }
     shape.set_faces(&faces);
     shape.set_margin(settings.margin);
-    let mut collision_shape = CollisionShape3D::new_alloc();
-    collision_shape.set_shape(&shape);
-    let mut body = StaticBody3D::new_alloc();
-    let body_name = format!(
+    let mut body = match existing {
+        Some(mut body) => {
+            let holder = body
+                .get_child(0)
+                .and_then(|child| child.try_cast::<CollisionShape3D>().ok());
+            match holder {
+                Some(mut holder) => holder.set_shape(&shape),
+                None => {
+                    let mut holder = CollisionShape3D::new_alloc();
+                    holder.set_shape(&shape);
+                    body.add_child(&holder);
+                }
+            }
+            body
+        }
+        None => {
+            let mut holder = CollisionShape3D::new_alloc();
+            holder.set_shape(&shape);
+            let mut body = StaticBody3D::new_alloc();
+            // Parent under the mesh instance so a Remove op that queue_free's
+            // the mesh also drops the collider. Local origin: the instance is
+            // already placed at the block origin.
+            body.add_child(&holder);
+            instance.add_child(&body);
+            body
+        }
+    };
+    body.set_name(&format!(
         "collision_lod{}_{}_{}_{}",
         id.lod_index, id.position_in_blocks.x, id.position_in_blocks.y, id.position_in_blocks.z
-    );
-    body.set_name(&body_name);
+    ));
     body.set_collision_layer(settings.layer);
     body.set_collision_mask(settings.mask);
-    body.add_child(&collision_shape);
-    // Parent under the mesh instance so a Remove op that queue_free's the
-    // mesh also drops the collider. Local origin: the instance is already
-    // placed at the block origin.
-    instance.add_child(&body);
-}
-
-fn clear_block_collision(instance: &mut Gd<MeshInstance3D>) {
-    let children = instance.get_children();
-    for child in children.iter_shared() {
-        if child.clone().try_cast::<StaticBody3D>().is_ok() {
-            let mut node = child;
-            instance.remove_child(&node);
-            node.queue_free();
-        }
-    }
 }
 
 pub(crate) fn apply_collision_settings_to_instance(

@@ -606,7 +606,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelLodTerrain",
-   "evidence": "Registered and a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner (clipbox streaming), consumes mesh lifecycle and RenderTopologyChanged events (u_transition_mask), uploads ArrayMeshes, and emits regular-only collision surfaces. `generate_collisions` is on by default and `collision_lod_count` picks the levels that get colliders, applied to the blocks already shown. The look upstream `VoxelNode` gives it (`render_layers_mask`, `gi_mode`, `cast_shadow`) reaches every mesh block. `get_data_block_region_extent` is the reach of the finest blocks around a viewer. The debug draw is a line overlay rebuilt from what the terrain holds, by its flags: resident blocks as octree nodes, volume bounds, the clipbox of each viewer per level, edited blocks, voxels with metadata, and loaded or active blocks in the colours upstream gives their uses. `convert_to_nodes` builds the terrain as plain nodes under its `NODE_CONVERSION_INCLUDE_*` flags, and `debug_dump_as_scene` saves them as a scene. `debug_print_sdf_top_down` slices the signed distance per level. Stored, not honored: `debug_draw_mesh_updates`, `debug_draw_edit_boxes`, `debug_draw_modifier_bounds`, `debug_draw_shadow_occluders`, `lod_fade_duration`, `collision_update_delay`, `cache_generated_blocks`, `full_load_mode_enabled`, `threaded_update_enabled`, `streaming_system` (the clipbox system is the only one ported), `process_callback` (it always processes on idle), the `normalmap_*` properties. `use_gpu_generation` is refused with an error. Modifiers: child VoxelModifierSphere and VoxelModifierMesh nodes are applied to the blocks the terrain generates, and the loaded blocks they cover are regenerated when they change (modifiers smoke scene).",
+   "evidence": "Registered and a real runtime: owns a VoxelTerrainCore built via new_variable_lod, drives try_process through the production Variable LOD planner (clipbox streaming), consumes mesh lifecycle and RenderTopologyChanged events (u_transition_mask), uploads ArrayMeshes, and emits regular-only collision surfaces. `generate_collisions` is on by default and `collision_lod_count` picks the levels that get colliders, applied to the blocks already shown. `collision_update_delay` makes the collider of a block wait that long, at most 4000 ms, between two updates, while its meshes show at once. `process_callback` picks whether the terrain updates on idle, on physics, or not at all. The look upstream `VoxelNode` gives it (`render_layers_mask`, `gi_mode`, `cast_shadow`) reaches every mesh block. `get_data_block_region_extent` is the reach of the finest blocks around a viewer. The debug draw is a line overlay rebuilt from what the terrain holds, by its flags: resident blocks as octree nodes, volume bounds, the clipbox of each viewer per level, edited blocks, voxels with metadata, loaded or active blocks in the colours upstream gives their uses, the bounds of the modifiers, and, for ten frames, the meshes an edit rebuilt and the area it edited. `convert_to_nodes` builds the terrain as plain nodes under its `NODE_CONVERSION_INCLUDE_*` flags, `debug_dump_as_scene` saves them as a scene, and `debug_print_sdf_top_down` slices the signed distance per level. Refused with an error, and kept at what the port does: `streaming_system` (it always streams with clipboxes), `threaded_update_enabled`, `full_load_mode_enabled`, `lod_fade_duration` and `use_gpu_generation`, which need what is not ported. Stored as upstream stores it at the pinned commit, where nothing reads it: `cache_generated_blocks`. Stored only, as they need the GPU path: `debug_draw_shadow_occluders` and the `normalmap_*` properties. Modifiers: child VoxelModifierSphere and VoxelModifierMesh nodes are applied to the blocks the terrain generates, and the loaded blocks they cover are regenerated when they change (modifiers smoke scene).",
    "source_paths": [
     "upstream:doc/classes/VoxelLodTerrain.xml",
     "rust/voxel-gdext/src/resources2.rs",
@@ -618,7 +618,9 @@
     "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[variable_lod_3] building 3-LOD VoxelLodTerrain",
     "rust/voxel-gdext/smoke_test/modifiers.gd#sphere_modifiers",
     "rust/voxel-gdext/smoke_test/modifiers.gd#large_modifier_spreads_over_frames",
-    "rust/voxel-gdext/smoke_test/lod_terrain_api.gd#_ready"
+    "rust/voxel-gdext/smoke_test/lod_terrain_api.gd#_ready",
+    "rust/voxel-gdext/smoke_test/lod_terrain_api.gd#check_collider_update_delay",
+    "rust/voxel-gdext/smoke_test/lod_terrain_api.gd#check_process_callback"
    ]
   },
   {
@@ -792,7 +794,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelStream",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "The base upstream gives its streams, with its methods and properties. gdext classes cannot inherit each other, so `VoxelStreamMemory` and `VoxelStreamRegionFiles` are registered as its siblings and carry them themselves, and there they work. On a `VoxelStream` of its own they are kept only: it holds no blocks, loading answers `RESULT_BLOCK_NOT_FOUND` and saving does nothing, as the abstract base does.",
    "source_paths": [
     "upstream:doc/classes/VoxelStream.xml",
     "rust/voxel-gdext/src/resources2.rs"
@@ -804,14 +806,15 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelStreamMemory",
-   "evidence": "Keeps blocks in memory by position and LOD, across instances sharing it. `artificial_save_latency_usec` makes every save take that long, to fake a slow drive (voxel-core `SaveLatencyStream`); loads and the rest go straight through. Inherited from upstream `VoxelStream`, `save_generator_output` and `compression_mode` are registered but not honored by this stream.",
+   "evidence": "Keeps blocks in memory by position and LOD. `artificial_save_latency_usec` makes every save take that long, to fake a slow drive (voxel-core `SaveLatencyStream`). `save_generator_output` makes a terrain keep in the stream the blocks a generator fills as it loads them, so they are loaded, not generated again; off by default, when only edits are saved. `compression_mode` is registered, as upstream inherits it, but not honored: this stream keeps its blocks uncompressed.",
    "source_paths": [
     "upstream:doc/classes/VoxelStreamMemory.xml",
     "rust/voxel-gdext/src/streams.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_stream_block_checks",
-    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_node_checks"
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_node_checks",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_generator_output_checks"
    ]
   },
   {
@@ -819,7 +822,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelStreamRegionFiles",
-   "evidence": "RegionFiles persist .vxr plus meta.vxrm (block/region/sector size and channel depths). convert_files rewrites both. Inspector block_size_po2 is passed into the core stream.",
+   "evidence": "RegionFiles persist .vxr plus meta.vxrm (block/region/sector size and channel depths). convert_files rewrites both. Inspector block_size_po2 is passed into the core stream. `compression_mode` picks how blocks are written, and `save_generator_output` writes the blocks a generator fills as the terrain loads them.",
    "source_paths": [
     "upstream:doc/classes/VoxelStreamRegionFiles.xml",
     "rust/voxel-gdext/src/streams.rs"

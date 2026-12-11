@@ -183,12 +183,17 @@ The terrain of several levels of detail: `lod_count` of them, each twice as coar
 - `mesh_block_size: int`: 16
 - `generate_collisions: bool`: on by default. `collision_lod_count: int` picks the levels that get colliders, from level 0: 0 for all of them, and a change reaches the blocks shown. `collision_layer`, `collision_mask`, `collision_margin` go to every collider.
 - `render_layers_mask: int`, `gi_mode: int`, `cast_shadow: int`: the look of every mesh block.
+- `collision_update_delay: int`: how long a block's collider waits, in milliseconds, between two updates, at most 4000. Its meshes still show at once; the collider takes the newest when the delay passed.
+- `process_callback: int`: `PROCESS_CALLBACK_IDLE` (default), `PROCESS_CALLBACK_PHYSICS` or `PROCESS_CALLBACK_DISABLED`.
 - `debug_draw_enabled` and the `debug_draw_*` flags, below.
-- Kept, not honored: `debug_draw_mesh_updates`, `debug_draw_edit_boxes`, `debug_draw_modifier_bounds`, `debug_draw_shadow_occluders`, `lod_fade_duration`, `collision_update_delay`, `cache_generated_blocks`, `full_load_mode_enabled`, `threaded_update_enabled`, `streaming_system` (the clipbox system is the only one ported), `process_callback` (it always processes on idle), the `normalmap_*` properties. `use_gpu_generation` is refused with an error.
+- `streaming_system: int`: always `STREAMING_SYSTEM_CLIPBOX`, the only system ported. The legacy octree system is refused with an error.
+- `threaded_update_enabled`, `full_load_mode_enabled`, `lod_fade_duration`: refused with an error and kept off, as is `use_gpu_generation`. This port already loads, generates and meshes on threads, and has no shaders.
+- `cache_generated_blocks`: kept. Upstream stores it too at the pinned commit, where nothing reads it.
+- Kept, not honored, as they need the GPU path: `debug_draw_shadow_occluders` and the `normalmap_*` properties.
 
 **Debug draw**
 
-With `debug_draw_enabled` (or `debug_set_draw_enabled`), a child `__voxel_debug_draw` draws lines, and turning it off takes them away. Each flag adds its boxes, with `debug_set_draw_flag(flag, enabled)` and `debug_get_draw_flag(flag)`: the resident blocks as octree nodes, the bounds of the volume, one box per level of detail around each viewer, one box per edited block, one unit box per voxel with metadata, and one box per block by what it does, loaded or active. Blocks are yellow when they show a mesh and a collider, green for the mesh alone, red for the collider alone, black when loaded for neither. At most 4096 boxes are drawn.
+With `debug_draw_enabled` (or `debug_set_draw_enabled`), a child `__voxel_debug_draw` draws lines, and turning it off takes them away. Each flag adds its boxes, with `debug_set_draw_flag(flag, enabled)` and `debug_get_draw_flag(flag)`: the resident blocks as octree nodes, the bounds of the volume, one box per level of detail around each viewer, one box per edited block, one unit box per voxel with metadata, the bounds of each modifier in blue, and one box per block by what it does, loaded or active. Blocks are yellow when they show a mesh and a collider, green for the mesh alone, red for the collider alone, black when loaded for neither. Two flags linger ten frames and fade to black: `DEBUG_DRAW_MESH_UPDATES` draws a cyan box per mesh an edit rebuilt, `DEBUG_DRAW_EDIT_BOXES` a yellow box per area edited. At most 4096 boxes are drawn.
 
 **Methods**
 
@@ -197,6 +202,8 @@ With `debug_draw_enabled` (or `debug_set_draw_enabled`), a child `__voxel_debug_
 - `get_data_block_size() -> int`, `get_data_block_region_extent() -> int`: how far in data blocks, on each side of a viewer, the finest blocks may load
 - `is_area_meshed(area_in_voxels, lod_index) -> bool`, `voxel_to_data_block_position(voxel_position, lod_index) -> Vector3i`, `voxel_to_mesh_block_position(voxel_position, lod_index) -> Vector3i`
 - `save_modified_blocks() -> VoxelSaveCompletionTracker`, `flush_pending_saves() -> bool`
+- `get_process_callback() -> int`, `set_process_callback(mode)`
+- `get_collision_update_delay() -> int`, `set_collision_update_delay(delay)`
 - `convert_to_nodes(flags) -> Node3D`: as `VoxelTerrain.convert_to_nodes` builds them, with a child `LOD{i}` per level and blocks named `Block_{x}_{y}_{z}_LOD{i}`
 - `debug_dump_as_scene(path, include_instancer) -> int`: saves every block of every level, shown or not, as a scene at `path`. `OK` when saved, an `Error` otherwise.
 - `debug_get_data_block_count() -> int`, `debug_get_data_block_info(block_pos, lod) -> Dictionary` (`loading_state`)
@@ -519,12 +526,12 @@ The base upstream gives its streams, with the methods and properties they answer
 
 **Properties**
 
-- `compression_mode: int`, `save_generator_output: bool`
+- `compression_mode: int`, `save_generator_output: bool`: kept only here. The streams honor them where they apply.
 
 **Methods**
 
-- `load_voxel_block(out_buffer, block_position, lod_index) -> int`: one of the `RESULT_*` constants
-- `save_voxel_block(buffer, block_position, lod_index)`
+- `load_voxel_block(out_buffer, block_position, lod_index) -> int`: `RESULT_BLOCK_NOT_FOUND`, as the base holds no blocks
+- `save_voxel_block(buffer, block_position, lod_index)`: does nothing
 - `get_used_channels_mask() -> int`, `get_block_size() -> Vector3`, `get_category() -> String`, `flush()`
 
 **Constants**
@@ -535,12 +542,13 @@ The base upstream gives its streams, with the methods and properties they answer
 
 Inherits: `Resource`
 
-A stream that keeps voxel blocks in memory, by position and level. `artificial_save_latency_usec` makes every save take that long, to fake a slow drive. `compression_mode` and `save_generator_output` are registered, as upstream inherits them, but this stream does not honor them.
+A stream that keeps voxel blocks in memory, by position and level. `artificial_save_latency_usec` makes every save take that long, to fake a slow drive. With `save_generator_output`, a terrain keeps in the stream each block a generator fills as it loads it, so that it is loaded, not generated again. `compression_mode` is registered, as upstream inherits it, but not honored: this stream keeps its blocks uncompressed.
 
 **Properties**
 
 - `artificial_save_latency_usec: int` (default 0)
-- `compression_mode: int`, `save_generator_output: bool`
+- `save_generator_output: bool` (default false)
+- `compression_mode: int`: kept, not honored
 
 **Methods**
 

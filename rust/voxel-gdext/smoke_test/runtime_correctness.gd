@@ -1239,11 +1239,37 @@ func _debug_vertices(terrain: Node3D) -> int:
 	return overlay.mesh.surface_get_array_len(0)
 
 
+## A stream that saves generator output keeps the blocks a generator fills as
+## the terrain loads them. Off, as by default, it keeps only edits.
+func _run_generator_output_checks() -> void:
+	print("=== runtime correctness: generator output in the stream ===")
+	for enabled: bool in [false, true]:
+		var stream: Resource = ClassDB.instantiate("VoxelStreamMemory")
+		stream.set_save_generator_output(enabled)
+		var terrain := ClassDB.instantiate("VoxelTerrain") as Node3D
+		terrain.set_generator(ClassDB.instantiate("VoxelGeneratorFlat") as Resource)
+		terrain.set("stream", stream)
+		var viewer := ClassDB.instantiate("VoxelViewer") as Node3D
+		viewer.set_view_distance(32)
+		terrain.add_child(viewer)
+		add_child(terrain)
+		var mesh := await _wait_for_stable_mesh(terrain)
+		var kept := int(stream.get_block_count())
+		if enabled:
+			_ok(
+				mesh != null and kept > 0,
+				"with save_generator_output, the stream keeps what the generator fills (%d blocks)" % kept)
+		else:
+			_ok(mesh != null and kept == 0, "and without it, none of it (%d blocks)" % kept)
+		_ok(await _queue_free_and_wait(terrain), "terrain frees after its generator output check")
+
+
 func _run() -> void:
 	await _run_lifecycle_checks()
 	await _run_collision_only_checks()
 	await _run_generator_checks()
 	await _run_persistence_checks()
+	await _run_generator_output_checks()
 	_run_stream_block_checks()
 	_run_mesher_checks()
 	await _run_terrain_api_checks()

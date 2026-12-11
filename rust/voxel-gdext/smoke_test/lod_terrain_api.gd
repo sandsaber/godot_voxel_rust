@@ -2,10 +2,12 @@ extends Node3D
 ## `VoxelLodTerrain` members that read or save what the terrain shows: the
 ## region extent around a viewer, the look upstream `VoxelNode` gives it,
 ## collision by level of detail, the debug draw of voxels with metadata and
-## of edited blocks, and the scene dump.
+## of edited blocks, the debug flags that linger, the collider update delay,
+## the process callback, the settings this port refuses, and the scene dump.
 ## Exits with code 0 on success, 1 on any failure.
 
 const SETTLE_FRAMES := 120
+const WAIT_TIMEOUT_MSEC := 10_000
 const OVERLAY := "__voxel_debug_draw"
 
 var failures := 0
@@ -78,6 +80,39 @@ func _converted(nodes: Node3D) -> Array:
 				if block.material_override == null:
 					with_material = false
 	return [blocks, hidden, with_material]
+
+
+## A flat terrain of `lod_count` levels with its ground at y = 10 and a
+## viewer reaching 96 voxels.
+func flat_terrain(lod_count: int) -> Node3D:
+	var flat := ClassDB.instantiate("VoxelLodTerrain") as Node3D
+	var generator := ClassDB.instantiate("VoxelGeneratorFlat") as Resource
+	generator.set("height", 10)
+	flat.set_lod_count(lod_count)
+	flat.set_generator(generator)
+	var flat_viewer := ClassDB.instantiate("VoxelViewer") as Node3D
+	flat_viewer.set_view_distance(96)
+	flat.add_child(flat_viewer)
+	return flat
+
+
+func block_instance(of: Node3D, block: Vector3i) -> MeshInstance3D:
+	for child in of.get_children():
+		if child is MeshInstance3D and String(child.name) == "mesh_lod0_%d_%d_%d" % [block.x, block.y, block.z]:
+			return child
+	return null
+
+
+## Corners of the collider of a block.
+func collider_faces(block: MeshInstance3D) -> PackedVector3Array:
+	if block == null:
+		return PackedVector3Array()
+	for child in block.get_children():
+		if child is StaticBody3D:
+			for shape in child.get_children():
+				if shape is CollisionShape3D and shape.shape != null:
+					return shape.shape.get_faces()
+	return PackedVector3Array()
 
 
 func _ready() -> void:
@@ -186,6 +221,29 @@ func _ready() -> void:
 	_ok(overlay_vertices() == 24, "the edited flag draws the edited block alone")
 	terrain.debug_set_draw_enabled(false)
 	_ok(terrain.get_node_or_null(OVERLAY) == null, "off takes the lines away")
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_EDITED_BLOCKS, false)
+
+	# The bounds of a modifier, and the two flags that linger ten frames: an
+	# edited area and the meshes its edit rebuilt. The modifier stands far
+	# above the ground so it rebuilds nothing.
+	var modifier := ClassDB.instantiate("VoxelModifierSphere") as Node3D
+	modifier.position = Vector3(520.0, 300.0, 5.0)
+	terrain.add_child(modifier)
+	terrain.debug_set_draw_enabled(true)
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_MODIFIER_BOUNDS, true)
+	_ok(overlay_vertices() == 24, "the bounds of a modifier")
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_MODIFIER_BOUNDS, false)
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_EDIT_BOXES, true)
+	terrain.debug_set_draw_flag(terrain.DEBUG_DRAW_MESH_UPDATES, true)
+	_ok(overlay_vertices() == 0, "nothing lingers before an edit")
+	tool.channel = int(VoxelBuffer.CHANNEL_SDF)
+	tool.set_voxel(Vector3i(520, 9, 5), 1)
+	await settle(4)
+	var lingered := overlay_vertices()
+	_ok(lingered >= 48, "the edited area and the meshes it rebuilt (%d vertices)" % lingered)
+	await settle(15)
+	_ok(overlay_vertices() == 0, "and gone after their ten frames")
+	terrain.debug_set_draw_enabled(false)
 
 	# The conversion upstream `VoxelNode` gives the terrain: the shown blocks
 	# as plain nodes, and what each flag brings. One shown block is hidden by
@@ -251,5 +309,82 @@ func _ready() -> void:
 		scene.free()
 		DirAccess.remove_absolute(path)
 
+	# What this port refuses, it says, and keeps what it does.
+	print("=== LOD terrain: settings refused ===")
+	_ok(
+		int(terrain.get_streaming_system()) == terrain.STREAMING_SYSTEM_CLIPBOX,
+		"it streams with clipboxes, and says so")
+	terrain.set_streaming_system(terrain.STREAMING_SYSTEM_LEGACY_OCTREE)
+	_ok(
+		int(terrain.get_streaming_system()) == terrain.STREAMING_SYSTEM_CLIPBOX,
+		"the legacy octree system is refused")
+	terrain.set_threaded_update_enabled(true)
+	_ok(not terrain.is_threaded_update_enabled(), "the threaded update is refused")
+	terrain.set_full_load_mode_enabled(true)
+	_ok(not terrain.is_full_load_mode_enabled(), "full load mode is refused")
+	terrain.set_lod_fade_duration(1.5)
+	_ok(is_zero_approx(terrain.get_lod_fade_duration()), "fading is refused")
+
+	await check_collider_update_delay()
+	await check_process_callback()
+
 	print("=== result: %d failure(s) ===" % failures)
 	get_tree().quit(1 if failures > 0 else 0)
+
+
+## A collider changes at once the first time a block is meshed after an edit,
+## then waits for `collision_update_delay` while the mesh shows at once.
+func check_collider_update_delay() -> void:
+	print("=== LOD terrain: collider update delay ===")
+	var delayed := flat_terrain(2)
+	delayed.set_collision_update_delay(400)
+	add_child(delayed)
+	await settle()
+	delayed.set_collision_update_delay(5000)
+	_ok(int(delayed.get_collision_update_delay()) == 4000, "the delay is capped at 4000 ms, as upstream")
+	delayed.set_collision_update_delay(400)
+	var tool = delayed.get_voxel_tool()
+	tool.channel = int(VoxelBuffer.CHANNEL_SDF)
+	var block := block_instance(delayed, Vector3i.ZERO)
+	var faces0 := collider_faces(block)
+	tool.set_voxel(Vector3i(8, 9, 8), 1)
+	var deadline := Time.get_ticks_msec() + WAIT_TIMEOUT_MSEC
+	while Time.get_ticks_msec() < deadline and collider_faces(block) == faces0:
+		await get_tree().process_frame
+	var faces1 := collider_faces(block)
+	_ok(faces1 != faces0, "the first edit reaches the collider")
+	var mesh1: Mesh = block.mesh
+	tool.set_voxel(Vector3i(9, 9, 9), 1)
+	var start := Time.get_ticks_msec()
+	while block.mesh == mesh1 and Time.get_ticks_msec() - start < WAIT_TIMEOUT_MSEC:
+		await get_tree().process_frame
+	_ok(block.mesh != mesh1, "the second edit shows in the mesh at once")
+	_ok(collider_faces(block) == faces1, "while the collider keeps the first edit")
+	while collider_faces(block) == faces1 and Time.get_ticks_msec() - start < WAIT_TIMEOUT_MSEC:
+		await get_tree().process_frame
+	var waited := Time.get_ticks_msec() - start
+	_ok(
+		collider_faces(block) != faces1 and waited >= 200,
+		"and gets the second edit once the delay passed (%d ms)" % waited)
+	delayed.free()
+
+
+## The terrain updates on the callback it is given: physics, or none.
+func check_process_callback() -> void:
+	print("=== LOD terrain: process callback ===")
+	var physics := flat_terrain(2)
+	physics.set_process_callback(physics.PROCESS_CALLBACK_PHYSICS)
+	add_child(physics)
+	for i in 150:
+		await get_tree().physics_frame
+	_ok(int(physics.debug_get_mesh_block_count()) > 0, "the terrain streams on the physics callback")
+	physics.free()
+	var still := flat_terrain(2)
+	still.set_process_callback(still.PROCESS_CALLBACK_DISABLED)
+	add_child(still)
+	await settle()
+	_ok(int(still.debug_get_mesh_block_count()) == 0, "a disabled terrain loads nothing")
+	still.set_process_callback(still.PROCESS_CALLBACK_IDLE)
+	await settle()
+	_ok(int(still.debug_get_mesh_block_count()) > 0, "and loads again once back on idle")
+	still.free()
