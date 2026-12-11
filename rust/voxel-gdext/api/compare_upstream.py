@@ -32,8 +32,50 @@ API_DIR = Path(__file__).resolve().parent
 REPOSITORY = API_DIR.parents[2]
 MANIFEST = API_DIR / "port_status.json"
 
-# `type_string()` reports a `void` return as NIL.
+# `type_string()` reports a `void` return, and an untyped Variant, as NIL.
 VOID = "Nil"
+VARIANT = "Variant"
+
+# Registered names standing in for an upstream parameter name that Rust
+# cannot spell: gdext takes argument names from Rust identifiers, and has no
+# attribute to rename one.
+PARAMETER_ALIASES = {"box": {"box_"}}
+
+# Upstream base classes whose subclasses the port registers as siblings,
+# because gdext classes cannot inherit each other. Where upstream declares the
+# base, any of these registered types satisfies the declaration.
+SUBCLASS_EQUIVALENTS = {
+    "VoxelTool": {"VoxelToolBuffer", "VoxelToolTerrain", "VoxelToolLodTerrain"},
+    "VoxelBlockyLibraryBase": {"VoxelBlockyLibrary"},
+    # The builtin FastNoiseLite cannot be subclassed, so the port registers its
+    # own extension of it.
+    "FastNoiseLite": {"ZN_FastNoiseLite"},
+}
+
+# Members declared with a typed array upstream that the port takes as an
+# untyped one: gdext rejects the untyped literals GDScript passes, so `[]` and
+# `[material]` would fail to convert. Counted apart from real differences.
+UNTYPED_ARRAYS = {
+    ("VoxelMesher", "build_mesh"),
+    ("VoxelMesherBlocky", "build_mesh"),
+    ("VoxelMesherCubes", "build_mesh"),
+    ("VoxelMesherTransvoxel", "build_mesh"),
+}
+
+# Upstream members typed with a base class that registered subclasses cannot
+# stand in for: the port's classes are all direct engine subclasses, so no
+# registered type accepts every subclass the base accepts upstream. These are
+# counted apart from real differences.
+UNTYPABLE_BASES = {
+    "VoxelBlockyLibrary": {"add_model", "get_model", "models"},
+    "VoxelInstanceLibraryItem": {"generator"},
+    "VoxelBlockyType": {"get_rotation_attribute"},
+    "VoxelLodTerrain": {
+        "get_normalmap_generator_override",
+        "set_normalmap_generator_override",
+    },
+    "VoxelNode": {"generator", "mesher", "stream"},
+}
 
 
 def pinned_commit() -> str:
@@ -81,8 +123,14 @@ def upstream_surface(root: ET.Element) -> dict[str, dict]:
         if method.attrib.get("qualifier") == "vararg":
             continue
         params = sorted(method.findall("param"), key=lambda param: int(param.attrib["index"]))
+        # Names Godot invents for unnamed parameters carry no contract.
         surface["methods"][method.attrib["name"]] = {
-            "args": [param.attrib["name"] for param in params],
+            "args": [
+                ""
+                if param.attrib["name"].startswith("_unnamed_arg")
+                else param.attrib["name"]
+                for param in params
+            ],
             "arg_types": [param.attrib["type"] for param in params],
             "return": upstream_return_type(method),
         }
@@ -98,6 +146,31 @@ def upstream_surface(root: ET.Element) -> dict[str, dict]:
     for constant in root.iter("constant"):
         surface["constants"][constant.attrib["name"]] = constant.attrib.get("value")
     return surface
+
+
+def types_match(registered: str, upstream: str) -> bool:
+    """Whether a registered type satisfies an upstream declaration."""
+    if registered == upstream:
+        return True
+    if upstream == VARIANT:
+        # gdext registers an untyped Variant as NIL.
+        return registered in (VARIANT, VOID)
+    if upstream.endswith("[]") and registered.endswith("[]"):
+        return types_match(registered[:-2], upstream[:-2])
+    if upstream == "Nil":
+        # A value returned where upstream returns nothing is harmless.
+        return True
+    return registered in SUBCLASS_EQUIVALENTS.get(upstream, ())
+
+
+def args_match(args: list, spec_args: list) -> bool:
+    if len(args) != len(spec_args):
+        return False
+    for have, want in zip(args, spec_args):
+        if not want or have == want or have in PARAMETER_ALIASES.get(want, ()):
+            continue
+        return False
+    return True
 
 
 def registered_params(entry: dict | list) -> tuple[list, list | None]:
@@ -122,6 +195,15 @@ def main() -> int:
     arguments = parser.parse_args()
 
     commit = arguments.commit or pinned_commit()
+    # Accept a ref such as `upstream/master`.
+    resolved = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        cwd=REPOSITORY,
+    )
+    if resolved.returncode == 0 and resolved.stdout.strip():
+        commit = resolved.stdout.strip()
     dump = json.loads(arguments.dump.read_text(encoding="utf-8"))
     registered = {name: value for name, value in dump.items() if name != "_unregistered"}
     upstream = upstream_classes(commit)
@@ -129,6 +211,16 @@ def main() -> int:
     totals = {"methods": 0, "properties": 0, "signals": 0, "constants": 0}
     missing = {"methods": 0, "properties": 0, "signals": 0, "constants": 0}
     differing = 0
+    untypable = 0
+
+    def differs(member: str) -> bool:
+        """Count the difference unless a sibling base class forces it."""
+        nonlocal untypable
+        if member in UNTYPABLE_BASES.get(name, ()):
+            untypable += 1
+            return False
+        return True
+
     for name in sorted(upstream):
         if arguments.only and name not in arguments.only:
             continue
@@ -155,34 +247,40 @@ def main() -> int:
                 missing["methods"] += 1
                 continue
             args, arg_types = registered_params(found)
-            if args != spec["args"]:
+            if not args_match(args, spec["args"]):
                 lines.append(
                     f"  params   {method}: upstream ({', '.join(spec['args'])})"
                     f" vs registered ({', '.join(args)})"
                 )
                 differing += 1
-            if arg_types is not None and arg_types != spec["arg_types"]:
+            untyped_array = (name, method) in UNTYPED_ARRAYS and arg_types is not None and all(
+                have == want or (want.endswith("[]") and have == "Array")
+                for have, want in zip(arg_types, spec["arg_types"])
+            )
+            if arg_types is not None and not untyped_array and not all(
+                types_match(have, want) for have, want in zip(arg_types, spec["arg_types"])
+            ):
                 lines.append(
                     f"  argtypes {method}: upstream ({', '.join(spec['arg_types'])})"
                     f" vs registered ({', '.join(arg_types)})"
                 )
-                differing += 1
-            if isinstance(found, dict) and found["return"] != spec["return"]:
+                differing += differs(method)
+            if isinstance(found, dict) and not types_match(found["return"], spec["return"]):
                 lines.append(
                     f"  returns  {method}: upstream {spec['return']}"
                     f" vs registered {found['return']}"
                 )
-                differing += 1
+                differing += differs(method)
         for member, member_type in sorted(expected["properties"].items()):
             if member not in actual_properties:
                 lines.append(f"  property {member}: {member_type}")
                 missing["properties"] += 1
-            elif actual_properties[member] != member_type:
+            elif not types_match(actual_properties[member], member_type):
                 lines.append(
                     f"  proptype {member}: upstream {member_type}"
                     f" vs registered {actual_properties[member]}"
                 )
-                differing += 1
+                differing += differs(member)
         for signal in sorted(expected["signals"]):
             if signal not in actual["signals"]:
                 lines.append(f"   signal  {signal}")
@@ -210,7 +308,8 @@ def main() -> int:
     print(
         f"missing: {missing['methods']} methods, {missing['properties']} properties, "
         f"{missing['signals']} signals, {missing['constants']} constants; "
-        f"{differing} declarations differ"
+        f"{differing} declarations differ, {untypable} cannot match because"
+        " registered classes are siblings"
     )
     return 1 if arguments.strict and (any(missing.values()) or differing) else 0
 

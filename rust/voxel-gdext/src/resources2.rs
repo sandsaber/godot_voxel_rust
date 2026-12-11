@@ -340,7 +340,7 @@ impl IResource for VoxelStreamGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            compression_mode_value: 1,
+            compression_mode_value: 2,
             save_generator_output_value: false,
             compression_mode: PhantomVar::default(),
             save_generator_output: PhantomVar::default(),
@@ -403,7 +403,7 @@ impl VoxelStreamGD {
     #[func]
     fn load_voxel_block(
         &mut self,
-        _out_buffer: Gd<RefCounted>,
+        _out_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
         _block_position: Vector3i,
         _lod_index: i32,
     ) -> i32 {
@@ -416,7 +416,7 @@ impl VoxelStreamGD {
     #[func]
     fn save_voxel_block(
         &mut self,
-        _buffer: Gd<RefCounted>,
+        _buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
         _block_position: Vector3i,
         _lod_index: i32,
     ) {
@@ -500,21 +500,20 @@ impl VoxelMesherGD {
         self.padding.max(0)
     }
 
-    /// Build a mesh from a `VoxelBufferGD`. The abstract base cannot produce
-    /// geometry (it has no mesher strategy), so this returns `nil` and emits a
-    /// diagnostic. Subclasses override this to run a real mesher. Matches
-    /// `VoxelMesher::build_mesh`.
+    /// The abstract base has no mesher, so this reports an error and returns
+    /// `null`. Use a subclass (`VoxelMesherTransvoxel`, `VoxelMesherBlocky` or
+    /// `VoxelMesherCubes`), whose `build_mesh` meshes the buffer.
     #[func]
     fn build_mesh(
         &self,
-        _voxel_buffer: Gd<RefCounted>,
+        _voxel_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
         _materials: VarArray,
         _additional_data: VarDictionary,
-    ) -> Variant {
+    ) -> Option<Gd<Mesh>> {
         godot_error!(
-            "VoxelMesher.build_mesh: abstract base cannot build a mesh; use a subclass (VoxelMesherTransvoxel, VoxelMesherBlocky, VoxelMesherCubes)"
+            "VoxelMesher.build_mesh: the abstract base has no mesher; use VoxelMesherTransvoxel, VoxelMesherBlocky or VoxelMesherCubes"
         );
-        Variant::nil()
+        None
     }
 }
 
@@ -890,7 +889,6 @@ pub struct VoxelLodTerrainGD {
     collision_update_delay_value: i32,
     cache_generated_blocks_value: bool,
     full_load_mode_enabled_value: bool,
-    run_stream_in_editor_value: bool,
     threaded_update_enabled_value: bool,
     use_gpu_generation_value: bool,
     streaming_system_value: i32,
@@ -957,9 +955,6 @@ pub struct VoxelLodTerrainGD {
     /// The pinned GDScript-facing `full_load_mode_enabled` property.
     #[var(get = is_full_load_mode_enabled, set = set_full_load_mode_enabled)]
     full_load_mode_enabled: PhantomVar<bool>,
-    /// The pinned GDScript-facing `run_stream_in_editor` property.
-    #[var(get = is_stream_running_in_editor, set = set_run_stream_in_editor)]
-    run_stream_in_editor: PhantomVar<bool>,
     /// The pinned GDScript-facing `threaded_update_enabled` property.
     #[var(get = is_threaded_update_enabled, set = set_threaded_update_enabled)]
     threaded_update_enabled: PhantomVar<bool>,
@@ -1062,7 +1057,6 @@ impl INode3D for VoxelLodTerrainGD {
             collision_update_delay_value: 0,
             cache_generated_blocks_value: false,
             full_load_mode_enabled_value: false,
-            run_stream_in_editor_value: true,
             threaded_update_enabled_value: false,
             use_gpu_generation_value: false,
             streaming_system_value: 0,
@@ -1103,7 +1097,6 @@ impl INode3D for VoxelLodTerrainGD {
             cache_generated_blocks: PhantomVar::default(),
             generate_collisions: PhantomVar::default(),
             full_load_mode_enabled: PhantomVar::default(),
-            run_stream_in_editor: PhantomVar::default(),
             threaded_update_enabled: PhantomVar::default(),
             use_gpu_generation: PhantomVar::default(),
             streaming_system: PhantomVar::default(),
@@ -1357,15 +1350,22 @@ impl VoxelLodTerrainGD {
         voxel_core::VERSION.to_godot()
     }
 
-    /// Returns a snapshot of the paging orchestrator's cumulative statistics.
-    /// Returns `null` if the terrain core has not been initialised yet.
+    /// Debug information about paging. Before `_ready` the dictionary is
+    /// empty. Keys the core does not measure are 0 and listed in `unmeasured`.
     #[func]
-    fn get_statistics(&self) -> Variant {
-        let Some(core) = self.core.as_ref() else {
-            return Variant::nil();
-        };
-        let stats = crate::resources2::VoxelTerrainStatsGD::from_core_stats(core.stats());
-        stats.to_variant()
+    fn get_statistics(&self) -> VarDictionary {
+        match self.core.as_ref() {
+            Some(core) => crate::terrain::statistics_dictionary(core.stats()),
+            None => VarDictionary::new(),
+        }
+    }
+
+    /// Save every modified block now and hand back a tracker telling when it
+    /// is done. The core flushes before returning, so the tracker is complete
+    /// unless a save failed, in which case the blocks are kept for a retry.
+    #[func]
+    fn save_modified_blocks(&mut self) -> Gd<crate::resources::VoxelSaveCompletionTrackerGD> {
+        crate::terrain::tracked_flush(|| self.flush_pending_saves())
     }
 
     /// Persist dirty and retry-journaled terrain blocks without shutting down
@@ -1576,16 +1576,17 @@ impl VoxelLodTerrainGD {
         self.mesh_block_size_value
     }
 
-    /// Returns how many voxel data chunks are currently loaded.
+    /// How many voxel data chunks are currently loaded, over every LOD.
     #[func]
     fn debug_get_data_block_count(&self) -> i32 {
         let Some(core) = self.core.as_ref() else {
             return 0;
         };
-        // No public per-LOD counter is exposed by the core; report the count of
-        // mesh blocks as a deterministic proxy that is always available.
-        let _ = core;
-        self.get_mesh_block_count()
+        let lod_count = core.data().lod_count();
+        let count: usize = (0..lod_count)
+            .map(|lod| core.data().resident_block_count(lod))
+            .sum();
+        i32::try_from(count).unwrap_or(i32::MAX)
     }
 
     /// Gets how many meshes the terrain currently has (alias of
@@ -1621,47 +1622,88 @@ impl VoxelLodTerrainGD {
         self.voxel_to_data_block_position(voxel_position, lod_index)
     }
 
-    /// Gets debug information about a specific voxel data chunk. Returns `null`
-    /// in the headless binding.
+    /// Debug information about the data chunk at `block_pos` (in blocks of
+    /// `lod`, rounded down): `loading_state` is 2 when it is loaded, else 0.
     #[func]
-    fn debug_get_data_block_info(&self, _block_pos: Vector3, _lod: i32) -> Variant {
-        Variant::nil()
+    fn debug_get_data_block_info(&self, block_pos: Vector3, lod: i32) -> VarDictionary {
+        let Some(core) = self.core.as_ref() else {
+            return VarDictionary::new();
+        };
+        let Some(lod_index) = usize::try_from(lod)
+            .ok()
+            .filter(|lod| *lod < core.data().lod_count())
+        else {
+            return VarDictionary::new();
+        };
+        crate::terrain::cells_from(block_pos).map_or_else(VarDictionary::new, |position| {
+            crate::terrain::data_block_info_dictionary(core, position, lod_index)
+        })
     }
 
-    /// Gets debug information about a specific mesh. Returns `null` in the
-    /// headless binding.
+    /// Debug information about the mesh chunk at `block_pos` (in blocks of
+    /// `lod`, rounded down). Transition masks read as 0: the binding keeps
+    /// them per rendered node, not per block.
     #[func]
-    fn debug_get_mesh_block_info(&self, _block_pos: Vector3, _lod: i32) -> Variant {
-        Variant::nil()
+    fn debug_get_mesh_block_info(&self, block_pos: Vector3, lod: i32) -> VarDictionary {
+        let Some(core) = self.core.as_ref() else {
+            return VarDictionary::new();
+        };
+        let Some(lod_index) = usize::try_from(lod)
+            .ok()
+            .filter(|lod| *lod < core.data().lod_count())
+        else {
+            return VarDictionary::new();
+        };
+        crate::terrain::cells_from(block_pos).map_or_else(VarDictionary::new, |position| {
+            crate::terrain::mesh_block_info_dictionary(core, position, lod_index)
+        })
     }
 
-    /// Gets debug information about the grid of octrees used to stream the
-    /// terrain at multiple levels of detail. Returns an empty array in the
-    /// headless binding.
+    /// The core streams with block maps rather than octrees, so there are
+    /// none to report: the array is empty.
     #[func]
-    fn debug_get_octrees_detailed(&self) -> Variant {
-        Variant::nil()
+    fn debug_get_octrees_detailed(&self) -> VarArray {
+        VarArray::new()
     }
 
-    /// Captures a top-down representation of the SDF at multiple LOD levels
-    /// within a specific area. Stubbed: returns `null`.
+    /// One LA8 image per LOD: the SDF sliced along Y through `center`, over
+    /// `extents.x` by `extents.z` voxels around it (at most 64 per side).
+    /// Luminance is `0.5 + sdf / 2`, so the surface reads mid-gray; voxels of
+    /// unloaded blocks are transparent.
     #[func]
-    fn debug_print_sdf_top_down(&self, _center: Vector3i, _extents: Vector3i) -> Variant {
-        Variant::nil()
+    fn debug_print_sdf_top_down(&self, center: Vector3i, extents: Vector3i) -> VarArray {
+        let Some(core) = self.core.as_ref() else {
+            return VarArray::new();
+        };
+        crate::terrain::sdf_top_down_images(
+            core,
+            voxel_core::math::Vector3i::new(center.x, center.y, center.z),
+            voxel_core::math::Vector3i::new(extents.x, extents.y, extents.z),
+        )
     }
 
-    /// Gets the non-empty mesh chunk positions from a rough world-space ray.
-    /// Stubbed: returns `null` in the headless binding.
+    /// The meshed chunks of every LOD met first along the world-space ray
+    /// from `origin` towards `dir`: `[{ "position": Vector3i, "lod": int }]`.
     #[func]
-    fn debug_raycast_mesh_block(&self, _origin: Vector3, _dir: Vector3) -> Variant {
-        Variant::nil()
+    fn debug_raycast_mesh_block(&self, origin: Vector3, dir: Vector3) -> VarArray {
+        let Some(core) = self.core.as_ref() else {
+            return VarArray::new();
+        };
+        let world_to_local = self.base().get_global_transform().affine_inverse();
+        crate::terrain::raycast_mesh_blocks(
+            core,
+            core.data().block_size_po2(),
+            world_to_local * origin,
+            world_to_local.basis * dir,
+        )
     }
 
-    /// Saves the current state of the terrain as a Godot scene file. The
-    /// binding does not own a scene serializer; returns 1 on success (no-op).
+    /// Not implemented: the binding has no scene writer, so nothing is saved
+    /// and `ERR_UNAVAILABLE` is returned.
     #[func]
     fn debug_dump_as_scene(&self, _path: GString, _include_instancer: bool) -> i32 {
-        1
+        godot_warn!("VoxelLodTerrain.debug_dump_as_scene is not implemented");
+        godot::global::Error::ERR_UNAVAILABLE.ord()
     }
 
     /// Returns the data block region extent. Stubbed: returns 0 before
@@ -1719,52 +1761,36 @@ impl VoxelLodTerrainGD {
         ))
     }
 
-    /// Returns `true` if the area has been processed by meshing. Conservative
-    /// stub: returns `false` if no core is present.
+    /// Whether meshing has processed every mesh block of `lod_index` meeting
+    /// `area_in_voxels`, mesh or not: `false` means it is unknown whether
+    /// there should be a mesh. An empty area is meshed.
     #[func]
     fn is_area_meshed(&self, area_in_voxels: Aabb, lod_index: i32) -> bool {
         let Some(core) = self.core.as_ref() else {
             return false;
         };
-        let block_size = self.mesh_block_size_value.max(1);
-        let lod = lod_index.max(0);
-        let stride = block_size.checked_shl(lod as u32).unwrap_or(i32::MAX);
-        if stride <= 0 {
+        let Some(lod_index) = usize::try_from(lod_index)
+            .ok()
+            .filter(|lod| *lod < core.data().lod_count())
+        else {
+            return false;
+        };
+        let (Some(minimum), Some(maximum)) = (
+            crate::terrain::cells_from(area_in_voxels.position),
+            crate::terrain::cells_until(area_in_voxels.position, area_in_voxels.size),
+        ) else {
+            return false;
+        };
+        let shift = u32::from(core.data().block_size_po2()) + lod_index as u32;
+        if shift >= 31 {
             return false;
         }
-        let origin = area_in_voxels.position;
-        let size = area_in_voxels.size;
-        if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
-            return true;
-        }
-        let scale = stride as f32;
-        let mesh_map = core.mesh_blocks();
-        let min_block_x = (origin.x / scale).floor() as i32;
-        let min_block_y = (origin.y / scale).floor() as i32;
-        let min_block_z = (origin.z / scale).floor() as i32;
-        let far_x = origin.x + size.x - 1.0;
-        let far_y = origin.y + size.y - 1.0;
-        let far_z = origin.z + size.z - 1.0;
-        let max_block_x = (far_x / scale).floor() as i32;
-        let max_block_y = (far_y / scale).floor() as i32;
-        let max_block_z = (far_z / scale).floor() as i32;
-        let mut z = min_block_z;
-        while z <= max_block_z {
-            let mut y = min_block_y;
-            while y <= max_block_y {
-                let mut x = min_block_x;
-                while x <= max_block_x {
-                    let entry = mesh_map.get(&voxel_core::math::Vector3i::new(x, y, z));
-                    if !entry.is_some_and(|block| block.has_geometry) {
-                        return false;
-                    }
-                    x += 1;
-                }
-                y += 1;
-            }
-            z += 1;
-        }
-        true
+        let mesh_blocks = core.mesh_blocks_at_lod(lod_index as u8);
+        crate::terrain::cells_are_meshed(minimum, maximum, 1, |cell| {
+            mesh_blocks
+                .get(&(cell >> shift))
+                .is_some_and(|entry| entry.is_loaded)
+        })
     }
 
     // -----------------------------------------------------------------
@@ -1950,17 +1976,6 @@ impl VoxelLodTerrainGD {
     #[func]
     fn set_full_load_mode_enabled(&mut self, enabled: bool) {
         self.full_load_mode_enabled_value = enabled;
-    }
-
-    /// Whether the stream runs in the editor. Stubbed: stored faithfully.
-    #[func]
-    fn is_stream_running_in_editor(&self) -> bool {
-        self.run_stream_in_editor_value
-    }
-
-    #[func]
-    fn set_run_stream_in_editor(&mut self, enabled: bool) {
-        self.run_stream_in_editor_value = enabled;
     }
 
     /// Whether threaded updates are enabled. Stubbed: stored faithfully.
@@ -2363,55 +2378,6 @@ impl VoxelLodTerrainGD {
             material_override.as_ref(),
             generate_collision,
         );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// VoxelTerrainStatsGD — RefCounted stats container
-// ---------------------------------------------------------------------------
-/// Terrain statistics container. Emitted by VoxelTerrain for debug display.
-/// Wraps [`voxel_core::terrain::VoxelTerrainStats`] — real cumulative counters
-/// pulled from the paging orchestrator (blocks loaded/unloaded, meshes
-/// built/dropped).
-#[derive(GodotClass)]
-#[class(base = RefCounted, tool, rename = VoxelTerrainStats)]
-pub struct VoxelTerrainStatsGD {
-    base: Base<RefCounted>,
-    #[var]
-    blocks_loaded: i64,
-    #[var]
-    blocks_unloaded: i64,
-    #[var]
-    meshes_built: i64,
-    #[var]
-    meshes_dropped: i64,
-}
-#[godot_api]
-impl IRefCounted for VoxelTerrainStatsGD {
-    fn init(base: Base<RefCounted>) -> Self {
-        Self {
-            base,
-            blocks_loaded: 0,
-            blocks_unloaded: 0,
-            meshes_built: 0,
-            meshes_dropped: 0,
-        }
-    }
-}
-
-impl VoxelTerrainStatsGD {
-    /// Build a stats snapshot from the engine-agnostic
-    /// [`voxel_core::terrain::VoxelTerrainStats`]. Called by
-    /// `VoxelTerrain::get_statistics` to expose the real paging counters to
-    /// GDScript/inspector.
-    pub fn from_core_stats(stats: &voxel_core::terrain::VoxelTerrainStats) -> Gd<Self> {
-        Gd::from_init_fn(|base| Self {
-            base,
-            blocks_loaded: i64::try_from(stats.blocks_loaded).unwrap_or(i64::MAX),
-            blocks_unloaded: i64::try_from(stats.blocks_unloaded).unwrap_or(i64::MAX),
-            meshes_built: i64::try_from(stats.meshes_built).unwrap_or(i64::MAX),
-            meshes_dropped: i64::try_from(stats.meshes_dropped).unwrap_or(i64::MAX),
-        })
     }
 }
 
@@ -3146,6 +3112,124 @@ impl IResource for VoxelGraphFunctionGD {
 
 #[godot_api]
 impl VoxelGraphFunctionGD {
+    /// Node type IDs accepted by `create_node`.
+    #[constant]
+    const NODE_CONSTANT: i64 = 0;
+    #[constant]
+    const NODE_INPUT_X: i64 = 1;
+    #[constant]
+    const NODE_INPUT_Y: i64 = 2;
+    #[constant]
+    const NODE_INPUT_Z: i64 = 3;
+    #[constant]
+    const NODE_OUTPUT_SDF: i64 = 4;
+    #[constant]
+    const NODE_ADD: i64 = 5;
+    #[constant]
+    const NODE_SUBTRACT: i64 = 6;
+    #[constant]
+    const NODE_MULTIPLY: i64 = 7;
+    #[constant]
+    const NODE_DIVIDE: i64 = 8;
+    #[constant]
+    const NODE_SIN: i64 = 9;
+    #[constant]
+    const NODE_FLOOR: i64 = 10;
+    #[constant]
+    const NODE_ABS: i64 = 11;
+    #[constant]
+    const NODE_SQRT: i64 = 12;
+    #[constant]
+    const NODE_FRACT: i64 = 13;
+    #[constant]
+    const NODE_STEPIFY: i64 = 14;
+    #[constant]
+    const NODE_WRAP: i64 = 15;
+    #[constant]
+    const NODE_MIN: i64 = 16;
+    #[constant]
+    const NODE_MAX: i64 = 17;
+    #[constant]
+    const NODE_DISTANCE_2D: i64 = 18;
+    #[constant]
+    const NODE_DISTANCE_3D: i64 = 19;
+    #[constant]
+    const NODE_CLAMP: i64 = 20;
+    #[constant]
+    const NODE_MIX: i64 = 22;
+    #[constant]
+    const NODE_REMAP: i64 = 23;
+    #[constant]
+    const NODE_SMOOTHSTEP: i64 = 24;
+    #[constant]
+    const NODE_CURVE: i64 = 25;
+    #[constant]
+    const NODE_SELECT: i64 = 26;
+    #[constant]
+    const NODE_NOISE_2D: i64 = 27;
+    #[constant]
+    const NODE_NOISE_3D: i64 = 28;
+    #[constant]
+    const NODE_IMAGE_2D: i64 = 29;
+    #[constant]
+    const NODE_SDF_PLANE: i64 = 30;
+    #[constant]
+    const NODE_SDF_BOX: i64 = 31;
+    #[constant]
+    const NODE_SDF_SPHERE: i64 = 32;
+    #[constant]
+    const NODE_SDF_TORUS: i64 = 33;
+    #[constant]
+    const NODE_SDF_PREVIEW: i64 = 34;
+    #[constant]
+    const NODE_SDF_SPHERE_HEIGHTMAP: i64 = 35;
+    #[constant]
+    const NODE_SDF_SMOOTH_UNION: i64 = 36;
+    #[constant]
+    const NODE_SDF_SMOOTH_SUBTRACT: i64 = 37;
+    #[constant]
+    const NODE_NORMALIZE_3D: i64 = 38;
+    #[constant]
+    const NODE_FAST_NOISE_2D: i64 = 39;
+    #[constant]
+    const NODE_FAST_NOISE_3D: i64 = 40;
+    #[constant]
+    const NODE_FAST_NOISE_GRADIENT_2D: i64 = 41;
+    #[constant]
+    const NODE_FAST_NOISE_GRADIENT_3D: i64 = 42;
+    #[constant]
+    const NODE_OUTPUT_WEIGHT: i64 = 43;
+    #[constant]
+    const NODE_OUTPUT_SINGLE_TEXTURE: i64 = 45;
+    #[constant]
+    const NODE_EXPRESSION: i64 = 46;
+    #[constant]
+    const NODE_POWI: i64 = 47;
+    #[constant]
+    const NODE_POW: i64 = 48;
+    #[constant]
+    const NODE_INPUT_SDF: i64 = 49;
+    #[constant]
+    const NODE_COMMENT: i64 = 50;
+    #[constant]
+    const NODE_FUNCTION: i64 = 51;
+    #[constant]
+    const NODE_CUSTOM_INPUT: i64 = 52;
+    #[constant]
+    const NODE_CUSTOM_OUTPUT: i64 = 53;
+    #[constant]
+    const NODE_RELAY: i64 = 54;
+    #[constant]
+    const NODE_SPOTS_2D: i64 = 55;
+    #[constant]
+    const NODE_SPOTS_3D: i64 = 56;
+    #[constant]
+    const NODE_FAST_NOISE_2_2D: i64 = 57;
+    #[constant]
+    const NODE_FAST_NOISE_2_3D: i64 = 58;
+    #[constant]
+    const NODE_TYPE_COUNT: i64 = 59;
+
     /// Function name.
     #[func]
     fn get_name(&self) -> GString {
@@ -4038,8 +4122,8 @@ impl IResource for VoxelBlockyAttributeGD {
 impl VoxelBlockyAttributeGD {
     /// The attribute's display name.
     #[func]
-    fn get_attribute_name(&self) -> GString {
-        self.attr_name.clone()
+    fn get_attribute_name(&self) -> StringName {
+        StringName::from(&self.attr_name)
     }
 
     // -----------------------------------------------------------------
@@ -4970,7 +5054,7 @@ impl VoxelBoxMoverGD {
         _pos: Vector3,
         motion: Vector3,
         _aabb: Aabb,
-        _terrain: Gd<Object>,
+        _terrain: Gd<Node>,
     ) -> Vector3 {
         // No collision resolution is available in the port; the motion is
         // returned unmodified. Reset step-climb state every call.
@@ -5003,149 +5087,297 @@ impl VoxelBoxMoverGD {
 // ---------------------------------------------------------------------------
 // VoxelAStarGrid3DGD — RefCounted for 3D pathfinding
 // ---------------------------------------------------------------------------
-/// 3D A* pathfinding grid on voxel terrain. The voxel-core pathfinding engine
-/// isn't ported yet; this binding provides a functional walkability query over
-/// a `VoxelBufferGD` — `is_walkable` checks that a cell is air while the cell
-/// below is solid (ground-walking semantics), mirroring how an A* grid would
-/// classify passable nodes.
+
+/// How long one frame may spend on a search started with `find_path_async`.
+const ASYNC_SEARCH_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// A* pathfinding for agents walking on blocky terrain. Wraps
+/// [`voxel_core::terrain::VoxelAStarGrid3D`]: voxels whose Type channel is
+/// non-zero are solid. Agents are 2 voxels tall and 1 wide, climb 1 voxel and
+/// step down up to 3. Positions are in voxels.
+///
+/// `find_path_async` spreads the search over frames of the main thread rather
+/// than using a separate thread, so the terrain is only read by the thread
+/// that owns it. The result is the same.
 #[derive(GodotClass)]
 #[class(base = RefCounted, tool, rename = VoxelAStarGrid3D)]
 pub struct VoxelAStarGrid3DGD {
     base: Base<RefCounted>,
-    /// Canonical `region` backing field: maximum search area in voxels.
+    /// The terrain searched, once `set_terrain` was called.
+    pathfinder: Option<voxel_core::terrain::VoxelAStarGrid3D>,
+    /// Maximum search area in voxels.
     region: Aabb,
-    /// Canonical `is_running_async` backing field.
+    /// Whether a search started with `find_path_async` is not finished.
     running_async: bool,
-    /// Canonical `debug_get_visited_positions` backing field (last search).
-    visited: Array<Vector3i>,
+    /// The `process_frame` signal the next slice is queued on, and the
+    /// one-shot callback queued on it.
+    poll: Option<(Signal, Callable)>,
 }
+
 #[godot_api]
 impl IRefCounted for VoxelAStarGrid3DGD {
     fn init(base: Base<RefCounted>) -> Self {
         Self {
             base,
-            // Default region covers a moderate search area (50³ is already
-            // expensive per the upstream docs).
-            region: Aabb::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(50.0, 50.0, 50.0)),
+            pathfinder: None,
+            // Upstream's default region is empty; a 50³ box is already
+            // expensive, so pick a moderate one that works out of the box.
+            region: Aabb::new(Vector3::ZERO, Vector3::new(50.0, 50.0, 50.0)),
             running_async: false,
-            visited: Array::new(),
+            poll: None,
         }
     }
 }
 
-#[godot_api]
-impl VoxelAStarGrid3DGD {
-    /// Check whether cell `(x,y,z)` in a `VoxelBufferGD` is walkable: the cell
-    /// itself is air (Type channel == 0) and the cell below is solid (≠ 0).
-    /// Returns false if `buffer` is not a `VoxelBufferGD` or out of bounds.
-    #[func]
-    fn is_walkable(&self, buffer: Gd<RefCounted>, x: i32, y: i32, z: i32) -> bool {
-        let Ok(buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            return false;
+impl Drop for VoxelAStarGrid3DGD {
+    fn drop(&mut self) {
+        let Some((signal, callable)) = self.poll.take() else {
+            return;
         };
-        let bound = buf.bind();
-        let core = bound.core_buffer();
-        if x < 0 || y < 1 || z < 0 || x >= core.size().x || y >= core.size().y || z >= core.size().z
-        {
-            return false;
-        }
-        const TYPE_CHANNEL: usize = 0;
-        let here = core.get_voxel(x, y, z, TYPE_CHANNEL);
-        let below = core.get_voxel(x, y - 1, z, TYPE_CHANNEL);
-        here == 0 && below != 0
-    }
-
-    /// Count walkable cells in a `VoxelBufferGD` (air with solid below).
-    /// Returns -1 if `buffer` is not a `VoxelBufferGD`.
-    #[func]
-    fn count_walkable(&self, buffer: Gd<RefCounted>) -> i64 {
-        let Ok(buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            return -1;
-        };
-        let bound = buf.bind();
-        let core = bound.core_buffer();
-        let sx = core.size().x;
-        let sy = core.size().y;
-        let sz = core.size().z;
-        const TYPE_CHANNEL: usize = 0;
-        let mut count: i64 = 0;
-        for z in 0..sz {
-            for x in 0..sx {
-                for y in 1..sy {
-                    if core.get_voxel(x, y, z, TYPE_CHANNEL) == 0
-                        && core.get_voxel(x, y - 1, z, TYPE_CHANNEL) != 0
-                    {
-                        count += 1;
-                    }
+        // The queued callback would otherwise run once against a freed object.
+        // Contain a panic here: one escaping `Drop` aborts the process.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(mut object) = signal.object() {
+                let name = signal.name();
+                if object.is_connected(&name, &callable) {
+                    object.disconnect(&name, &callable);
                 }
             }
+        }));
+    }
+}
+
+/// The integer voxel box an AABB covers, rounded outwards.
+fn astar_region(box_: Aabb) -> voxel_core::math::Box3i {
+    let min = box_.position;
+    let max = box_.position + box_.size;
+    voxel_core::math::Box3i::from_min_max(
+        voxel_core::math::Vector3i::new(
+            min.x.floor() as i32,
+            min.y.floor() as i32,
+            min.z.floor() as i32,
+        ),
+        voxel_core::math::Vector3i::new(
+            max.x.ceil() as i32,
+            max.y.ceil() as i32,
+            max.z.ceil() as i32,
+        ),
+    )
+}
+
+fn astar_path(path: &[voxel_core::math::Vector3i]) -> Array<Vector3i> {
+    let mut array = Array::new();
+    for position in path {
+        array.push(Vector3i::new(position.x, position.y, position.z));
+    }
+    array
+}
+
+#[godot_api]
+impl VoxelAStarGrid3DGD {
+    /// Emitted when a search started with `find_path_async` is complete.
+    /// `path` is empty when there is none.
+    #[signal]
+    fn async_search_completed(path: Array<Vector3i>);
+
+    /// The terrain searches read. It must be in the scene tree and ready.
+    #[func]
+    fn set_terrain(&mut self, terrain: Gd<crate::terrain::VoxelTerrain>) {
+        if self.running_async {
+            godot_error!("VoxelAStarGrid3D.set_terrain: a search is running, wait for `async_search_completed`");
+            return;
         }
-        count
+        let data = {
+            let node = terrain.bind();
+            match node.core() {
+                Some(core) => core.data(),
+                None => {
+                    godot_error!("VoxelAStarGrid3D.set_terrain: the terrain is not in the scene tree or not ready");
+                    return;
+                }
+            }
+        };
+        let mut pathfinder = voxel_core::terrain::VoxelAStarGrid3D::new(
+            data,
+            voxel_core::storage::ChannelId::Type.index(),
+        );
+        pathfinder.set_region(astar_region(self.region));
+        self.pathfinder = Some(pathfinder);
     }
 
-    // -----------------------------------------------------------------
-    // Canonical pinned VoxelAStarGrid3D API (upstream 5828cbeb).
-    // Blocky A* pathfinding is partial in this binding; the canonical
-    // surface stores its configuration faithfully and stubs the searches
-    // (returning empty arrays) until a terrain-backed implementation lands.
-    // -----------------------------------------------------------------
-
-    /// Sets the maximum region limit that will be considered for pathfinding,
-    /// in voxels (canonical `set_region`).
+    /// The largest volume searched, in voxels. Endpoints outside it find no
+    /// path. Searches get more expensive with the cube of its size.
     #[func]
-    fn set_region(&mut self, box_value: Aabb) {
-        if box_value.size.x < 0.0 || box_value.size.y < 0.0 || box_value.size.z < 0.0 {
+    fn set_region(&mut self, box_: Aabb) {
+        if box_.size.x < 0.0 || box_.size.y < 0.0 || box_.size.z < 0.0 {
             godot_error!("VoxelAStarGrid3D.set_region: size must be non-negative");
             return;
         }
-        self.region = box_value;
+        self.region = box_;
+        if let Some(pathfinder) = self.pathfinder.as_mut() {
+            pathfinder.set_region(astar_region(box_));
+        }
     }
 
-    /// Gets the maximum region limit that will be considered for pathfinding,
-    /// in voxels (canonical `get_region`).
+    /// The largest volume searched, in voxels.
     #[func]
     fn get_region(&self) -> Aabb {
         self.region
     }
 
-    /// Sets the terrain that will be used to do searches in (canonical
-    /// `set_terrain`). The headless binding does not yet back the search with
-    /// a live terrain, so the value is accepted and ignored.
+    /// Positions to walk through to get from `from_position` to
+    /// `to_position`: the first step after the start, up to the destination.
+    /// Both endpoints should be air voxels with room for the agent. Returns an
+    /// empty array when there is no path, or when an endpoint is outside the
+    /// region or the terrain was not set.
     #[func]
-    fn set_terrain(&mut self, _terrain: Variant) {
-        godot_print!("VoxelAStarGrid3D.set_terrain: terrain-backed search is not yet implemented");
+    fn find_path(&mut self, from_position: Vector3i, to_position: Vector3i) -> Array<Vector3i> {
+        if self.running_async {
+            godot_error!("VoxelAStarGrid3D.find_path: a search is running, wait for `async_search_completed`");
+            return Array::new();
+        }
+        let Some(mut pathfinder) = self.pathfinder.take() else {
+            godot_error!("VoxelAStarGrid3D.find_path: no terrain to search, use `set_terrain()`");
+            return Array::new();
+        };
+        let result = astar_find(&mut pathfinder, from_position, to_position);
+        self.pathfinder = Some(pathfinder);
+        result
     }
 
-    /// Calculates a path between two voxel positions (canonical `find_path`).
-    /// Returns an empty array until a terrain-backed search is implemented.
+    /// Same as `find_path`, spread over frames so the game keeps running. The
+    /// result is emitted as `async_search_completed`. Only one such search
+    /// can run at a time; see `is_running_async`.
     #[func]
-    fn find_path(&self, _from_position: Vector3i, _to_position: Vector3i) -> Array<Vector3i> {
-        Array::new()
+    fn find_path_async(&mut self, from_position: Vector3i, to_position: Vector3i) {
+        if self.running_async {
+            godot_error!(
+                "VoxelAStarGrid3D.find_path_async: a search is already running, wait for `async_search_completed`"
+            );
+            return;
+        }
+        let Some(mut pathfinder) = self.pathfinder.take() else {
+            godot_error!(
+                "VoxelAStarGrid3D.find_path_async: no terrain to search, use `set_terrain()`"
+            );
+            return;
+        };
+        let (from, to) = (
+            voxel_core::math::Vector3i::new(from_position.x, from_position.y, from_position.z),
+            voxel_core::math::Vector3i::new(to_position.x, to_position.y, to_position.z),
+        );
+        if let Err(error) = pathfinder.start(from, to) {
+            astar_report(error);
+            let path = Array::new();
+            self.pathfinder = Some(pathfinder);
+            self.signals().async_search_completed().emit(&path);
+            return;
+        }
+        self.pathfinder = Some(pathfinder);
+        self.running_async = true;
+        if !self.schedule_slice() {
+            // No frame loop to queue on: finish right away.
+            self._poll_async_search();
+        }
     }
 
-    /// Same as `find_path`, but on a separate thread (canonical
-    /// `find_path_async`). The result is emitted via the
-    /// `async_search_completed` signal; this binding does not yet run the
-    /// search, so it clears the running flag immediately.
-    #[func]
-    fn find_path_async(&mut self, _from_position: Vector3i, _to_position: Vector3i) {
-        // The headless binding has no background pathfinder; clear the flag so
-        // callers do not block on `is_running_async`.
-        self.running_async = false;
-    }
-
-    /// Returns true if a path is currently being calculated asynchronously
-    /// (canonical `is_running_async`).
+    /// Whether a search started with `find_path_async` is still running.
     #[func]
     fn is_running_async(&self) -> bool {
         self.running_async
     }
 
-    /// Gets the list of voxel positions visited by the last pathfinding
-    /// request (canonical `debug_get_visited_positions`). Empty until a real
-    /// search runs.
+    /// Voxels the last search looked at. Empty until one ran.
     #[func]
     fn debug_get_visited_positions(&self) -> Array<Vector3i> {
-        self.visited.clone()
+        match self.pathfinder.as_ref() {
+            Some(pathfinder) => {
+                astar_path(&pathfinder.debug_visited_positions().collect::<Vec<_>>())
+            }
+            None => Array::new(),
+        }
+    }
+
+    /// Runs one slice of the asynchronous search. Connected to the main
+    /// scene tree's `process_frame` until the search is done.
+    #[func]
+    fn _poll_async_search(&mut self) {
+        self.poll = None;
+        let started = std::time::Instant::now();
+        let mut running = false;
+        if let Some(pathfinder) = self.pathfinder.as_mut() {
+            loop {
+                running = pathfinder.step();
+                if !running || started.elapsed() >= ASYNC_SEARCH_SLICE {
+                    break;
+                }
+            }
+        }
+        if running && self.schedule_slice() {
+            return;
+        }
+        let path = match self.pathfinder.as_ref() {
+            Some(pathfinder) => astar_path(pathfinder.path()),
+            None => Array::new(),
+        };
+        self.running_async = false;
+        self.signals().async_search_completed().emit(&path);
+    }
+
+    /// Queues the next slice on the next frame of the main scene tree.
+    /// Returns `false` when there is none.
+    fn schedule_slice(&mut self) -> bool {
+        let Some(tree) = godot::classes::Engine::singleton()
+            .get_main_loop()
+            .and_then(|main_loop| main_loop.try_cast::<SceneTree>().ok())
+        else {
+            godot_warn!("VoxelAStarGrid3D.find_path_async: no scene tree to spread the search over, finishing it now");
+            return false;
+        };
+        let callable = Callable::from_object_method(&self.to_gd(), "_poll_async_search");
+        let frame = tree.signals().process_frame().to_untyped();
+        if frame.connect_flags(&callable, godot::classes::object::ConnectFlags::ONE_SHOT)
+            != godot::global::Error::OK
+        {
+            godot_warn!(
+                "VoxelAStarGrid3D.find_path_async: could not queue the search, finishing it now"
+            );
+            return false;
+        }
+        self.poll = Some((frame, callable));
+        true
+    }
+}
+
+/// Run a search to completion and turn it into a typed array, reporting why
+/// one could not start.
+fn astar_find(
+    pathfinder: &mut voxel_core::terrain::VoxelAStarGrid3D,
+    from: Vector3i,
+    to: Vector3i,
+) -> Array<Vector3i> {
+    let (from, to) = (
+        voxel_core::math::Vector3i::new(from.x, from.y, from.z),
+        voxel_core::math::Vector3i::new(to.x, to.y, to.z),
+    );
+    match pathfinder.find_path(from, to) {
+        Ok(path) => astar_path(&path),
+        Err(error) => {
+            astar_report(error);
+            Array::new()
+        }
+    }
+}
+
+fn astar_report(error: voxel_core::terrain::SearchError) {
+    match error {
+        voxel_core::terrain::SearchError::InvalidRegion => {
+            godot_error!("VoxelAStarGrid3D: the region has a negative size");
+        }
+        voxel_core::terrain::SearchError::EndpointOutsideRegion => {
+            godot_warn!(
+                "VoxelAStarGrid3D: an endpoint is outside the region, no path will be found"
+            );
+        }
     }
 }

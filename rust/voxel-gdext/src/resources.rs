@@ -3,7 +3,7 @@
 //! These bring the class count closer to the DoD 75+ target by exposing
 //! mesher and library types as Godot Resources.
 
-use godot::classes::Material;
+use godot::classes::{ArrayMesh, Image, Material, Mesh};
 use godot::prelude::*;
 
 use crate::resources2::VoxelBlockyModelGD;
@@ -11,6 +11,12 @@ use crate::resources3::{VoxelBlockyModelCubeGD, VoxelBlockyModelEmptyGD, VoxelBl
 use std::collections::HashMap;
 use std::sync::Arc;
 use voxel_core::math::Vector3i;
+
+/// Number of cube faces, as indexed by the `VoxelMesherBlocky.SIDE_*`
+/// constants.
+const SIDE_COUNT: usize = 6;
+/// Channel upstream's cubes mesher reads colors from.
+const CHANNEL_COLOR_INDEX: i32 = voxel_core::storage::ChannelId::Color.index() as i32;
 
 /// Godot's own `Vector3i` (aliased to avoid clashing with the voxel-core
 /// `Vector3i` imported above). Used where a `#[func]` must return a Godot
@@ -43,6 +49,91 @@ fn validate_shadow_side(side: i64) -> Result<usize, &'static str> {
         return Err("side must be one of the SIDE_* constants (0..=5)");
     }
     Ok(side as usize)
+}
+
+/// Mesh `voxel_buffer` with `mesher` the way upstream's `VoxelMesher.build_mesh`
+/// does: one mesh surface per material slot. A surface takes its material from
+/// `materials` by material index, or else from `own_material`.
+/// `additional_data` may hold `origin_in_voxels` (a `Vector3i`), as upstream.
+/// Returns `None` when nothing is triangulated.
+///
+/// `materials` is an untyped array (upstream declares `Material[]`): gdext
+/// rejects an untyped GDScript literal for a typed array parameter, and
+/// `[]` or `[material]` is what scripts pass. Entries must be `Material`s or
+/// `null`.
+fn build_mesh_with(
+    mesher: &dyn voxel_core::meshers::VoxelMesher,
+    voxel_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+    materials: &VarArray,
+    additional_data: &VarDictionary,
+    own_material: impl Fn(usize) -> Option<Gd<Material>>,
+) -> Option<Gd<Mesh>> {
+    let bound = voxel_buffer.bind();
+    let size = bound.core_buffer().size();
+    if size.x <= 0 || size.y <= 0 || size.z <= 0 {
+        drop(bound);
+        godot_error!("build_mesh: the voxel buffer is empty; call VoxelBuffer.create first");
+        return None;
+    }
+    let origin = additional_data
+        .get("origin_in_voxels")
+        .and_then(|value| Vector3iGd::try_from_variant(&value).ok())
+        .map_or_else(Vector3i::zero, |position| {
+            Vector3i::new(position.x, position.y, position.z)
+        });
+    let input = voxel_core::meshers::MesherInput::new(bound.core_buffer(), origin, 0);
+    let mut output = voxel_core::meshers::MesherOutput::default();
+    mesher.build(&mut output, &input);
+    drop(bound);
+    let surfaces: Vec<crate::terrain::PendingRenderSurface> = output
+        .surfaces
+        .iter()
+        .map(crate::terrain::PendingRenderSurface::from_surface)
+        .collect();
+    let mut array_mesh = crate::terrain::array_mesh_from_surfaces(&surfaces);
+    if array_mesh.get_surface_count() == 0 {
+        return None;
+    }
+    for (mesh_surface, surface) in surfaces
+        .iter()
+        .filter(|surface| !surface.is_empty())
+        .enumerate()
+    {
+        let material_index = surface.material_index();
+        let material =
+            material_at(materials, material_index).or_else(|| own_material(material_index));
+        if let Some(material) = material {
+            array_mesh.surface_set_material(mesh_surface as i32, &material);
+        }
+    }
+    Some(array_mesh.upcast::<Mesh>())
+}
+
+/// The `Material` (or `None`) at `index` of the `materials` argument of
+/// `build_mesh`. An entry that is neither is reported and ignored.
+fn material_at(materials: &VarArray, index: usize) -> Option<Gd<Material>> {
+    let value = materials.get(index)?;
+    if value.is_nil() {
+        return None;
+    }
+    match Gd::<Material>::try_from_variant(&value) {
+        Ok(material) => Some(material),
+        Err(_) => {
+            godot_error!("build_mesh: materials[{index}] is not a Material");
+            None
+        }
+    }
+}
+
+/// The channel a mesher reads, or `fallback` (reported) when it is invalid.
+fn mesher_channel(channel: i32, fallback: usize, caller: &str) -> usize {
+    match validate_mesher_channel(channel) {
+        Ok(channel) => channel,
+        Err(error) => {
+            godot_error!("{caller}: invalid channel: {error}");
+            fallback
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +214,10 @@ impl IResource for VoxelMesherTransvoxelGD {
 
 #[godot_api]
 impl VoxelMesherTransvoxelGD {
+    /// Legacy alias for `TEXTURES_MIXEL4_S4`.
+    #[constant]
+    const TEXTURES_BLEND_4_OVER_16: i64 = 1;
+
     // TexturingMode enum
 
     /// Disables texturing information. This mode is the fastest if you can use
@@ -258,54 +353,111 @@ impl VoxelMesherTransvoxelGD {
         self.transitions_enabled_value = enabled;
     }
 
-    /// Build the transvoxel mesh from a `VoxelBufferGD` and return the total
-    /// vertex count. `buffer` must be a `VoxelBufferGD`; `lod_hint` toggles
-    /// transition-cell generation on the +X/+Z seam faces.
-    ///
-    /// Returns -1 if `buffer` is not a `VoxelBufferGD`.
+    /// Build the transvoxel mesh of `voxel_buffer` and return its vertex
+    /// count. `lod_hint` adds the transition cells of all six faces.
     #[func]
-    fn build_vertex_count(&self, buffer: Gd<RefCounted>, lod_hint: bool) -> i64 {
-        let sdf_channel = match validate_mesher_channel(self.sdf_channel) {
-            Ok(channel) => channel,
-            Err(error) => {
-                godot_error!("VoxelMesherTransvoxel: invalid SDF channel: {error}");
-                return -1;
-            }
-        };
-        let Ok(buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            return -1;
-        };
-        let bound = buf.bind();
-        let mesher = voxel_core::meshers::TransvoxelMesher::new().with_sdf_channel(sdf_channel);
+    fn build_vertex_count(
+        &self,
+        buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        lod_hint: bool,
+    ) -> i64 {
+        let mesher = self.core_mesher();
+        let bound = buffer.bind();
         let mut input =
             voxel_core::meshers::MesherInput::new(bound.core_buffer(), Vector3i::zero(), 0);
         input.lod_hint = lod_hint;
         let mut output = voxel_core::meshers::MesherOutput::default();
         voxel_core::meshers::VoxelMesher::build(&mesher, &mut output, &input);
-        output.total_vertex_count() as i64
+        i64::try_from(output.total_vertex_count()).unwrap_or(-1)
     }
 
-    /// Build the transvoxel mesh and return the total triangle count.
+    /// Build the transvoxel mesh of `voxel_buffer` and return its triangle
+    /// count. `lod_hint` adds the transition cells of all six faces.
     #[func]
-    fn build_triangle_count(&self, buffer: Gd<RefCounted>, lod_hint: bool) -> i64 {
-        let sdf_channel = match validate_mesher_channel(self.sdf_channel) {
-            Ok(channel) => channel,
-            Err(error) => {
-                godot_error!("VoxelMesherTransvoxel: invalid SDF channel: {error}");
-                return -1;
-            }
-        };
-        let Ok(buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            return -1;
-        };
-        let bound = buf.bind();
-        let mesher = voxel_core::meshers::TransvoxelMesher::new().with_sdf_channel(sdf_channel);
+    fn build_triangle_count(
+        &self,
+        buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        lod_hint: bool,
+    ) -> i64 {
+        let mesher = self.core_mesher();
+        let bound = buffer.bind();
         let mut input =
             voxel_core::meshers::MesherInput::new(bound.core_buffer(), Vector3i::zero(), 0);
         input.lod_hint = lod_hint;
         let mut output = voxel_core::meshers::MesherOutput::default();
         voxel_core::meshers::VoxelMesher::build(&mesher, &mut output, &input);
-        output.total_triangle_count() as i64
+        i64::try_from(output.total_triangle_count()).unwrap_or(-1)
+    }
+
+    /// Build the mesh of `voxel_buffer`, which must include the mesher's
+    /// padding (1 voxel on the negative and 2 on the positive axes of a mesh
+    /// block) for seamless terrain. `materials` assigns a `Material` per
+    /// material index. Returns `null` when nothing is triangulated.
+    #[func]
+    fn build_mesh(
+        &self,
+        voxel_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        materials: VarArray,
+        additional_data: VarDictionary,
+    ) -> Option<Gd<Mesh>> {
+        let mesher = self.core_mesher();
+        build_mesh_with(&mesher, voxel_buffer, &materials, &additional_data, |_| {
+            None
+        })
+    }
+
+    /// Build only the transition cells of the face `direction` (one of the
+    /// `SIDE_*` constants of `VoxelMesherBlocky`, 0..5) of `voxel_buffer`.
+    /// The buffer must include padding 2 on all axes, as transition cells
+    /// reach one voxel further than regular ones. Returns `null` when the
+    /// direction is invalid or the face has no transition cell.
+    #[func]
+    fn build_transition_mesh(
+        &self,
+        voxel_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        direction: i32,
+    ) -> Option<Gd<ArrayMesh>> {
+        let Some(direction) = u8::try_from(direction)
+            .ok()
+            .filter(|direction| usize::from(*direction) < SIDE_COUNT)
+        else {
+            godot_error!("VoxelMesherTransvoxel.build_transition_mesh: direction must be in 0..5");
+            return None;
+        };
+        let bound = voxel_buffer.bind();
+        let size = bound.core_buffer().size();
+        if size.x <= 0 || size.y <= 0 || size.z <= 0 {
+            godot_error!("VoxelMesherTransvoxel.build_transition_mesh: the voxel buffer is empty");
+            return None;
+        }
+        let arrays = self
+            .core_mesher()
+            .build_transition_mesh(bound.core_buffer(), direction);
+        let surface =
+            crate::terrain::PendingRenderSurface::from_surface(&voxel_core::meshers::Surface {
+                arrays: voxel_core::meshers::SurfaceArrays::Transvoxel(arrays),
+                material_index: 0,
+            });
+        if surface.is_empty() {
+            return None;
+        }
+        Some(crate::terrain::array_mesh_from_surfaces(&[surface]))
+    }
+}
+
+impl VoxelMesherTransvoxelGD {
+    /// The core mesher this resource configures. Terrain paging, the vertex
+    /// and triangle counts and `build_mesh` all use it, so they apply the
+    /// same properties. Mesh optimization and texturing modes have no core
+    /// implementation yet and are only stored.
+    pub fn core_mesher(&self) -> voxel_core::meshers::TransvoxelMesher {
+        voxel_core::meshers::TransvoxelMesher::new()
+            .with_sdf_channel(mesher_channel(
+                self.sdf_channel,
+                voxel_core::storage::ChannelId::Sdf.index(),
+                "VoxelMesherTransvoxel",
+            ))
+            .with_edge_clamp_margin(self.edge_clamp_margin_value)
     }
 }
 
@@ -332,12 +484,12 @@ pub struct VoxelMesherBlockyGD {
     /// members expose them through the Godot inspector via transactional
     /// getters/setters below. The legacy `bake_occlusion` field is kept for
     /// backwards compatibility; the canonical `occlusion_enabled` mirrors it.
-    library_resource: Option<Gd<Resource>>,
+    library_resource: Option<Gd<VoxelBlockyLibraryGD>>,
     occlusion_enabled_value: bool,
     shadow_occluder_sides_value: [bool; 6],
     tint_mode_value: i64,
     #[var(get = get_library, set = set_library)]
-    library: PhantomVar<Option<Gd<Resource>>>,
+    library: PhantomVar<Option<Gd<VoxelBlockyLibraryGD>>>,
     #[var(get = get_occlusion_enabled, set = set_occlusion_enabled)]
     occlusion_enabled: PhantomVar<bool>,
     #[var(get = get_shadow_occluder_negative_x, set = set_shadow_occluder_negative_x)]
@@ -424,14 +576,14 @@ impl VoxelMesherBlockyGD {
 
     // ----- Canonical pinned properties (upstream 5828cbeb) -----
 
-    /// The library resource supplying blocky models.
+    /// The library supplying blocky models.
     #[func]
-    fn get_library(&self) -> Option<Gd<Resource>> {
+    fn get_library(&self) -> Option<Gd<VoxelBlockyLibraryGD>> {
         self.library_resource.clone()
     }
 
     #[func]
-    fn set_library(&mut self, library: Option<Gd<Resource>>) {
+    fn set_library(&mut self, library: Option<Gd<VoxelBlockyLibraryGD>>) {
         self.library_resource = library;
     }
 
@@ -579,28 +731,66 @@ impl VoxelMesherBlockyGD {
         self.type_channel
     }
 
-    /// Build a real `BlockyMesher` from this config and return the vertex
-    /// count it produces for a `VoxelBufferGD` (empty library → 0 verts).
-    /// Returns -1 if `buffer` is not a `VoxelBufferGD`.
+    /// Build the blocky mesh of `voxel_buffer` and return its vertex count.
+    /// Without a library, model 0 is everywhere and nothing is built.
     #[func]
-    fn build_vertex_count(&self, buffer: Gd<RefCounted>) -> i64 {
-        let type_channel = match validate_mesher_channel(self.type_channel) {
-            Ok(channel) => channel,
-            Err(error) => {
-                godot_error!("VoxelMesherBlocky: invalid type channel: {error}");
-                return -1;
-            }
-        };
-        let Ok(buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            return -1;
-        };
-        let bound = buf.bind();
-        let lib = std::sync::Arc::new(voxel_core::meshers::blocky::BakedLibrary::default());
-        let mesher = voxel_core::meshers::BlockyMesher::new(lib).with_type_channel(type_channel);
+    fn build_vertex_count(&self, buffer: Gd<crate::voxel_buffer::VoxelBufferGD>) -> i64 {
+        let mesher = self.core_mesher();
+        let bound = buffer.bind();
         let input = voxel_core::meshers::MesherInput::new(bound.core_buffer(), Vector3i::zero(), 0);
         let mut output = voxel_core::meshers::MesherOutput::default();
         voxel_core::meshers::VoxelMesher::build(&mesher, &mut output, &input);
-        output.total_vertex_count() as i64
+        i64::try_from(output.total_vertex_count()).unwrap_or(-1)
+    }
+
+    /// Build the mesh of `voxel_buffer` with the assigned library.
+    /// `materials` assigns a `Material` per material index. Returns `null`
+    /// when nothing is triangulated.
+    #[func]
+    fn build_mesh(
+        &self,
+        voxel_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        materials: VarArray,
+        additional_data: VarDictionary,
+    ) -> Option<Gd<Mesh>> {
+        let mesher = self.core_mesher();
+        build_mesh_with(&mesher, voxel_buffer, &materials, &additional_data, |_| {
+            None
+        })
+    }
+}
+
+impl VoxelMesherBlockyGD {
+    /// The baked model library assigned through `library`, when that is a
+    /// `VoxelBlockyLibrary`.
+    pub fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
+        let library = self.library_resource.clone()?;
+        let baked = library.bind().baked_library();
+        Some(baked)
+    }
+
+    /// The core mesher this resource configures, for terrain paging and
+    /// `build_mesh` alike. Tint mode and shadow occluders have no core
+    /// implementation yet and are only stored.
+    pub fn core_mesher(&self) -> voxel_core::meshers::BlockyMesher {
+        let type_channel = mesher_channel(
+            self.type_channel,
+            voxel_core::storage::ChannelId::Type.index(),
+            "VoxelMesherBlocky",
+        );
+        // Without a library nothing can be meshed, since model 0 is air.
+        let library = self.blocky_library().unwrap_or_else(|| {
+            godot_warn!(
+                "VoxelMesherBlocky: no VoxelBlockyLibrary assigned; blocky terrain stays empty"
+            );
+            Arc::new(voxel_core::meshers::blocky::BakedLibrary::default())
+        });
+        voxel_core::meshers::BlockyMesher::new(library)
+            .with_type_channel(type_channel)
+            .with_occlusion(
+                self.is_baking_occlusion(),
+                self.occlusion_darkness.clamp(0.0, 1.0),
+            )
     }
 }
 
@@ -616,7 +806,8 @@ pub struct VoxelMesherCubesGD {
     /// Whether to use greedy rectangle merging.
     #[var]
     greedy: bool,
-    /// Color channel index.
+    /// Color channel index. Extension-only: upstream's mesher always reads
+    /// `VoxelBuffer.CHANNEL_COLOR`, which is also this default.
     #[var]
     color_channel: i32,
     /// Canonical backing fields (matching upstream 5828cbeb). PhantomVar
@@ -626,7 +817,7 @@ pub struct VoxelMesherCubesGD {
     color_mode_value: i64,
     greedy_meshing_enabled_value: bool,
     opaque_material_resource: Option<Gd<Material>>,
-    palette_resource: Option<Gd<Resource>>,
+    palette_resource: Option<Gd<VoxelColorPaletteGD>>,
     transparent_material_resource: Option<Gd<Material>>,
     #[var(get = get_color_mode, set = set_color_mode)]
     color_mode: PhantomVar<i64>,
@@ -635,7 +826,7 @@ pub struct VoxelMesherCubesGD {
     #[var(get = _get_opaque_material, set = _set_opaque_material)]
     opaque_material: PhantomVar<Option<Gd<Material>>>,
     #[var(get = get_palette, set = set_palette)]
-    palette: PhantomVar<Option<Gd<Resource>>>,
+    palette: PhantomVar<Option<Gd<VoxelColorPaletteGD>>>,
     #[var(get = _get_transparent_material, set = _set_transparent_material)]
     transparent_material: PhantomVar<Option<Gd<Material>>>,
 }
@@ -646,7 +837,7 @@ impl IResource for VoxelMesherCubesGD {
         Self {
             base,
             greedy: true,
-            color_channel: 4,
+            color_channel: CHANNEL_COLOR_INDEX,
             color_mode_value: Self::COLOR_RAW,
             greedy_meshing_enabled_value: true,
             opaque_material_resource: None,
@@ -753,15 +944,28 @@ impl VoxelMesherCubesGD {
         self.opaque_material_resource = material;
     }
 
-    /// Palette resource mapping voxel values to colors.
+    /// Palette mapping voxel values to colors (used by `COLOR_MESHER_PALETTE`
+    /// and `COLOR_SHADER_PALETTE`).
     #[func]
-    fn get_palette(&self) -> Option<Gd<Resource>> {
+    fn get_palette(&self) -> Option<Gd<VoxelColorPaletteGD>> {
         self.palette_resource.clone()
     }
 
     #[func]
-    fn set_palette(&mut self, palette: Option<Gd<Resource>>) {
+    fn set_palette(&mut self, palette: Option<Gd<VoxelColorPaletteGD>>) {
         self.palette_resource = palette;
+    }
+
+    /// Assign `material` to a material slot: `MATERIAL_OPAQUE` or
+    /// `MATERIAL_TRANSPARENT`. Terrain and `build_mesh` apply it to the
+    /// matching surface.
+    #[func]
+    fn set_material_by_index(&mut self, id: i32, material: Option<Gd<Material>>) {
+        match i64::from(id) {
+            Self::MATERIAL_OPAQUE => self.opaque_material_resource = material,
+            Self::MATERIAL_TRANSPARENT => self.transparent_material_resource = material,
+            _ => godot_error!("VoxelMesherCubes.set_material_by_index: id must be MATERIAL_OPAQUE or MATERIAL_TRANSPARENT"),
+        }
     }
 
     /// Transparent material applied to see-through cube faces.
@@ -787,20 +991,163 @@ impl VoxelMesherCubesGD {
         self.color_channel
     }
 
-    /// Build a real `CubesMesher` from this config and return the vertex count
-    /// it produces for a `VoxelBufferGD`. Returns -1 if `buffer` is not a
-    /// `VoxelBufferGD`.
+    /// Build the cubes mesh of `voxel_buffer` and return its vertex count.
     #[func]
-    fn build_vertex_count(&self, buffer: Gd<RefCounted>) -> i64 {
-        let Ok(buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            return -1;
-        };
-        let bound = buf.bind();
-        let mesher = voxel_core::meshers::CubesMesher::new();
+    fn build_vertex_count(&self, buffer: Gd<crate::voxel_buffer::VoxelBufferGD>) -> i64 {
+        let mesher = self.core_mesher();
+        let bound = buffer.bind();
         let input = voxel_core::meshers::MesherInput::new(bound.core_buffer(), Vector3i::zero(), 0);
         let mut output = voxel_core::meshers::MesherOutput::default();
         voxel_core::meshers::VoxelMesher::build(&mesher, &mut output, &input);
-        output.total_vertex_count() as i64
+        i64::try_from(output.total_vertex_count()).unwrap_or(-1)
+    }
+
+    /// Build the mesh of `voxel_buffer` with this mesher's settings. A surface
+    /// takes its `Material` from `materials` by material index, or else from
+    /// `opaque_material` and `transparent_material`. Returns `null` when
+    /// nothing is triangulated.
+    #[func]
+    fn build_mesh(
+        &self,
+        voxel_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        materials: VarArray,
+        additional_data: VarDictionary,
+    ) -> Option<Gd<Mesh>> {
+        let mesher = self.core_mesher();
+        let opaque = self.opaque_material_resource.clone();
+        let transparent = self.transparent_material_resource.clone();
+        build_mesh_with(
+            &mesher,
+            voxel_buffer,
+            &materials,
+            &additional_data,
+            |index| match index {
+                0 => opaque.clone(),
+                1 => transparent.clone(),
+                _ => None,
+            },
+        )
+    }
+
+    /// Build a mesh from `image`, in which each pixel is a cube of
+    /// `voxel_size` (finite, above `0.001`), centered on the X and Z axes. The image
+    /// must be uncompressed; pixels with alpha below 128 are air.
+    #[func]
+    fn generate_mesh_from_image(image: Gd<Image>, voxel_size: f32) -> Option<Gd<Mesh>> {
+        // The half-open range also rejects NaN and infinity.
+        if !(0.001..f32::INFINITY).contains(&voxel_size) {
+            godot_error!(
+                "VoxelMesherCubes.generate_mesh_from_image: voxel_size must be finite and above 0.001"
+            );
+            return None;
+        }
+        let (image, size_x, size_y) = image_for_mesh(image)?;
+        const PADDING: i32 = 1;
+        let mut voxels = voxel_core::storage::VoxelBuffer::with_size(Vector3i::new(
+            size_x + PADDING * 2,
+            size_y + PADDING * 2,
+            1 + PADDING * 2,
+        ));
+        let color_channel = voxel_core::storage::ChannelId::Color.index();
+        voxels.set_channel_depth(color_channel, voxel_core::storage::ChannelDepth::Bit32);
+        for y in 0..size_y {
+            for x in 0..size_x {
+                let color = image.get_pixel(x, y);
+                let packed = voxel_core::math::Color8::from_color(voxel_core::math::Color::new(
+                    color.r, color.g, color.b, color.a,
+                ))
+                .to_u32();
+                voxels.set_voxel(
+                    u64::from(packed),
+                    x + PADDING,
+                    // Y goes up in world space but down in an image.
+                    size_y - 1 - y + PADDING,
+                    PADDING,
+                    color_channel,
+                );
+            }
+        }
+        let mesher = voxel_core::meshers::CubesMesher::new().with_type_channel(color_channel);
+        let input = voxel_core::meshers::MesherInput::new(&voxels, Vector3i::zero(), 0);
+        let mut output = voxel_core::meshers::MesherOutput::default();
+        voxel_core::meshers::VoxelMesher::build(&mesher, &mut output, &input);
+        let mut surfaces: Vec<crate::terrain::PendingRenderSurface> = output
+            .surfaces
+            .iter()
+            .map(crate::terrain::PendingRenderSurface::from_surface)
+            .collect();
+        // Leave the padding out and center the image on the origin.
+        let offset = -Vector3::new(size_x as f32, size_y as f32, 1.0) * 0.5;
+        for surface in &mut surfaces {
+            surface.offset_and_scale(offset, voxel_size);
+        }
+        let array_mesh = crate::terrain::array_mesh_from_surfaces(&surfaces);
+        if array_mesh.get_surface_count() == 0 {
+            return None;
+        }
+        Some(array_mesh.upcast::<Mesh>())
+    }
+}
+
+/// The image behind `image` and its size, once validated for
+/// `generate_mesh_from_image`.
+fn image_for_mesh(image: Gd<Image>) -> Option<(Gd<Image>, i32, i32)> {
+    if !image.is_instance_valid() {
+        godot_error!("VoxelMesherCubes.generate_mesh_from_image: image is null");
+        return None;
+    }
+    if image.is_compressed() {
+        godot_error!(
+            "VoxelMesherCubes.generate_mesh_from_image: compressed images are not supported"
+        );
+        return None;
+    }
+    let size_x = image.get_width();
+    let size_y = image.get_height();
+    if size_x <= 0 || size_y <= 0 {
+        godot_error!("VoxelMesherCubes.generate_mesh_from_image: image is empty");
+        return None;
+    }
+    Some((image, size_x, size_y))
+}
+
+impl VoxelMesherCubesGD {
+    /// The assigned palette, or the default one.
+    pub fn core_palette(&self) -> voxel_core::meshers::cubes::palette::ColorPalette {
+        self.palette_resource
+            .as_ref()
+            .map(|palette| palette.bind().core_palette())
+            .unwrap_or_default()
+    }
+
+    /// The core mesher this resource configures, for terrain paging and
+    /// `build_mesh` alike. `COLOR_SHADER_PALETTE` has no core implementation
+    /// yet and meshes like `COLOR_RAW`.
+    pub fn core_mesher(&self) -> voxel_core::meshers::CubesMesher {
+        let color_mode = if self.color_mode_value == Self::COLOR_MESHER_PALETTE {
+            voxel_core::meshers::builtin::CubesColorMode::Palette
+        } else {
+            if self.color_mode_value == Self::COLOR_SHADER_PALETTE {
+                godot_warn!("VoxelMesherCubes: COLOR_SHADER_PALETTE is not implemented yet; meshing as COLOR_RAW");
+            }
+            voxel_core::meshers::builtin::CubesColorMode::Raw
+        };
+        voxel_core::meshers::CubesMesher::new()
+            .with_palette(self.core_palette())
+            .with_color_mode(color_mode)
+            .with_greedy(self.is_greedy_meshing_enabled())
+            .with_type_channel(mesher_channel(
+                self.color_channel,
+                voxel_core::storage::ChannelId::Color.index(),
+                "VoxelMesherCubes",
+            ))
+    }
+}
+
+impl VoxelColorPaletteGD {
+    /// A copy of the palette for a core mesher.
+    pub fn core_palette(&self) -> voxel_core::meshers::cubes::palette::ColorPalette {
+        self.palette.clone()
     }
 }
 
@@ -842,29 +1189,25 @@ impl VoxelColorPaletteGD {
     #[constant]
     const MAX_COLORS: i64 = 256;
 
-    /// Set the RGBA color for palette entry `index` (0-255).
+    /// Set the RGBA `color` of palette entry `index` (0-255).
     #[func]
-    fn set_color(&mut self, index: i32, r: i32, g: i32, b: i32, a: i32) {
+    fn set_color(&mut self, index: i32, color: Color) {
         if (0..256).contains(&index) {
-            let c = voxel_core::math::Color8::new(
-                r.clamp(0, 255) as u8,
-                g.clamp(0, 255) as u8,
-                b.clamp(0, 255) as u8,
-                a.clamp(0, 255) as u8,
+            self.palette.set_color(
+                index as usize,
+                voxel_core::math::Color::new(color.r, color.g, color.b, color.a),
             );
-            self.palette.set_color8(index as u8, c);
         }
     }
 
-    /// Get the RGBA color for palette entry `index`. Returns [r, g, b, a].
+    /// The RGBA color of palette entry `index`. Out-of-range indices give white.
     #[func]
-    fn get_color(&self, index: i32) -> PackedInt32Array {
-        if (0..256).contains(&index) {
-            let c = self.palette.get_color8(index as u8);
-            PackedInt32Array::from(&[c.r as i32, c.g as i32, c.b as i32, c.a as i32][..])
-        } else {
-            PackedInt32Array::from(&[0, 0, 0, 255])
-        }
+    fn get_color(&self, index: i32) -> Color {
+        let color = match usize::try_from(index).ok().filter(|index| *index < 256) {
+            Some(index) => self.palette.get_color(index),
+            None => voxel_core::math::Color::new(1.0, 1.0, 1.0, 1.0),
+        };
+        Color::from_rgba(color.r, color.g, color.b, color.a)
     }
 
     /// Clear all entries to transparent black.
@@ -929,17 +1272,6 @@ impl VoxelColorPaletteGD {
     fn set_data(&mut self, data: PackedInt32Array) {
         let u32s: Vec<u32> = data.as_slice().iter().map(|v| *v as u32).collect();
         self.palette.set_from_u32_array(&u32s);
-    }
-}
-
-impl VoxelMesherBlockyGD {
-    /// The baked model library assigned through `library`, when that is a
-    /// `VoxelBlockyLibrary`.
-    pub fn blocky_library(&self) -> Option<Arc<voxel_core::meshers::blocky::BakedLibrary>> {
-        let library = self.library_resource.clone()?;
-        let library = library.try_cast::<VoxelBlockyLibraryGD>().ok()?;
-        let baked = library.bind().baked_library();
-        Some(baked)
     }
 }
 
@@ -1165,6 +1497,18 @@ pub struct VoxelFormatGD {
     /// The pinned GDScript-facing `_data` property.
     #[var(get = _get_data, set = _set_data)]
     _data: PhantomVar<VarArray>,
+    /// The pinned GDScript-facing `color_depth` property.
+    #[var(get = get_color_depth, set = set_color_depth)]
+    color_depth: PhantomVar<i32>,
+    /// The pinned GDScript-facing `indices_depth` property.
+    #[var(get = get_indices_depth, set = set_indices_depth)]
+    indices_depth: PhantomVar<i32>,
+    /// The pinned GDScript-facing `sdf_depth` property.
+    #[var(get = get_sdf_depth, set = set_sdf_depth)]
+    sdf_depth: PhantomVar<i32>,
+    /// The pinned GDScript-facing `type_depth` property.
+    #[var(get = get_type_depth, set = set_type_depth)]
+    type_depth: PhantomVar<i32>,
 }
 
 #[godot_api]
@@ -1174,6 +1518,10 @@ impl IResource for VoxelFormatGD {
             base,
             format: voxel_core::storage::VoxelFormat::new(),
             _data: PhantomVar::default(),
+            color_depth: PhantomVar::default(),
+            indices_depth: PhantomVar::default(),
+            sdf_depth: PhantomVar::default(),
+            type_depth: PhantomVar::default(),
         }
     }
 }
@@ -1183,8 +1531,8 @@ impl VoxelFormatGD {
     /// Set the depth of channel `index` (0-7). `depth`: 0=Bit8, 1=Bit16,
     /// 2=Bit32, 3=Bit64. Invalid values are ignored.
     #[func]
-    fn set_channel_depth(&mut self, index: i32, depth: i32) {
-        if !(0..8).contains(&index) {
+    fn set_channel_depth(&mut self, channel_index: i32, depth: i32) {
+        if !(0..8).contains(&channel_index) {
             return;
         }
         let d = match depth {
@@ -1194,18 +1542,18 @@ impl VoxelFormatGD {
             3 => voxel_core::storage::ChannelDepth::Bit64,
             _ => return,
         };
-        self.format.depths[index as usize] = d;
+        self.format.depths[channel_index as usize] = d;
     }
 
     /// Get the depth of channel `index` as an integer (0=Bit8, 1=Bit16,
     /// 2=Bit32, 3=Bit64). Returns -1 for invalid index.
     #[func]
-    fn get_channel_depth(&self, index: i32) -> i32 {
-        if !(0..8).contains(&index) {
+    fn get_channel_depth(&self, channel_index: i32) -> i32 {
+        if !(0..8).contains(&channel_index) {
             return -1;
         }
         use voxel_core::storage::ChannelDepth;
-        match self.format.depths[index as usize] {
+        match self.format.depths[channel_index as usize] {
             ChannelDepth::Bit8 => 0,
             ChannelDepth::Bit16 => 1,
             ChannelDepth::Bit32 => 2,
@@ -1219,12 +1567,8 @@ impl VoxelFormatGD {
     /// used on a buffer that hasn't been modified yet. Matches
     /// `VoxelFormat::configure_buffer`.
     #[func]
-    fn configure_buffer(&self, buffer: Gd<RefCounted>) {
-        let Ok(mut buf) = buffer.try_cast::<crate::voxel_buffer::VoxelBufferGD>() else {
-            godot_error!("VoxelFormat.configure_buffer: buffer must be a VoxelBuffer");
-            return;
-        };
-        let mut bound = buf.bind_mut();
+    fn configure_buffer(&self, mut buffer: Gd<crate::voxel_buffer::VoxelBufferGD>) {
+        let mut bound = buffer.bind_mut();
         self.format.configure_buffer(bound.core_buffer_mut());
     }
 
@@ -1582,7 +1926,7 @@ impl IRefCounted for VoxelSaveCompletionTrackerGD {
 impl VoxelSaveCompletionTrackerGD {
     /// Mark a save operation as started (increments pending_count).
     #[func]
-    fn mark_pending(&mut self) {
+    pub(crate) fn mark_pending(&mut self) {
         self.pending_count += 1;
         self.total_tasks += 1;
         self.is_done = false;
@@ -1591,7 +1935,7 @@ impl VoxelSaveCompletionTrackerGD {
     /// Mark a save operation as complete (decrements pending_count). Sets
     /// `is_done` true when the count reaches 0.
     #[func]
-    fn mark_done(&mut self) {
+    pub(crate) fn mark_done(&mut self) {
         if self.pending_count > 0 {
             self.pending_count -= 1;
         }
@@ -1670,6 +2014,8 @@ pub struct VoxelDataBlockEnterInfoGD {
     /// Whether the block's voxels have ever been edited (canonical
     /// `are_voxels_edited`).
     voxels_edited: bool,
+    /// Copy of the block's voxels taken when the notification was built.
+    voxels: Option<Gd<crate::voxel_buffer::VoxelBufferGD>>,
 }
 
 #[godot_api]
@@ -1684,7 +2030,30 @@ impl IRefCounted for VoxelDataBlockEnterInfoGD {
             original_position: false,
             network_peer_id: 0,
             voxels_edited: false,
+            voxels: None,
         }
+    }
+}
+
+impl VoxelDataBlockEnterInfoGD {
+    /// A notification about the data block at `position`: whether its voxels
+    /// were edited, and a copy of them.
+    pub(crate) fn new(
+        position: Vector3iGd,
+        voxels_edited: bool,
+        voxels: Option<Gd<crate::voxel_buffer::VoxelBufferGD>>,
+    ) -> Gd<Self> {
+        Gd::from_init_fn(|base| Self {
+            base,
+            block_x: position.x,
+            block_y: position.y,
+            block_z: position.z,
+            lod: 0,
+            original_position: false,
+            network_peer_id: 0,
+            voxels_edited,
+            voxels,
+        })
     }
 }
 
@@ -1733,12 +2102,12 @@ impl VoxelDataBlockEnterInfoGD {
         self.voxels_edited
     }
 
-    /// Gets access to the voxels in the block. The data-block enter info is a
-    /// thin data carrier in this binding and does not retain a buffer, so this
-    /// returns null.
+    /// Gets the voxels the block held when the notification was sent, as a
+    /// copy (upstream gives read access to the live block). `null` when the
+    /// block had none yet.
     #[func]
     fn get_voxels(&self) -> Option<Gd<crate::voxel_buffer::VoxelBufferGD>> {
-        None
+        self.voxels.clone()
     }
 }
 

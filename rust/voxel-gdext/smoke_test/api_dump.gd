@@ -82,6 +82,18 @@ const CLASSES: Array[String] = [
 ]
 
 
+# Godot type of a parameter, return value or property: objects report their
+# class, typed arrays their element as `Element[]`, and `void` is `Nil`.
+
+
+func _type_name(info: Dictionary) -> String:
+	if not String(info["class_name"]).is_empty():
+		return String(info["class_name"])
+	if int(info["type"]) == TYPE_ARRAY and int(info.get("hint", 0)) == PROPERTY_HINT_ARRAY_TYPE:
+		return "%s[]" % String(info["hint_string"])
+	return type_string(int(info["type"]))
+
+
 func _init() -> void:
 	var report: Dictionary = {}
 	var missing: Array[String] = []
@@ -95,20 +107,15 @@ func _init() -> void:
 			var argument_types: Array = []
 			for argument in method["args"]:
 				arguments.append(argument["name"])
-				argument_types.append(type_string(argument["type"]))
-			# `void` comes back as NIL; object types come back as the class.
-			var return_type: String = type_string(method["return"]["type"])
-			if not String(method["return"]["class_name"]).is_empty():
-				return_type = method["return"]["class_name"]
+				argument_types.append(_type_name(argument))
 			methods[method["name"]] = {
-				"args": arguments, "arg_types": argument_types, "return": return_type
+				"args": arguments,
+				"arg_types": argument_types,
+				"return": _type_name(method["return"]),
 			}
 		var properties: Dictionary = {}
 		for prop in ClassDB.class_get_property_list(cls, true):
-			var property_type: String = type_string(prop["type"])
-			if not String(prop["class_name"]).is_empty():
-				property_type = prop["class_name"]
-			properties[prop["name"]] = property_type
+			properties[prop["name"]] = _type_name(prop)
 		var signals: Array = []
 		for sig in ClassDB.class_get_signal_list(cls, true):
 			signals.append(sig["name"])

@@ -114,7 +114,9 @@ pub struct VoxelBufferGD {
 #[godot_api]
 impl IRefCounted for VoxelBufferGD {
     fn init(base: Base<RefCounted>) -> Self {
-        let mut buffer = VoxelBuffer::with_size(Vector3i::splat(1));
+        // Empty until `create`, like upstream: a stream can then load a block
+        // into it and give it the stored size.
+        let mut buffer = VoxelBuffer::new(voxel_core::storage::Allocator::Default);
         VoxelFormat::new().configure_buffer(&mut buffer);
         Self { base, buffer }
     }
@@ -383,12 +385,8 @@ impl VoxelBufferGD {
     /// Returns the raw integer voxel at `position` from the given channel.
     /// Matches the C++ `get_voxel_v(Vector3i, channel)` overload.
     #[func]
-    fn get_voxel_v(
-        &self,
-        position: godot::builtin::Vector3i,
-        #[opt(default = 0)] channel: i32,
-    ) -> i64 {
-        self.get_voxel(position.x, position.y, position.z, channel)
+    fn get_voxel_v(&self, pos: godot::builtin::Vector3i, #[opt(default = 0)] channel: i32) -> i64 {
+        self.get_voxel(pos.x, pos.y, pos.z, channel)
     }
 
     /// Sets the raw integer voxel at `position` in the given channel.
@@ -397,10 +395,10 @@ impl VoxelBufferGD {
     fn set_voxel_v(
         &mut self,
         value: i64,
-        position: godot::builtin::Vector3i,
+        pos: godot::builtin::Vector3i,
         #[opt(default = 0)] channel: i32,
     ) {
-        self.set_voxel(value, position.x, position.y, position.z, channel);
+        self.set_voxel(value, pos.x, pos.y, pos.z, channel);
     }
 
     /// Returns the float-interpreted voxel value at the given position.
@@ -614,16 +612,12 @@ impl VoxelBufferGD {
     /// share the same size and the channel must use the same depth on both
     /// ends. Matches the C++ `copy_channel_from(other, channel)` overload.
     #[func]
-    fn copy_channel_from(&mut self, other: Gd<RefCounted>, channel: i32) {
+    fn copy_channel_from(&mut self, other: Gd<Self>, channel: i32) {
         let Ok(channel) = validate_channel(channel) else {
             godot_error!("VoxelBuffer.copy_channel_from: invalid channel");
             return;
         };
-        let Ok(other_gd) = other.try_cast::<VoxelBufferGD>() else {
-            godot_error!("VoxelBuffer.copy_channel_from: argument must be a VoxelBuffer");
-            return;
-        };
-        let bound = other_gd.bind();
+        let bound = other.bind();
         if bound.buffer.size() != self.buffer.size() {
             godot_error!("VoxelBuffer.copy_channel_from: buffer sizes must match");
             return;
@@ -640,7 +634,7 @@ impl VoxelBufferGD {
     #[func]
     fn copy_channel_from_area(
         &mut self,
-        other: Gd<RefCounted>,
+        other: Gd<Self>,
         src_min: godot::builtin::Vector3i,
         src_max: godot::builtin::Vector3i,
         dst_min: godot::builtin::Vector3i,
@@ -650,11 +644,7 @@ impl VoxelBufferGD {
             godot_error!("VoxelBuffer.copy_channel_from_area: invalid channel");
             return;
         };
-        let Ok(other_gd) = other.try_cast::<VoxelBufferGD>() else {
-            godot_error!("VoxelBuffer.copy_channel_from_area: argument must be a VoxelBuffer");
-            return;
-        };
-        let bound = other_gd.bind();
+        let bound = other.bind();
         if bound.buffer.channel_depth(channel) != self.buffer.channel_depth(channel) {
             godot_error!("VoxelBuffer.copy_channel_from_area: channel depths must match");
             return;
@@ -673,15 +663,12 @@ impl VoxelBufferGD {
     #[func]
     fn downscale_to(
         &self,
-        dst: Gd<RefCounted>,
+        dst: Gd<Self>,
         src_min: godot::builtin::Vector3i,
         src_max: godot::builtin::Vector3i,
         dst_min: godot::builtin::Vector3i,
     ) {
-        let Ok(mut dst_gd) = dst.try_cast::<VoxelBufferGD>() else {
-            godot_error!("VoxelBuffer.downscale_to: argument must be a VoxelBuffer");
-            return;
-        };
+        let mut dst_gd = dst;
         let mut bound = dst_gd.bind_mut();
         self.buffer.downscale_to(
             &mut bound.buffer,
@@ -694,15 +681,15 @@ impl VoxelBufferGD {
     /// Returns the raw bytes of a channel (decompressed) as a `PackedByteArray`.
     /// Matches the C++ `get_channel_as_byte_array(channel)` overload.
     #[func]
-    fn get_channel_as_byte_array(&mut self, channel: i32) -> PackedByteArray {
-        let Ok(channel) = validate_channel(channel) else {
-            godot_error!("VoxelBuffer.get_channel_as_byte_array: invalid channel");
+    fn get_channel_as_byte_array(&mut self, channel_index: i32) -> PackedByteArray {
+        let Ok(channel_index) = validate_channel(channel_index) else {
+            godot_error!("VoxelBuffer.get_channel_as_byte_array: invalid channel_index");
             return PackedByteArray::new();
         };
-        // Materialize the channel first so uniform channels return their full
+        // Materialize the channel_index first so uniform channels return their full
         // volume of bytes rather than an empty compressed view.
-        self.buffer.decompress_channel(channel);
-        let bytes: &[u8] = self.buffer.channel_bytes(channel);
+        self.buffer.decompress_channel(channel_index);
+        let bytes: &[u8] = self.buffer.channel_bytes(channel_index);
         PackedByteArray::from(bytes)
     }
 
@@ -787,9 +774,9 @@ impl VoxelBufferGD {
     }
 
     #[func]
-    fn get_voxel_metadata(&self, position: godot::builtin::Vector3i) -> Variant {
+    fn get_voxel_metadata(&self, pos: godot::builtin::Vector3i) -> Variant {
         self.buffer
-            .get_voxel_metadata(Vector3i::new(position.x, position.y, position.z))
+            .get_voxel_metadata(Vector3i::new(pos.x, pos.y, pos.z))
             .map(crate::variant_codec::decode_variant)
             .unwrap_or(None)
             .unwrap_or_else(Variant::nil)
@@ -819,7 +806,7 @@ impl VoxelBufferGD {
             .clear_voxel_metadata_in_area(&Box3i::from_min_max(min, max + Vector3i::splat(1)));
     }
 
-    /// Adopt the values of `src_buffer` within `src_min_pos..src_max_pos`
+    /// Adopt the values of `src` within `src_min_pos..src_max_pos`
     /// (inclusive), moved so `src_min_pos` lands on `dst_min_pos`.
     #[func]
     fn copy_voxel_metadata_in_area(
@@ -835,9 +822,9 @@ impl VoxelBufferGD {
         );
         Vector3i::sort_min_max(&mut min, &mut max);
         let dst_origin = Vector3i::new(dst_min_pos.x, dst_min_pos.y, dst_min_pos.z) - min;
-        let src = src_buffer.bind().core_buffer().copy_to_owned();
+        let src_buffer = src_buffer.bind().core_buffer().copy_to_owned();
         self.buffer.copy_voxel_metadata_in_area(
-            &src,
+            &src_buffer,
             Box3i::from_min_max(min, max + Vector3i::splat(1)),
             dst_origin,
         );
@@ -1009,40 +996,28 @@ impl VoxelBufferGD {
 
     /// Set-difference: this = min(this, other) (SDF convention).
     #[func]
-    fn op_difference(&mut self, other: Gd<RefCounted>, channel: i32, _other_channel: i32) {
-        let Ok(other_buf) = other.try_cast::<Self>() else {
-            godot_error!("VoxelBuffer.op_difference: other must be a VoxelBuffer");
-            return;
-        };
-        let bound = other_buf.bind();
+    fn op_difference(&mut self, other: Gd<Self>, channel: i32, _other_channel: i32) {
+        let bound = other.bind();
         self.buffer.op_min_buffer_f(&bound.buffer, channel as usize);
     }
 
     /// Set-intersection: this = max(this, other) (SDF convention).
     #[func]
-    fn op_intersection(&mut self, other: Gd<RefCounted>, channel: i32, _other_channel: i32) {
-        let Ok(other_buf) = other.try_cast::<Self>() else {
-            godot_error!("VoxelBuffer.op_intersection: other must be a VoxelBuffer");
-            return;
-        };
-        let bound = other_buf.bind();
+    fn op_intersection(&mut self, other: Gd<Self>, channel: i32, _other_channel: i32) {
+        let bound = other.bind();
         self.buffer.op_max_buffer_f(&bound.buffer, channel as usize);
     }
 
     /// Set-union: this = min(this, other) (SDF union = min).
     #[func]
-    fn op_union(&mut self, other: Gd<RefCounted>, channel: i32, _other_channel: i32) {
-        let Ok(other_buf) = other.try_cast::<Self>() else {
-            godot_error!("VoxelBuffer.op_union: other must be a VoxelBuffer");
-            return;
-        };
-        let bound = other_buf.bind();
+    fn op_union(&mut self, other: Gd<Self>, channel: i32, _other_channel: i32) {
+        let bound = other.bind();
         self.buffer.op_min_buffer_f(&bound.buffer, channel as usize);
     }
 
     /// `this = this + other`, voxel by voxel, reading both as floats.
     #[func]
-    fn op_add_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+    fn op_add_buffer_f(&mut self, other: Gd<Self>, channel: i32) {
         self.buffer_op(other, channel, |buffer, other, channel| {
             buffer.op_add_buffer_f(other, channel)
         });
@@ -1050,7 +1025,7 @@ impl VoxelBufferGD {
 
     /// `this = this - other`, voxel by voxel, reading both as floats.
     #[func]
-    fn op_sub_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+    fn op_sub_buffer_f(&mut self, other: Gd<Self>, channel: i32) {
         self.buffer_op(other, channel, |buffer, other, channel| {
             buffer.op_sub_buffer_f(other, channel)
         });
@@ -1058,7 +1033,7 @@ impl VoxelBufferGD {
 
     /// `this = this * other`, voxel by voxel, reading both as floats.
     #[func]
-    fn op_mul_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+    fn op_mul_buffer_f(&mut self, other: Gd<Self>, channel: i32) {
         self.buffer_op(other, channel, |buffer, other, channel| {
             buffer.op_mul_buffer_f(other, channel)
         });
@@ -1066,7 +1041,7 @@ impl VoxelBufferGD {
 
     /// Element-wise minimum with `other`, reading both as floats.
     #[func]
-    fn op_min_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+    fn op_min_buffer_f(&mut self, other: Gd<Self>, channel: i32) {
         self.buffer_op(other, channel, |buffer, other, channel| {
             buffer.op_min_buffer_f(other, channel)
         });
@@ -1074,7 +1049,7 @@ impl VoxelBufferGD {
 
     /// Element-wise maximum with `other`, reading both as floats.
     #[func]
-    fn op_max_buffer_f(&mut self, other: Gd<RefCounted>, channel: i32) {
+    fn op_max_buffer_f(&mut self, other: Gd<Self>, channel: i32) {
         self.buffer_op(other, channel, |buffer, other, channel| {
             buffer.op_max_buffer_f(other, channel)
         });
@@ -1082,16 +1057,16 @@ impl VoxelBufferGD {
 
     /// Multiplies every voxel of `channel` by `value`, read as a float.
     #[func]
-    fn op_mul_value_f(&mut self, value: f32, channel: i32) {
+    fn op_mul_value_f(&mut self, other: f32, channel: i32) {
         let Ok(channel) = validate_channel(channel) else {
             godot_error!("VoxelBuffer.op_mul_value_f: invalid channel");
             return;
         };
-        if !value.is_finite() {
-            godot_error!("VoxelBuffer.op_mul_value_f: value must be finite");
+        if !other.is_finite() {
+            godot_error!("VoxelBuffer.op_mul_value_f: other must be finite");
             return;
         }
-        self.buffer.op_mul_value_f(value, channel);
+        self.buffer.op_mul_value_f(other, channel);
     }
 
     /// For every voxel, writes `value_if_less` into `dst_channel` when the
@@ -1101,7 +1076,7 @@ impl VoxelBufferGD {
     #[allow(clippy::too_many_arguments)]
     fn op_select_less_src_f_dst_i_values(
         &mut self,
-        src: Gd<RefCounted>,
+        src: Gd<Self>,
         src_channel: i32,
         threshold: f32,
         value_if_less: i64,
@@ -1122,13 +1097,7 @@ impl VoxelBufferGD {
             godot_error!("VoxelBuffer.op_select_less_src_f_dst_i_values: threshold must be finite");
             return;
         }
-        let Ok(src_buffer) = src.try_cast::<Self>() else {
-            godot_error!(
-                "VoxelBuffer.op_select_less_src_f_dst_i_values: src must be a VoxelBuffer"
-            );
-            return;
-        };
-        let bound = src_buffer.bind();
+        let bound = src.bind();
         self.buffer.op_select_less_src_f_dst_i_values(
             &bound.buffer,
             src_channel,
@@ -1141,12 +1110,8 @@ impl VoxelBufferGD {
 
     /// Paste another buffer's channels into this one at an offset.
     #[func]
-    fn paste(&mut self, other: Gd<RefCounted>, min: godot::builtin::Vector3i, channel_mask: i64) {
-        let Ok(other_buf) = other.try_cast::<Self>() else {
-            godot_error!("VoxelBuffer.paste: other must be a VoxelBuffer");
-            return;
-        };
-        let bound = other_buf.bind();
+    fn paste(&mut self, other: Gd<Self>, min: godot::builtin::Vector3i, channel_mask: i64) {
+        let bound = other.bind();
         self.buffer.paste(
             &bound.buffer,
             Vector3i::zero(),
@@ -1253,6 +1218,28 @@ impl INode3D for VoxelInstancerGD {
 
 #[godot_api]
 impl VoxelInstancerGD {
+    /// Levels of detail the instancer supports.
+    #[constant]
+    const MAX_LOD: i64 = 8;
+
+    /// Up is towards the positive Y axis.
+    #[constant]
+    const UP_MODE_POSITIVE_Y: i64 = 0;
+    /// Up is opposite from the direction of the terrain's origin, for
+    /// planet-shaped terrain.
+    #[constant]
+    const UP_MODE_SPHERE: i64 = 1;
+
+    /// Debug draw flag: draw every block.
+    #[constant]
+    const DEBUG_DRAW_ALL_BLOCKS: i64 = 0;
+    /// Debug draw flag: draw only edited blocks.
+    #[constant]
+    const DEBUG_DRAW_EDITED_BLOCKS: i64 = 1;
+    /// Number of debug draw flags.
+    #[constant]
+    const DEBUG_DRAW_FLAGS_COUNT: i64 = 2;
+
     /// Add a scatter item (returns item index).
     #[func]
     fn add_item(&mut self, name: GString, density: f64, min_scale: f64, max_scale: f64) -> i32 {
@@ -1307,7 +1294,7 @@ impl VoxelInstancerGD {
     /// Extracts surface points where solid meets air, runs the scatter
     /// generator for each library item, returns total instance count.
     #[func]
-    fn scatter_from_buffer(&mut self, buffer: Gd<RefCounted>) -> i32 {
+    fn scatter_from_buffer(&mut self, buffer: Gd<VoxelBufferGD>) -> i32 {
         if self.library.is_empty() {
             return 0;
         }
@@ -1477,7 +1464,7 @@ impl VoxelBufferGD {
     /// a `VoxelBuffer` of the same size and channel depth.
     fn buffer_op(
         &mut self,
-        other: Gd<RefCounted>,
+        other: Gd<Self>,
         channel: i32,
         operation: impl FnOnce(&mut VoxelBuffer, &VoxelBuffer, usize),
     ) {
@@ -1485,11 +1472,7 @@ impl VoxelBufferGD {
             godot_error!("VoxelBuffer: invalid channel");
             return;
         };
-        let Ok(other_buffer) = other.try_cast::<Self>() else {
-            godot_error!("VoxelBuffer: other must be a VoxelBuffer");
-            return;
-        };
-        let bound = other_buffer.bind();
+        let bound = other.bind();
         if self.buffer.size() != bound.buffer.size() {
             godot_error!("VoxelBuffer: both buffers must have the same size");
             return;
@@ -1766,6 +1749,21 @@ impl VoxelNodeGD {
         None
     }
 
+    /// The abstract node holds no voxels, so it has no tool: `null`. Use
+    /// `VoxelTerrain.get_voxel_tool` or `VoxelLodTerrain.get_voxel_tool`.
+    #[func]
+    fn get_voxel_tool(&self) -> Option<Gd<crate::voxel_tool::VoxelToolGD>> {
+        None
+    }
+
+    /// The abstract node holds no voxels, so nothing needs saving and the
+    /// tracker is complete. Use `VoxelTerrain.save_modified_blocks` or
+    /// `VoxelLodTerrain.save_modified_blocks`.
+    #[func]
+    fn save_modified_blocks(&mut self) -> Gd<crate::resources::VoxelSaveCompletionTrackerGD> {
+        Gd::from_init_fn(crate::resources::VoxelSaveCompletionTrackerGD::init)
+    }
+
     // -----------------------------------------------------------------
     // Pinned VoxelNode properties
     // (upstream 5828cbeb: VoxelNode.xml).
@@ -1886,6 +1884,14 @@ impl IResource for VoxelGeneratorGraphGD {
 
 #[godot_api]
 impl VoxelGeneratorGraphGD {
+    /// Texture modes: how texture data is written into the indices channel.
+    #[constant]
+    const TEXTURE_MODE_MIXEL4: i64 = 0;
+    /// Four packed 4-bit indices per voxel, with weights in the weights
+    /// channel.
+    #[constant]
+    const TEXTURE_MODE_SINGLE: i64 = 1;
+
     #[func]
     fn get_graph_json(&self) -> GString {
         self.graph_json.clone()

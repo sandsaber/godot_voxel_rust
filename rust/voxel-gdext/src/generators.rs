@@ -344,8 +344,8 @@ pub struct VoxelGeneratorNoise {
     height_range_value: f32,
     /// Canonical `channel` (VoxelBuffer channel id 0..=7).
     channel_value: i32,
-    /// Canonical `noise` resource (typically a `ZN_FastNoiseLite`).
-    noise_resource: Option<Gd<Resource>>,
+    /// Canonical `noise` resource (backing field).
+    noise_resource: Option<Gd<crate::resources3::FastNoiseLiteGD>>,
     #[var(get = get_frequency, set = set_frequency)]
     frequency: PhantomVar<f32>,
     #[var(get = get_height_start, set = set_height_start)]
@@ -355,7 +355,7 @@ pub struct VoxelGeneratorNoise {
     #[var(get = get_channel, set = set_channel)]
     channel: PhantomVar<i32>,
     #[var(get = get_noise, set = set_noise)]
-    noise: PhantomVar<Option<Gd<Resource>>>,
+    noise: PhantomVar<Option<Gd<crate::resources3::FastNoiseLiteGD>>>,
 }
 
 #[godot_api]
@@ -390,19 +390,26 @@ impl VoxelGeneratorNoise {
             );
             return Arc::new(Noise::default());
         }
-        // Use NoiseConfig.build() to avoid direct fastnoise_lite dependency.
-        let config = NoiseConfig {
-            seed: Some(self.seed as i32),
-            frequency: Some(self.frequency_value),
-            ..NoiseConfig::default()
+        // The assigned noise resource provides the sampler, with all of its
+        // settings. Without one, the legacy `seed` and `frequency` properties
+        // configure a default sampler.
+        let noise = match self.noise_resource.as_ref() {
+            Some(resource) => resource.bind().build_sampler(),
+            None => NoiseConfig {
+                seed: Some(self.seed as i32),
+                frequency: Some(self.frequency_value),
+                ..NoiseConfig::default()
+            }
+            .build(),
         };
-        let noise = Noise {
-            noise: config.build(),
+        let channel =
+            channel_id_from_index(self.channel_value.max(0) as usize).unwrap_or(ChannelId::Sdf);
+        Arc::new(Noise {
+            channel,
+            noise,
             height_start: self.height_start_value,
             height_range: self.height_range_value,
-            ..Noise::default()
-        };
-        Arc::new(noise)
+        })
     }
 
     /// Noise frequency (higher = more detail; strictly positive finite).
@@ -465,14 +472,15 @@ impl VoxelGeneratorNoise {
         self.channel_value = value;
     }
 
-    /// Canonical `noise` resource (typically a `ZN_FastNoiseLite`).
+    /// The noise sampled to build the terrain slab (a `ZN_FastNoiseLite`).
+    /// When assigned, it replaces the `seed` and `frequency` properties.
     #[func]
-    fn get_noise(&self) -> Option<Gd<Resource>> {
+    fn get_noise(&self) -> Option<Gd<crate::resources3::FastNoiseLiteGD>> {
         self.noise_resource.clone()
     }
 
     #[func]
-    fn set_noise(&mut self, value: Option<Gd<Resource>>) {
+    fn set_noise(&mut self, value: Option<Gd<crate::resources3::FastNoiseLiteGD>>) {
         self.noise_resource = value;
     }
 }

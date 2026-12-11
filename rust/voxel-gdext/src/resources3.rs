@@ -4,6 +4,8 @@
 //! see `../api/port_status.json` for the audited compatibility status.
 
 use godot::prelude::*;
+use std::sync::{Arc, Mutex};
+use voxel_core::fastnoise_lite::FastNoiseLite as NoiseSampler;
 
 /// Maximum number of baked curve samples accepted from one script call.
 /// Matches the general GDExt script-item allocation budget.
@@ -177,6 +179,14 @@ pub struct FastNoiseLiteGD {
     /// `1/frequency`). Updating `period` updates `frequency` and vice versa.
     #[var(get = get_period, set = set_period)]
     period: PhantomVar<f32>,
+    /// Gradient moving sampled positions (backing field of `warp_noise`).
+    warp_noise_resource: Option<Gd<FastNoiseLiteGradientGD>>,
+    /// The sampler built from the properties, with the settings it was built
+    /// for. Rebuilt only when a setting changed since the last sample.
+    sampler_cache: Mutex<Option<(SamplerSettings, Arc<NoiseSampler>)>>,
+    /// The pinned GDScript-facing `warp_noise` property.
+    #[var(get = get_warp_noise, set = set_warp_noise)]
+    warp_noise: PhantomVar<Option<Gd<FastNoiseLiteGradientGD>>>,
 }
 #[godot_api]
 impl IResource for FastNoiseLiteGD {
@@ -204,6 +214,9 @@ impl IResource for FastNoiseLiteGD {
             cellular_return_type_value: 1,
             rotation_type_3d_value: 0,
             period_value: period,
+            warp_noise_resource: None,
+            sampler_cache: Mutex::new(None),
+            warp_noise: PhantomVar::default(),
             seed: PhantomVar::default(),
             frequency: PhantomVar::default(),
             noise_type: PhantomVar::default(),
@@ -223,10 +236,35 @@ impl IResource for FastNoiseLiteGD {
 }
 
 impl FastNoiseLiteGD {
-    /// Build a fresh fastnoise-lite sampler configured from this resource's
-    /// pinned properties. Used by `sample_*`/`get_noise_*` so the noise actually
-    /// reflects the configured fractal/cellular/rotation settings.
-    fn build_sampler(&self) -> voxel_core::fastnoise_lite::FastNoiseLite {
+    fn sampler_settings(&self) -> SamplerSettings {
+        [
+            i64::from(self.seed_value),
+            setting(self.frequency_value),
+            i64::from(self.noise_type_value),
+            i64::from(self.fractal_type_value),
+            i64::from(self.fractal_octaves_value),
+            setting(self.fractal_lacunarity_value),
+            setting(self.fractal_gain_value),
+            setting(self.fractal_weighted_strength_value),
+            setting(self.fractal_ping_pong_strength_value),
+            i64::from(self.cellular_distance_function_value),
+            setting(self.cellular_jitter_value),
+            i64::from(self.cellular_return_type_value),
+            i64::from(self.rotation_type_3d_value),
+        ]
+    }
+
+    /// The sampler configured from this resource's properties, rebuilt only
+    /// when a setting changed since the last sample.
+    fn sampler(&self) -> Arc<NoiseSampler> {
+        cached_sampler(&self.sampler_cache, self.sampler_settings(), || {
+            self.build_sampler()
+        })
+    }
+
+    /// Build a fastnoise-lite sampler configured from this resource's
+    /// properties. Generators given this resource sample with it.
+    pub(crate) fn build_sampler(&self) -> voxel_core::fastnoise_lite::FastNoiseLite {
         use voxel_core::fastnoise_lite::{
             CellularDistanceFunction, CellularReturnType, FastNoiseLite, FractalType, NoiseType,
             RotationType3D,
@@ -280,9 +318,102 @@ impl FastNoiseLiteGD {
 
 #[godot_api]
 impl FastNoiseLiteGD {
+    /// Noise types of [ZN_FastNoiseLite](https://github.com/Auburn/FastNoiseLite).
+    #[constant]
+    const TYPE_OPEN_SIMPLEX_2: i64 = 0;
+    /// OpenSimplex2 with a wider, smoother result.
+    #[constant]
+    const TYPE_OPEN_SIMPLEX_2S: i64 = 1;
+    /// Cell (Worley) noise.
+    #[constant]
+    const TYPE_CELLULAR: i64 = 2;
+    /// Perlin noise.
+    #[constant]
+    const TYPE_PERLIN: i64 = 3;
+    /// Value noise with cubic interpolation.
+    #[constant]
+    const TYPE_VALUE_CUBIC: i64 = 4;
+    /// Value noise.
+    #[constant]
+    const TYPE_VALUE: i64 = 5;
+
+    /// Fractal types.
+    #[constant]
+    const FRACTAL_NONE: i64 = 0;
+    /// Fractional Brownian motion.
+    #[constant]
+    const FRACTAL_FBM: i64 = 1;
+    /// Ridged fractal.
+    #[constant]
+    const FRACTAL_RIDGED: i64 = 2;
+    /// Ping-pong fractal.
+    #[constant]
+    const FRACTAL_PING_PONG: i64 = 3;
+
+    /// How 3D noise is rotated to reduce axis-aligned artifacts.
+    #[constant]
+    const ROTATION_3D_NONE: i64 = 0;
+    /// For noise mostly seen from above (terrain).
+    #[constant]
+    const ROTATION_3D_IMPROVE_XY_PLANES: i64 = 1;
+    /// For noise mostly seen from the side.
+    #[constant]
+    const ROTATION_3D_IMPROVE_XZ_PLANES: i64 = 2;
+
+    /// Distance functions of cellular noise.
+    #[constant]
+    const CELLULAR_DISTANCE_EUCLIDEAN: i64 = 0;
+    /// Squared Euclidean distance.
+    #[constant]
+    const CELLULAR_DISTANCE_EUCLIDEAN_SQ: i64 = 1;
+    /// Manhattan distance.
+    #[constant]
+    const CELLULAR_DISTANCE_MANHATTAN: i64 = 2;
+    /// Blend of Euclidean and Manhattan distance.
+    #[constant]
+    const CELLULAR_DISTANCE_HYBRID: i64 = 3;
+
+    /// What cellular noise returns.
+    #[constant]
+    const CELLULAR_RETURN_CELL_VALUE: i64 = 0;
+    /// Distance to the nearest cell.
+    #[constant]
+    const CELLULAR_RETURN_DISTANCE: i64 = 1;
+    /// Distance to the second nearest cell.
+    #[constant]
+    const CELLULAR_RETURN_DISTANCE_2: i64 = 2;
+    /// First distance plus the second.
+    #[constant]
+    const CELLULAR_RETURN_DISTANCE_2_ADD: i64 = 3;
+    /// First distance minus the second.
+    #[constant]
+    const CELLULAR_RETURN_DISTANCE_2_SUB: i64 = 4;
+    /// First distance times the second.
+    #[constant]
+    const CELLULAR_RETURN_DISTANCE_2_MUL: i64 = 5;
+    /// First distance divided by the second.
+    #[constant]
+    const CELLULAR_RETURN_DISTANCE_2_DIV: i64 = 6;
+
     /// Sample the raw 3D noise at world point `(x,y,z)`, configured from this
     /// resource's seed/frequency/noise_type. Returns a value in roughly
     /// `[-1, 1]`. The result is deterministic for a fixed configuration.
+    #[func]
+    fn sample_2d(&self, x: f32, y: f32) -> f32 {
+        if validate_positive_finite_float(self.frequency_value).is_err()
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            godot_error!("ZN_FastNoiseLite.sample_2d: frequency must be positive and all coordinates must be finite");
+            return 0.0;
+        }
+        if let Some(warp) = self.warp_noise_resource.as_ref() {
+            let offset = warp.bind().warp_2d(Vector2::new(x, y));
+            return self.sampler().get_noise_2d(x + offset.x, y + offset.y);
+        }
+        self.sampler().get_noise_2d(x, y)
+    }
+
     #[func]
     fn sample_3d(&self, x: f32, y: f32, z: f32) -> f32 {
         if validate_positive_finite_float(self.frequency_value).is_err()
@@ -291,7 +422,13 @@ impl FastNoiseLiteGD {
             godot_error!("ZN_FastNoiseLite.sample_3d: frequency must be positive and all coordinates must be finite");
             return 0.0;
         }
-        self.build_sampler().get_noise_3d(x, y, z)
+        if let Some(warp) = self.warp_noise_resource.as_ref() {
+            let offset = warp.bind().warp_3d(Vector3::new(x, y, z));
+            return self
+                .sampler()
+                .get_noise_3d(x + offset.x, y + offset.y, z + offset.z);
+        }
+        self.sampler().get_noise_3d(x, y, z)
     }
 
     /// Frequency (higher = more detail; strictly positive finite). Updating
@@ -324,18 +461,14 @@ impl FastNoiseLiteGD {
 
     /// Get the raw 3D noise value at `position`.
     #[func]
-    fn get_noise_3dv(&self, position: Vector2) -> f32 {
-        // Upstream signature is `get_noise_3dv(Vector3)`. gdext's `Vector2`
-        // here is the 2-component overload commonly used by the 2D heightmap
-        // path; the 3-component overload delegates to `get_noise_3d`.
-        self.sample_3d(position.x, 0.0, position.y)
+    fn get_noise_3dv(&self, position: Vector3) -> f32 {
+        self.sample_3d(position.x, position.y, position.z)
     }
 
-    /// Get the raw 2D noise value at `(x,y)`. Samples the configured sampler at
-    /// `(x, 0, y)` so 2D queries use the same configuration as 3D queries.
+    /// Get the raw 2D noise value at `(x,y)`.
     #[func]
     fn get_noise_2d(&self, x: f32, y: f32) -> f32 {
-        self.sample_3d(x, 0.0, y)
+        self.sample_2d(x, y)
     }
 
     /// Get the raw 2D noise value at `position`.
@@ -517,6 +650,210 @@ impl FastNoiseLiteGD {
         }
         self.period_value = value;
         self.frequency_value = 1.0 / value;
+    }
+
+    /// Gradient noise moving sampled positions. Upstream only applies it from
+    /// graph noise nodes; here every `get_noise_*` samples the moved position.
+    #[func]
+    fn get_warp_noise(&self) -> Option<Gd<FastNoiseLiteGradientGD>> {
+        self.warp_noise_resource.clone()
+    }
+
+    #[func]
+    fn set_warp_noise(&mut self, warp_noise: Option<Gd<FastNoiseLiteGradientGD>>) {
+        self.warp_noise_resource = warp_noise;
+    }
+}
+
+/// Everything a sampler is built from, to tell when a cached one is stale.
+/// Floats are stored as their bit patterns; unused slots hold zero.
+type SamplerSettings = [i64; 13];
+
+fn setting(value: f32) -> i64 {
+    i64::from(value.to_bits())
+}
+
+/// The sampler built from `settings`, when `cache` holds it for these settings.
+fn cached_sampler(
+    cache: &Mutex<Option<(SamplerSettings, Arc<NoiseSampler>)>>,
+    settings: SamplerSettings,
+    build: impl FnOnce() -> NoiseSampler,
+) -> Arc<NoiseSampler> {
+    let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached_settings, sampler)) = cache.as_ref() {
+        if *cached_settings == settings {
+            return Arc::clone(sampler);
+        }
+    }
+    let sampler = Arc::new(build());
+    *cache = Some((settings, Arc::clone(&sampler)));
+    sampler
+}
+
+// ---------------------------------------------------------------------------
+// FastNoiseLiteGradientGD — ZN_FastNoiseLiteGradient
+// ---------------------------------------------------------------------------
+
+/// Coherent and fractal noise gradients, used to perturb positions before
+/// they are sampled with a `ZN_FastNoiseLite`. Matches upstream
+/// `ZN_FastNoiseLiteGradient`: a thin wrapper over FastNoiseLite's domain warp.
+#[derive(GodotClass)]
+#[class(base = Resource, tool, rename = ZN_FastNoiseLiteGradient)]
+pub struct FastNoiseLiteGradientGD {
+    base: Base<Resource>,
+    /// Maximum distance a position is moved.
+    #[var]
+    amplitude: f32,
+    #[var]
+    fractal_gain: f32,
+    #[var]
+    fractal_lacunarity: f32,
+    #[var]
+    fractal_octaves: i32,
+    /// One of the `FRACTAL_*` constants.
+    #[var]
+    fractal_type: i32,
+    /// One of the `TYPE_*` constants.
+    #[var]
+    noise_type: i32,
+    /// Size in voxels of one noise unit (`1/frequency`). Upstream default 64.
+    #[var]
+    period: f32,
+    /// One of the `ROTATION_3D_*` constants.
+    #[var]
+    rotation_type_3d: i32,
+    #[var]
+    seed: i32,
+    /// The sampler built from the properties, with the settings it was built
+    /// for. Rebuilt only when a setting changed since the last warp.
+    sampler_cache: Mutex<Option<(SamplerSettings, Arc<NoiseSampler>)>>,
+}
+
+#[godot_api]
+impl IResource for FastNoiseLiteGradientGD {
+    fn init(base: Base<Resource>) -> Self {
+        Self {
+            base,
+            amplitude: 30.0,
+            fractal_gain: 0.5,
+            fractal_lacunarity: 2.0,
+            fractal_octaves: 3,
+            fractal_type: Self::FRACTAL_NONE as i32,
+            noise_type: Self::TYPE_VALUE as i32,
+            period: 64.0,
+            rotation_type_3d: Self::ROTATION_3D_NONE as i32,
+            seed: 0,
+            sampler_cache: Mutex::new(None),
+        }
+    }
+}
+
+#[godot_api]
+impl FastNoiseLiteGradientGD {
+    /// OpenSimplex2 gradient.
+    #[constant]
+    const TYPE_OPEN_SIMPLEX_2: i64 = 0;
+    /// OpenSimplex2 with a wider, smoother gradient.
+    #[constant]
+    const TYPE_OPEN_SIMPLEX_2_REDUCED: i64 = 1;
+    /// Value gradient.
+    #[constant]
+    const TYPE_VALUE: i64 = 2;
+
+    /// A single gradient.
+    #[constant]
+    const FRACTAL_NONE: i64 = 0;
+    /// Each octave warps the position the previous ones moved to.
+    #[constant]
+    const FRACTAL_DOMAIN_WARP_PROGRESSIVE: i64 = 1;
+    /// Each octave warps the original position.
+    #[constant]
+    const FRACTAL_DOMAIN_WARP_INDEPENDENT: i64 = 2;
+
+    /// No rotation.
+    #[constant]
+    const ROTATION_3D_NONE: i64 = 0;
+    /// For noise mostly seen from above (terrain).
+    #[constant]
+    const ROTATION_3D_IMPROVE_XY_PLANES: i64 = 1;
+    /// For noise mostly seen from the side.
+    #[constant]
+    const ROTATION_3D_IMPROVE_XZ_PLANES: i64 = 2;
+
+    /// How far to move `position` before sampling 2D noise there.
+    #[func]
+    fn warp_2d(&self, position: Vector2) -> Vector2 {
+        if !position.x.is_finite() || !position.y.is_finite() {
+            godot_error!("ZN_FastNoiseLiteGradient.warp_2d: position must be finite");
+            return Vector2::ZERO;
+        }
+        let (x, y) = self.sampler().domain_warp_2d(position.x, position.y);
+        Vector2::new(x, y)
+    }
+
+    /// How far to move `position` before sampling 3D noise there.
+    #[func]
+    fn warp_3d(&self, position: Vector3) -> Vector3 {
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+            godot_error!("ZN_FastNoiseLiteGradient.warp_3d: position must be finite");
+            return Vector3::ZERO;
+        }
+        let (x, y, z) = self
+            .sampler()
+            .domain_warp_3d(position.x, position.y, position.z);
+        Vector3::new(x, y, z)
+    }
+}
+
+impl FastNoiseLiteGradientGD {
+    fn sampler_settings(&self) -> SamplerSettings {
+        [
+            i64::from(self.seed),
+            setting(self.period),
+            i64::from(self.noise_type),
+            i64::from(self.fractal_type),
+            i64::from(self.fractal_octaves),
+            setting(self.fractal_lacunarity),
+            setting(self.fractal_gain),
+            setting(self.amplitude),
+            i64::from(self.rotation_type_3d),
+            0,
+            0,
+            0,
+            0,
+        ]
+    }
+
+    /// The domain warp sampler configured from the properties.
+    fn sampler(&self) -> Arc<NoiseSampler> {
+        use voxel_core::fastnoise_lite::{
+            DomainWarpType, FastNoiseLite, FractalType, RotationType3D,
+        };
+        cached_sampler(&self.sampler_cache, self.sampler_settings(), || {
+            let mut noise = FastNoiseLite::new();
+            noise.set_domain_warp_type(Some(match self.noise_type {
+                1 => DomainWarpType::OpenSimplex2Reduced,
+                2 => DomainWarpType::BasicGrid,
+                _ => DomainWarpType::OpenSimplex2,
+            }));
+            noise.set_seed(Some(self.seed));
+            noise.set_frequency(Some(1.0 / self.period.max(0.0001)));
+            noise.set_domain_warp_amp(Some(self.amplitude));
+            noise.set_fractal_type(Some(match self.fractal_type {
+                1 => FractalType::DomainWarpProgressive,
+                2 => FractalType::DomainWarpIndependent,
+                _ => FractalType::None,
+            }));
+            noise.set_fractal_octaves(Some(self.fractal_octaves.max(1)));
+            noise.set_fractal_lacunarity(Some(self.fractal_lacunarity));
+            noise.set_fractal_gain(Some(self.fractal_gain));
+            noise.set_rotation_type_3d(Some(match self.rotation_type_3d {
+                1 => RotationType3D::ImproveXYPlanes,
+                2 => RotationType3D::ImproveXZPlanes,
+                _ => RotationType3D::None,
+            }));
+            noise
+        })
     }
 }
 
@@ -770,18 +1107,111 @@ impl FastNoise2GD {
 
 #[godot_api]
 impl FastNoise2GD {
-    // Pinned `SIMDLevel` enum constants (see upstream FastNoise2.xml).
+    /// Noise types. The binding samples with `fastnoise-lite`, so
+    /// [constant TYPE_ENCODED_NODE_TREE] and [constant TYPE_CELLULAR_VALUE]
+    /// fall back to [constant TYPE_OPEN_SIMPLEX_2].
+    #[constant]
+    const TYPE_OPEN_SIMPLEX_2: i64 = 0;
+    /// Simplex noise.
+    #[constant]
+    const TYPE_SIMPLEX: i64 = 1;
+    /// Perlin noise.
+    #[constant]
+    const TYPE_PERLIN: i64 = 2;
+    /// Value noise.
+    #[constant]
+    const TYPE_VALUE: i64 = 3;
+    /// Cellular noise.
+    #[constant]
+    const TYPE_CELLULAR: i64 = 4;
+    /// Noise described by [member encoded_node_tree] (not sampled here).
+    #[constant]
+    const TYPE_ENCODED_NODE_TREE: i64 = 5;
+    /// Cellular noise returning the cell value (not sampled here).
+    #[constant]
+    const TYPE_CELLULAR_VALUE: i64 = 6;
+
+    /// Fractal types.
+    #[constant]
+    const FRACTAL_NONE: i64 = 0;
+    /// Fractional Brownian motion.
+    #[constant]
+    const FRACTAL_FBM: i64 = 1;
+    /// Ridged fractal.
+    #[constant]
+    const FRACTAL_RIDGED: i64 = 2;
+    /// Ping-pong fractal.
+    #[constant]
+    const FRACTAL_PING_PONG: i64 = 3;
+
+    /// Distance functions of cellular noise.
+    #[constant]
+    const CELLULAR_DISTANCE_EUCLIDEAN: i64 = 0;
+    /// Squared Euclidean distance.
+    #[constant]
+    const CELLULAR_DISTANCE_EUCLIDEAN_SQ: i64 = 1;
+    /// Manhattan distance.
+    #[constant]
+    const CELLULAR_DISTANCE_MANHATTAN: i64 = 2;
+    /// Blend of Euclidean and Manhattan distance.
+    #[constant]
+    const CELLULAR_DISTANCE_HYBRID: i64 = 3;
+    /// Largest axis distance.
+    #[constant]
+    const CELLULAR_DISTANCE_MAX_AXIS: i64 = 4;
+
+    /// What cellular noise returns.
+    #[constant]
+    const CELLULAR_RETURN_INDEX_0: i64 = 0;
+    /// First cell index plus one.
+    #[constant]
+    const CELLULAR_RETURN_INDEX_0_ADD_1: i64 = 1;
+    /// First cell index minus one.
+    #[constant]
+    const CELLULAR_RETURN_INDEX_0_SUB_1: i64 = 2;
+    /// First cell index times one.
+    #[constant]
+    const CELLULAR_RETURN_INDEX_0_MUL_1: i64 = 3;
+    /// First cell index divided by one.
+    #[constant]
+    const CELLULAR_RETURN_INDEX_0_DIV_1: i64 = 4;
+
+    /// SIMD levels the upstream library can detect. The binding samples with
+    /// scalar code and always reports [constant SIMD_SCALAR].
+    #[constant]
     const SIMD_NULL: i64 = 0;
+    /// Single numbers. Slowest level.
+    #[constant]
     const SIMD_SCALAR: i64 = 1;
+    /// x86, 4 floats per instruction.
+    #[constant]
     const SIMD_SSE: i64 = 2;
+    /// x86, 4 floats per instruction.
+    #[constant]
     const SIMD_SSE2: i64 = 4;
+    /// x86, 4 floats per instruction.
+    #[constant]
     const SIMD_SSE3: i64 = 8;
+    /// x86, 4 floats per instruction.
+    #[constant]
     const SIMD_SSSE3: i64 = 16;
+    /// x86, 4 floats per instruction.
+    #[constant]
     const SIMD_SSE41: i64 = 32;
+    /// x86, 4 floats per instruction.
+    #[constant]
     const SIMD_SSE42: i64 = 64;
+    /// x86, 8 floats per instruction.
+    #[constant]
     const SIMD_AVX: i64 = 128;
+    /// x86, 8 floats per instruction.
+    #[constant]
     const SIMD_AVX2: i64 = 256;
+    /// x86, 16 floats per instruction.
+    #[constant]
     const SIMD_AVX512: i64 = 512;
+    /// ARM, 4 floats per instruction.
+    #[constant]
     const SIMD_NEON: i64 = 65_536;
 
     /// Sample the raw 3D noise at world point `(x,y,z)`. Deterministic for a
@@ -833,15 +1263,15 @@ impl FastNoise2GD {
     /// Generate a single value of 3D noise at `position`. Matches upstream's
     /// pinned `get_noise_3d_single` signature.
     #[func]
-    fn get_noise_3d_single(&self, position: Vector3) -> f32 {
-        self.sample_3d(position.x, position.y, position.z)
+    fn get_noise_3d_single(&self, pos: Vector3) -> f32 {
+        self.sample_3d(pos.x, pos.y, pos.z)
     }
 
     /// Generate a single value of 2D noise at `position` (Y = 0). Matches
     /// upstream's pinned `get_noise_2d_single` signature.
     #[func]
-    fn get_noise_2d_single(&self, position: Vector2) -> f32 {
-        self.sample_2d(position.x, position.y)
+    fn get_noise_2d_single(&self, pos: Vector2) -> f32 {
+        self.sample_2d(pos.x, pos.y)
     }
 
     /// Rebuild the internal noise generator after property changes. The Rust
@@ -2444,6 +2874,24 @@ impl IResource for VoxelStreamSQLiteGD {
 
 #[godot_api]
 impl VoxelStreamSQLiteGD {
+    /// How block coordinates are keyed in the database. SQLite streams are
+    /// not implemented in this build; the values are kept for compatibility.
+    /// X, Y, Z and LOD as 16-bit signed integers in a 64-bit key.
+    #[constant]
+    const COORDINATE_FORMAT_INT64_X16_Y16_Z16_L16: i64 = 0;
+    /// X, Y and Z as 19-bit, LOD as 7-bit integers in a 64-bit key.
+    #[constant]
+    const COORDINATE_FORMAT_INT64_X19_Y19_Z19_L7: i64 = 1;
+    /// Comma-separated decimal numbers "X,Y,Z,LOD".
+    #[constant]
+    const COORDINATE_FORMAT_STRING_CSD: i64 = 2;
+    /// X, Y and Z as 25-bit and LOD as 5-bit integers in an 80-bit blob.
+    #[constant]
+    const COORDINATE_FORMAT_BLOB80_X25_Y25_Z25_L5: i64 = 3;
+    /// Number of coordinate formats.
+    #[constant]
+    const COORDINATE_FORMAT_COUNT: i64 = 4;
+
     /// Whether the database path ends with `.db` (valid SQLite file).
     #[func]
     fn has_valid_extension(&self) -> bool {
@@ -2588,6 +3036,20 @@ impl IResource for VoxelInstanceLibraryMultiMeshItemGD {
 
 #[godot_api]
 impl VoxelInstanceLibraryMultiMeshItemGD {
+    /// Mesh levels of detail an item can hold.
+    #[constant]
+    const MAX_MESH_LODS: i64 = 4;
+
+    /// What happens when an instance is removed.
+    #[constant]
+    const REMOVAL_BEHAVIOR_NONE: i64 = 0;
+    /// Instantiates [member removal_scene] in place of the removed instance.
+    #[constant]
+    const REMOVAL_BEHAVIOR_INSTANTIATE: i64 = 1;
+    /// Calls [method _on_instance_removed] for the removed instance.
+    #[constant]
+    const REMOVAL_BEHAVIOR_CALLBACK: i64 = 2;
+
     /// Whether the multimesh item has any instances configured.
     #[func]
     fn has_instances(&self) -> bool {

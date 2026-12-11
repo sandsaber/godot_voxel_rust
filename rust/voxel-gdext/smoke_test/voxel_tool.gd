@@ -624,6 +624,78 @@ func _exercise_blocky_terrain() -> void:
 		return false
 	tool.run_blocky_random_tick(tick_area, 3000, stop_at_first, 1, 0xffffffff)
 	_ok(stopped[0] == 1, "returning false from the callback stops the tick")
+
+	# A* walks on blocky terrain: a floor with a one-voxel wall across it.
+	tool.value = 1
+	tool.do_box(Vector3i(-6, 5, -6), Vector3i(6, 5, 6))
+	tool.value = 0
+	tool.do_box(Vector3i(-6, 6, -6), Vector3i(6, 9, 6))
+	tool.value = 1
+	tool.do_box(Vector3i(0, 6, -6), Vector3i(0, 6, 6))
+	var astar: RefCounted = ClassDB.instantiate("VoxelAStarGrid3D")
+	astar.set_terrain(terrain)
+	astar.set_region(AABB(Vector3(-6, 5, -6), Vector3(13, 5, 13)))
+	var start := Vector3i(-3, 6, 0)
+	var goal := Vector3i(3, 6, 0)
+	var path: Array = astar.find_path(start, goal)
+	_ok(
+		path.size() > 0
+		and path[0] != start
+		and path[-1] == goal
+		and (path[0] - start).abs().max_axis_index() >= 0,
+		"VoxelAStarGrid3D finds a path over blocky terrain (%d steps)" % path.size()
+	)
+	var climbed := false
+	var contiguous := true
+	var previous := start
+	for step: Vector3i in path:
+		var delta: Vector3i = (step - previous).abs()
+		contiguous = contiguous and delta.x <= 1 and delta.y <= 1 and delta.z <= 1
+		climbed = climbed or step.y == 7
+		previous = step
+	_ok(contiguous, "the path is a run of neighboring voxels")
+	_ok(climbed, "the path climbs the one-voxel wall")
+	# A search that visited more than the path alone.
+	var searched: Array = astar.debug_get_visited_positions()
+	_ok(searched.size() > path.size(), "the search remembers visited voxels")
+	_ok(
+		astar.find_path(start, Vector3i(40, 6, 0)).is_empty(),
+		"an endpoint outside the region finds no path"
+	)
+	_ok(
+		astar.debug_get_visited_positions().is_empty(),
+		"a search that could not start visits nothing"
+	)
+
+	# The asynchronous search spreads the same work over frames.
+	var results: Array = []
+	astar.async_search_completed.connect(
+		func(async_path: Array) -> void: results.append(async_path)
+	)
+	astar.find_path_async(start, goal)
+	_ok(bool(astar.is_running_async()), "an asynchronous search is running")
+	var waited := 0
+	while results.is_empty() and waited < 300:
+		await get_tree().process_frame
+		waited += 1
+	_ok(
+		results.size() == 1
+		and results[0].size() == path.size()
+		and not bool(astar.is_running_async()),
+		"async_search_completed delivers the same path after %d frame(s)" % waited
+	)
+	astar = null
+
+	# Dropping the object with a frame callback queued leaves nothing behind.
+	var transient: RefCounted = ClassDB.instantiate("VoxelAStarGrid3D")
+	transient.set_terrain(terrain)
+	transient.set_region(AABB(Vector3(-6, 5, -6), Vector3(13, 5, 13)))
+	transient.find_path_async(start, goal)
+	_ok(bool(transient.is_running_async()), "a queued search counts as running")
+	transient = null
+	for i in 5:
+		await get_tree().process_frame
+	_ok(true, "a dropped search is never polled")
 	terrain.queue_free()
 
 

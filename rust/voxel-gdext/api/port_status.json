@@ -1004,11 +1004,6 @@
       "reason": "Editor-only registration outside the pinned documented runtime API."
     },
     {
-      "name": "VoxelTerrainStats",
-      "source_path": "rust/voxel-gdext/src/resources2.rs",
-      "reason": "Rust-port helper registered outside the pinned documented public API."
-    },
-    {
       "name": "VoxImporterPlugin",
       "source_path": "rust/voxel-gdext/src/editor.rs",
       "reason": "Editor-only registration outside the pinned documented runtime API."

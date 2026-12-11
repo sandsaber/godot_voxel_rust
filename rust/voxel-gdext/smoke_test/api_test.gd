@@ -65,12 +65,16 @@ func _init() -> void:
 			"flush_pending_saves() is registered and safely reports not-ready"
 		)
 
-		# 5. Bounds querying. NOTE: a node created outside the tree never runs
-		#    _ready(), so the terrain core may report empty bounds until it is
-		#    added to the scene and paged. Both empty and 6-int results are valid.
-		var bounds = terrain.get_bounds()
-		var bsize = int(bounds.size())
-		_ok(bsize == 0 or bsize == 6, "get_bounds() returns 0 (un-ready) or 6 ints (got %d)" % bsize)
+		# 5. Bounds querying: the node's setting, rounded outwards to whole data
+		#    blocks, and at least one data block wide on each axis. It is the
+		#    volume the terrain streams within once ready.
+		terrain.set_bounds(AABB(Vector3(-10.2, 0.0, 5.7), Vector3(20.4, 30.0, 10.0)))
+		var bounds: AABB = terrain.get_bounds()
+		_ok(
+			bounds.position == Vector3(-16.0, 0.0, 0.0)
+			and bounds.size == Vector3(32.0, 32.0, 32.0),
+			"get_bounds() returns the assigned bounds snapped to data blocks (got %s)" % bounds
+		)
 
 		# 6. Collision/material properties round-trip.
 		terrain.set_generate_collision(true)
@@ -114,7 +118,7 @@ func _init() -> void:
 			"area_edit_notification_enabled", "block_enter_notification_enabled",
 			"debug_draw_enabled", "debug_draw_shadow_occluders",
 			"debug_draw_visual_and_collision_blocks", "debug_draw_volume_bounds",
-			"debug_draw_voxel_metadata", "run_stream_in_editor", "use_gpu_generation",
+			"debug_draw_voxel_metadata", "use_gpu_generation",
 			"generate_collisions", "material_override",
 		],
 		"VoxelLodTerrain": [

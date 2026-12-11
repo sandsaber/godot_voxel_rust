@@ -353,23 +353,23 @@ macro_rules! voxel_tool_funcs {
         /// Attach `value` to the voxel at `pos`, or remove it when `value`
         /// is `null`. Non-data values (objects, callables) are rejected.
         #[func]
-        fn set_voxel_metadata(&mut self, pos: Vector3iGd, value: Variant) {
+        fn set_voxel_metadata(&mut self, pos: Vector3iGd, meta: Variant) {
             let position = to_core_vec3i(pos);
-            let value = if value.is_nil() {
+            let meta = if meta.is_nil() {
                 Some(None)
             } else {
-                match crate::variant_codec::encode_variant(&value) {
+                match crate::variant_codec::encode_variant(&meta) {
                     Some(bytes) => Some(Some(bytes)),
                     None => {
                         godot_error!(
-                            "VoxelTool.set_voxel_metadata: metadata must be a data value, not an object or callable"
+                            "VoxelTool.set_voxel_metadata: metadata must be a data meta, not an object or callable"
                         );
                         None
                     }
                 }
             };
-            if let Some(value) = value {
-                self.run_tool_checked(|ops| ops.set_voxel_metadata(position, value));
+            if let Some(meta) = meta {
+                self.run_tool_checked(|ops| ops.set_voxel_metadata(position, meta));
             }
         }
 
@@ -383,6 +383,66 @@ macro_rules! voxel_tool_funcs {
                 },
                 Variant::nil(),
             )
+        }
+
+        /// Call `callback(position: Vector3i, metadata)` for every voxel of
+        /// `voxel_area` (in voxels) holding metadata. Areas past
+        /// 262 144 voxels are refused, so one call stays bounded.
+        #[func]
+        fn for_each_voxel_metadata_in_area(&mut self, voxel_area: Aabb, callback: Callable) {
+            const MAX_VOXELS: i64 = 262_144;
+            let cell = |component: f32| -> Option<i64> {
+                let floored = (component as f64).floor();
+                let in_range = f64::from(i32::MIN)..=f64::from(i32::MAX);
+                in_range.contains(&floored).then(|| floored as i64)
+            };
+            let end = voxel_area.position + voxel_area.size;
+            let bounds = (
+                cell(voxel_area.position.x),
+                cell(voxel_area.position.y),
+                cell(voxel_area.position.z),
+                cell(end.x),
+                cell(end.y),
+                cell(end.z),
+            );
+            let (min_x, min_y, min_z, end_x, end_y, end_z) = match bounds {
+                (Some(min_x), Some(min_y), Some(min_z), Some(end_x), Some(end_y), Some(end_z)) => {
+                    (min_x, min_y, min_z, end_x, end_y, end_z)
+                }
+                _ => {
+                    godot_error!(
+                        "VoxelTool.for_each_voxel_metadata_in_area: the area must be finite and within the voxel range"
+                    );
+                    return;
+                }
+            };
+            let volume = (end_x - min_x)
+                .saturating_mul(end_y - min_y)
+                .saturating_mul(end_z - min_z);
+            if !(0..=MAX_VOXELS).contains(&volume) {
+                godot_error!(
+                    "VoxelTool.for_each_voxel_metadata_in_area: the area exceeds {MAX_VOXELS} voxels or is empty"
+                );
+                return;
+            }
+            for x in min_x..end_x {
+                for y in min_y..end_y {
+                    for z in min_z..end_z {
+                        let (Ok(x), Ok(y), Ok(z)) = (
+                            i32::try_from(x),
+                            i32::try_from(y),
+                            i32::try_from(z),
+                        ) else {
+                            continue;
+                        };
+                        let position = Vector3iGd::new(x, y, z);
+                        let metadata = self.get_voxel_metadata(position);
+                        if !metadata.is_nil() {
+                            callback.callv(&Array::from_iter([position.to_variant(), metadata]));
+                        }
+                    }
+                }
+            }
         }
 
         #[func]
@@ -428,7 +488,8 @@ macro_rules! voxel_tool_funcs {
         }
 
         /// Copy voxels at `src_pos` into `dst_buffer`, which keeps its
-        /// size. `channels_mask` 0 selects the edited channel.
+        /// size. `channels_mask` 0 selects the edited channel. With
+        /// `with_metadata`, the values of the copied voxels come along.
         #[func]
         fn copy(
             &mut self,
@@ -437,7 +498,6 @@ macro_rules! voxel_tool_funcs {
             #[opt(default = 255)] channels_mask: i32,
             #[opt(default = true)] with_metadata: bool,
         ) {
-            let _ = with_metadata;
             let position = to_core_vec3i(src_pos);
             if dst_buffer.bind().core_buffer().size().volume_u64() == 0 {
                 godot_warn!("VoxelTool.copy: the passed buffer has an empty size, nothing will be copied");
@@ -445,7 +505,9 @@ macro_rules! voxel_tool_funcs {
             }
             // Work on a copy so the destination may be the tool's own buffer.
             let mut scratch = dst_buffer.bind().core_buffer().copy_to_owned();
-            self.run_tool(|ops| ops.copy(position, &mut scratch, mask_from_i32(channels_mask)));
+            self.run_tool(|ops| {
+                ops.copy(position, &mut scratch, mask_from_i32(channels_mask), with_metadata)
+            });
             *dst_buffer.bind_mut().core_buffer_mut() = scratch;
         }
 
@@ -507,7 +569,7 @@ macro_rules! voxel_tool_funcs {
         fn paste_masked_writable_list(
             &mut self,
             position: Vector3iGd,
-            src_buffer: Gd<VoxelBufferGD>,
+            voxels: Gd<VoxelBufferGD>,
             channels_mask: i32,
             src_mask_channel: i32,
             src_mask_value: i64,
@@ -515,7 +577,7 @@ macro_rules! voxel_tool_funcs {
             dst_writable_list: PackedInt32Array,
         ) {
             let position = to_core_vec3i(position);
-            let src = src_buffer.bind().core_buffer().copy_to_owned();
+            let src = voxels.bind().core_buffer().copy_to_owned();
             let (Some(src_mask_channel), Some(dst_mask_channel)) = (
                 mask_channel_u8(src_mask_channel),
                 mask_channel_u8(dst_mask_channel),
@@ -581,10 +643,10 @@ macro_rules! voxel_tool_funcs {
             self.tool_state_mut().raycast_normal_enabled = enabled;
         }
 
-        /// Whether an edit affecting the whole `area` can be applied.
+        /// Whether an edit affecting the whole `box` can be applied.
         #[func]
-        fn is_area_editable(&mut self, area: Aabb) -> bool {
-            let area = core_area(area);
+        fn is_area_editable(&mut self, box_: Aabb) -> bool {
+            let area = core_area(box_);
             self.read_tool(|ops| ops.is_area_editable(&area), false)
         }
 

@@ -1,9 +1,92 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use godot::classes::ProjectSettings;
 use godot::prelude::*;
-use voxel_core::streams::{MemoryStream, RegionFilesStream, VoxelStream};
+/// `VoxelStream.compression_mode` values.
+const COMPRESSION_MODE_NONE: i32 = 0;
+const COMPRESSION_MODE_LZ4BE: i32 = 1;
+const COMPRESSION_MODE_LZ4: i32 = 2;
+
+use voxel_core::streams::compressed_data::Compression;
+use voxel_core::streams::{
+    LoadResult, MemoryStream, RegionFilesLayout, RegionFilesLayoutError, RegionFilesStream,
+    VoxelLoadQuery, VoxelSaveQuery, VoxelStream, DEFAULT_REGION_SIZE_PO2,
+};
+
+fn compression_from_mode(mode: i32) -> Compression {
+    match mode {
+        COMPRESSION_MODE_NONE => Compression::None,
+        COMPRESSION_MODE_LZ4BE => Compression::Lz4Be,
+        _ => Compression::Lz4,
+    }
+}
+
+/// `VoxelStream` result codes.
+const RESULT_ERROR: i32 = 0;
+const RESULT_BLOCK_FOUND: i32 = 2;
+const RESULT_BLOCK_NOT_FOUND: i32 = 1;
+
+/// Load one block through `stream` into `out_buffer`, which must already have
+/// the terrain's format. See `VoxelStream.load_voxel_block`.
+fn load_voxel_block_from(
+    stream: &dyn VoxelStream,
+    mut out_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+    block_position: Vector3i,
+    lod_index: i32,
+    caller: &str,
+) -> i32 {
+    let Ok(lod_index) = u8::try_from(lod_index) else {
+        godot_error!("{caller}: lod_index must be in 0..=255");
+        return RESULT_ERROR;
+    };
+    let position =
+        voxel_core::math::Vector3i::new(block_position.x, block_position.y, block_position.z);
+    let mut bound = out_buffer.bind_mut();
+    match stream.load_voxel_block(VoxelLoadQuery::new(
+        bound.core_buffer_mut(),
+        position,
+        lod_index,
+    )) {
+        Ok(LoadResult::Found) => RESULT_BLOCK_FOUND,
+        Ok(LoadResult::NotFound) => RESULT_BLOCK_NOT_FOUND,
+        Err(error) => {
+            godot_error!("{caller}: {error}");
+            RESULT_ERROR
+        }
+    }
+}
+
+/// Store a copy of `buffer` through `stream`. See `VoxelStream.save_voxel_block`.
+fn save_voxel_block_to(
+    stream: &dyn VoxelStream,
+    buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+    block_position: Vector3i,
+    lod_index: i32,
+    caller: &str,
+) {
+    let Ok(lod_index) = u8::try_from(lod_index) else {
+        godot_error!("{caller}: lod_index must be in 0..=255");
+        return;
+    };
+    let position =
+        voxel_core::math::Vector3i::new(block_position.x, block_position.y, block_position.z);
+    let bound = buffer.bind();
+    if let Err(error) = stream.save_voxel_block(VoxelSaveQuery::new(
+        bound.core_buffer(),
+        position,
+        lod_index,
+    )) {
+        godot_error!("{caller}: {error}");
+    }
+}
+
+/// Wait until everything saved so far reached `stream`'s storage.
+fn flush_stream(stream: &dyn VoxelStream, caller: &str) {
+    if let Err(error) = stream.flush() {
+        godot_error!("{caller}: {error}");
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct MemoryStreamHandle {
@@ -59,7 +142,7 @@ impl IResource for VoxelStreamMemory {
             handle: MemoryStreamHandle::default(),
             artificial_save_latency_usec_value: 0,
             artificial_save_latency_usec: PhantomVar::default(),
-            compression_mode_value: 1,
+            compression_mode_value: COMPRESSION_MODE_LZ4,
             save_generator_output_value: false,
             compression_mode: PhantomVar::default(),
             save_generator_output: PhantomVar::default(),
@@ -112,6 +195,50 @@ impl VoxelStreamMemory {
         self.handle.core_stream()
     }
 
+    /// Load the block at `block_position` and `lod_index` into `out_buffer`.
+    /// Returns a `RESULT_*` code of `VoxelStream`.
+    #[func]
+    fn load_voxel_block(
+        &self,
+        out_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        block_position: Vector3i,
+        lod_index: i32,
+    ) -> i32 {
+        let stream = self.handle.core_stream();
+        load_voxel_block_from(
+            stream.as_ref(),
+            out_buffer,
+            block_position,
+            lod_index,
+            "VoxelStreamMemory.load_voxel_block",
+        )
+    }
+
+    /// Store a copy of `buffer` as the block at `block_position` and `lod_index`.
+    #[func]
+    fn save_voxel_block(
+        &self,
+        buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        block_position: Vector3i,
+        lod_index: i32,
+    ) {
+        let stream = self.handle.core_stream();
+        save_voxel_block_to(
+            stream.as_ref(),
+            buffer,
+            block_position,
+            lod_index,
+            "VoxelStreamMemory.save_voxel_block",
+        );
+    }
+
+    /// Does nothing: this stream holds its blocks in memory.
+    #[func]
+    fn flush(&self) {
+        let stream = self.handle.core_stream();
+        flush_stream(stream.as_ref(), "VoxelStreamMemory.flush");
+    }
+
     // -----------------------------------------------------------------
     // Pinned VoxelStreamMemory properties
     // (upstream 5828cbeb: VoxelStreamMemory.xml).
@@ -130,14 +257,92 @@ impl VoxelStreamMemory {
     }
 }
 
+/// Whether `resource` is one of the stream classes the terrain can page
+/// through.
+pub(crate) fn is_supported_stream(resource: &Gd<Resource>) -> bool {
+    resource.clone().try_cast::<VoxelStreamMemory>().is_ok()
+        || resource
+            .clone()
+            .try_cast::<VoxelStreamRegionFiles>()
+            .is_ok()
+}
+
+/// The core stream behind `resource`, shared with its direct block loads and
+/// saves. `None` when `resource` is of another class or its settings are
+/// invalid; the latter is reported.
 pub(crate) fn resolve_core_stream(resource: Gd<Resource>) -> Option<Arc<dyn VoxelStream>> {
     if let Ok(stream) = resource.clone().try_cast::<VoxelStreamMemory>() {
         return Some(stream.bind().core_stream());
     }
     if let Ok(stream) = resource.clone().try_cast::<VoxelStreamRegionFiles>() {
-        return Some(stream.bind().core_stream());
+        let stream = stream.bind();
+        let handle = stream.handle.clone();
+        let settings = stream.settings();
+        drop(stream);
+        let stream = handle.stream(&settings);
+        if stream.is_none() {
+            report_invalid_settings("VoxelStreamRegionFiles", &settings);
+        }
+        return stream.map(|stream| stream as Arc<dyn VoxelStream>);
     }
     None
+}
+
+fn report_invalid_settings(caller: &str, settings: &RegionFilesSettings) {
+    let reason = match &settings.layout {
+        Ok(_) => String::from("the layout is not usable"),
+        Err(error) => error.to_string(),
+    };
+    godot_error!(
+        "{caller}: {reason} (directory=\"{}\", block_size_po2={}, region_size_po2={}, sector_size={}, compression_mode={})",
+        settings.directory.display(),
+        settings.block_size_po2,
+        settings.region_size_po2,
+        settings.sector_size,
+        settings.compression_mode,
+    );
+}
+
+/// Everything a region files stream is built from. Compared as a whole: any
+/// change rebuilds the stream, which drops its cached region files.
+#[derive(Clone, PartialEq)]
+struct RegionFilesSettings {
+    directory: PathBuf,
+    block_size_po2: i32,
+    region_size_po2: i32,
+    sector_size: i32,
+    compression_mode: i32,
+    /// `Err` while a property holds a value a region file cannot store, or
+    /// while `directory` is empty.
+    layout: Result<RegionFilesLayout, RegionFilesLayoutError>,
+}
+
+/// Caches the stream of one `VoxelStreamRegionFiles`, so the terrain paging
+/// through it and direct block loads and saves share their open region files.
+#[derive(Clone, Default)]
+pub(crate) struct RegionFilesHandle {
+    cache: Arc<Mutex<RegionFilesCache>>,
+}
+
+/// The settings a stream was built for, and the stream once they are usable.
+type RegionFilesCache = Option<(RegionFilesSettings, Option<Arc<RegionFilesStream>>)>;
+
+impl RegionFilesHandle {
+    /// The stream for `settings`, rebuilt when they change. `None` when the
+    /// settings are invalid.
+    fn stream(&self, settings: &RegionFilesSettings) -> Option<Arc<RegionFilesStream>> {
+        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.as_ref().is_none_or(|(cached, _)| cached != settings) {
+            let stream = settings.layout.ok().map(|layout| {
+                Arc::new(RegionFilesStream::with_layout(
+                    settings.directory.clone(),
+                    layout,
+                ))
+            });
+            *cache = Some((settings.clone(), stream.clone()));
+        }
+        cache.as_ref().and_then(|(_, stream)| stream.clone())
+    }
 }
 
 #[cfg(test)]
@@ -170,10 +375,12 @@ mod tests {
 /// Set the `directory` property to a writable folder, then assign this stream
 /// to a [`VoxelTerrain`](crate::terrain::VoxelTerrain) to enable persistence.
 ///
-/// The pinned GDScript-facing properties (`block_size_po2`, `directory`,
-/// `region_size_po2`, `sector_size`) and methods (`convert_files`,
-/// `get_region_size`) mirror upstream `VoxelStreamRegionFiles` (5828cbeb).
-/// They are stored faithfully so GDScript reads round-trip.
+/// `block_size_po2`, `region_size_po2`, `sector_size` and `compression_mode`
+/// decide where and how blocks are stored, like upstream
+/// `VoxelStreamRegionFiles`. The default region edge is 32 blocks
+/// (`region_size_po2 = 5`), the layout this port has always written: upstream
+/// defaults to 16 and also keeps files under `regions/` with a `meta.vxrm`,
+/// so worlds of the two are not interchangeable.
 #[derive(GodotClass)]
 #[class(base = Resource, tool)]
 pub struct VoxelStreamRegionFiles {
@@ -181,11 +388,14 @@ pub struct VoxelStreamRegionFiles {
     /// Directory where `.vxr` region files are stored.
     #[var]
     directory: GString,
+    /// Stream over that directory, keeping opened region files cached.
+    handle: RegionFilesHandle,
     /// Pinned `block_size_po2` (backing field). Upstream default 4.
     block_size_po2_value: i32,
-    /// Pinned `region_size_po2` (backing field). Upstream default 4.
+    /// log2 of the region edge in blocks (backing field). Upstream default 4.
     region_size_po2_value: i32,
-    /// Pinned `sector_size` (backing field). Upstream default 512.
+    /// Sector size in bytes of new region files (backing field). Upstream
+    /// default 512.
     sector_size_value: i32,
     /// The pinned GDScript-facing `block_size_po2` property.
     #[var(get = get_block_size_po2, set = set_block_size_po2)]
@@ -214,13 +424,14 @@ impl IResource for VoxelStreamRegionFiles {
         Self {
             base,
             directory: "user://voxel_data".to_godot(),
+            handle: RegionFilesHandle::default(),
             block_size_po2_value: 4,
-            region_size_po2_value: 4,
+            region_size_po2_value: i32::from(DEFAULT_REGION_SIZE_PO2),
             sector_size_value: 512,
             block_size_po2: PhantomVar::default(),
             region_size_po2: PhantomVar::default(),
             sector_size: PhantomVar::default(),
-            compression_mode_value: 1,
+            compression_mode_value: COMPRESSION_MODE_LZ4,
             save_generator_output_value: false,
             compression_mode: PhantomVar::default(),
             save_generator_output: PhantomVar::default(),
@@ -259,13 +470,90 @@ impl VoxelStreamRegionFiles {
     fn set_save_generator_output(&mut self, enabled: bool) {
         self.save_generator_output_value = enabled;
     }
-    /// Build a voxel-core `Arc<dyn VoxelStream>` from this resource.
-    /// Creates region files lazily in the configured directory.
-    pub(crate) fn core_stream(&self) -> Arc<dyn VoxelStream> {
-        let globalized = ProjectSettings::singleton().globalize_path(&self.directory);
-        Arc::new(RegionFilesStream::new(PathBuf::from(
-            globalized.to_string(),
-        )))
+    /// The properties as the core stream needs them.
+    fn settings(&self) -> RegionFilesSettings {
+        let directory = ProjectSettings::singleton().globalize_path(&self.directory);
+        let directory = PathBuf::from(directory.to_string());
+        let layout = if self.directory.to_string().trim().is_empty() {
+            Err(RegionFilesLayoutError::EmptyDirectory)
+        } else {
+            RegionFilesLayout::new(
+                u8::try_from(self.block_size_po2_value).unwrap_or(0),
+                u8::try_from(self.region_size_po2_value).unwrap_or(0),
+                u32::try_from(self.sector_size_value).unwrap_or(0),
+                compression_from_mode(self.compression_mode_value),
+            )
+        };
+        RegionFilesSettings {
+            directory,
+            block_size_po2: self.block_size_po2_value,
+            region_size_po2: self.region_size_po2_value,
+            sector_size: self.sector_size_value,
+            compression_mode: self.compression_mode_value,
+            layout,
+        }
+    }
+
+    /// The shared stream over the configured directory, or `None` (reported)
+    /// when the properties don't form a usable layout.
+    fn stream(&self, caller: &str) -> Option<Arc<RegionFilesStream>> {
+        let settings = self.settings();
+        let stream = self.handle.stream(&settings);
+        if stream.is_none() {
+            report_invalid_settings(caller, &settings);
+        }
+        stream
+    }
+
+    /// Load the block at `block_position` and `lod_index` from the region
+    /// files into `out_buffer`, which may be uncreated. Returns a `RESULT_*`
+    /// code of `VoxelStream`.
+    #[func]
+    fn load_voxel_block(
+        &self,
+        out_buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        block_position: Vector3i,
+        lod_index: i32,
+    ) -> i32 {
+        let Some(stream) = self.stream("VoxelStreamRegionFiles.load_voxel_block") else {
+            return RESULT_ERROR;
+        };
+        load_voxel_block_from(
+            stream.as_ref(),
+            out_buffer,
+            block_position,
+            lod_index,
+            "VoxelStreamRegionFiles.load_voxel_block",
+        )
+    }
+
+    /// Store a copy of `buffer` as the block at `block_position` and
+    /// `lod_index` in the region files.
+    #[func]
+    fn save_voxel_block(
+        &self,
+        buffer: Gd<crate::voxel_buffer::VoxelBufferGD>,
+        block_position: Vector3i,
+        lod_index: i32,
+    ) {
+        let Some(stream) = self.stream("VoxelStreamRegionFiles.save_voxel_block") else {
+            return;
+        };
+        save_voxel_block_to(
+            stream.as_ref(),
+            buffer,
+            block_position,
+            lod_index,
+            "VoxelStreamRegionFiles.save_voxel_block",
+        );
+    }
+
+    /// Wait until everything saved so far is written to the region files.
+    #[func]
+    fn flush(&self) {
+        if let Some(stream) = self.stream("VoxelStreamRegionFiles.flush") {
+            flush_stream(stream.as_ref(), "VoxelStreamRegionFiles.flush");
+        }
     }
 
     // -----------------------------------------------------------------
@@ -283,17 +571,11 @@ impl VoxelStreamRegionFiles {
         // is fully wired.
     }
 
-    /// Size of a region in blocks, as a `Vector3` (canonical `get_region_size`).
-    /// Derived from `region_size_po2` and `block_size_po2`:
-    /// `(1 << po2)` blocks per axis, scaled by the block size. Matches the
-    /// upstream formula `region_size_in_blocks = (1 << region_size_po2) *
-    /// (1 << block_size_po2)`.
+    /// Edge of a region in blocks, as a `Vector3` (canonical `get_region_size`).
     #[func]
     fn get_region_size(&self) -> Vector3 {
-        let blocks_per_axis = (1i32 << self.region_size_po2_value.max(0))
-            * (1i32 << self.block_size_po2_value.max(0));
-        let s = blocks_per_axis.max(0) as f32;
-        Vector3::new(s, s, s)
+        let blocks_per_axis = 2f32.powi(self.region_size_po2_value.clamp(0, 30));
+        Vector3::new(blocks_per_axis, blocks_per_axis, blocks_per_axis)
     }
 
     // -----------------------------------------------------------------
@@ -301,7 +583,8 @@ impl VoxelStreamRegionFiles {
     // (upstream 5828cbeb: VoxelStreamRegionFiles.xml).
     // -----------------------------------------------------------------
 
-    /// Power-of-two exponent of the block size (upstream default 4 ⇒ 16³).
+    /// log2 of the block edge in voxels (default 4 ⇒ 16³). Blocks of another
+    /// size are rejected when saved.
     #[func]
     fn get_block_size_po2(&self) -> i32 {
         self.block_size_po2_value
@@ -312,7 +595,9 @@ impl VoxelStreamRegionFiles {
         self.block_size_po2_value = po2;
     }
 
-    /// Power-of-two exponent of the region size (upstream default 4).
+    /// log2 of the region edge in blocks (default 5, upstream 4). Blocks are
+    /// looked up in the region file it selects, so changing it makes blocks
+    /// saved under another value unreachable until they are converted.
     #[func]
     fn get_region_size_po2(&self) -> i32 {
         self.region_size_po2_value
@@ -323,7 +608,7 @@ impl VoxelStreamRegionFiles {
         self.region_size_po2_value = po2;
     }
 
-    /// Sector size in bytes used by region files (upstream default 512).
+    /// Sector size in bytes of newly created region files (default 512).
     #[func]
     fn get_sector_size(&self) -> i32 {
         self.sector_size_value
