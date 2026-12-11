@@ -12,7 +12,7 @@ in Godot 4.7+ and the paging/generation/meshing, editing, remeshing, RegionFiles
 persistence, transition masks, topology events, collision_surface paths and
 instancing run end-to-end. Canonical API compatibility is still partial: of the
 73 documented classes, 23 are complete, 40 are partial and 10 are deferred, and
-`api/compare_upstream.py` finds 68 methods, 46 properties, 3 signals and 22
+`api/compare_upstream.py` finds 66 methods, 46 properties, 3 signals and 22
 constants missing against the pinned commit. Sixteen declarations differ in
 the type of an argument or property: gdext cannot register an abstract base or
 make one extension class inherit another, so the binding takes or gives the

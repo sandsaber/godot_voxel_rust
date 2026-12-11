@@ -983,6 +983,107 @@ func _exercise_terrain_tool(lod: bool) -> void:
 	terrain = null
 
 
+## A planet generator's two sphere bakes: the height map and the normal map
+## of its signed distance over a sphere, in panorama projection.
+func _exercise_graph_sphere_bakes() -> void:
+	var width := 32
+	var height := 16
+	var radius := 10.0
+
+	# The surface is the plane x = 0: its signed distance is x.
+	var plane: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+	var x: int = plane.add_node("InputX", -1, -1, -1, -1, 0.0)
+	plane.add_node("OutputSdf", x, -1, -1, -1, 0.0)
+	_ok(bool(plane.compile()["success"]), "VoxelGeneratorGraph compiles a plane")
+
+	var bump := Image.create(width, height, false, Image.FORMAT_RF)
+	plane.bake_sphere_bumpmap(bump, radius, -radius, radius)
+	var worst := 0.0
+	for iy in height:
+		for ix in width:
+			# Upstream's panorama: pixel (ix, iy) looks where longitude
+			# -2πu - π and latitude π(v - ½) point, on the sphere of `radius`.
+			var longitude := -TAU * (float(ix) / width) - PI
+			var latitude := PI * (float(iy) / height - 0.5)
+			var on_x := cos(longitude) * cos(latitude) * radius
+			var expected := (-on_x - -radius) / (radius - -radius)
+			worst = maxf(worst, absf(bump.get_pixel(ix, iy).r - expected))
+	_ok(
+		worst < 1e-4,
+		"VoxelGeneratorGraph.bake_sphere_bumpmap writes the distance turned around, in panorama projection (worst %f)" % worst
+	)
+
+	# The top row is the south pole: a plane through the poles reads its
+	# full height there and nothing at the north pole.
+	var poles: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+	var y: int = poles.add_node("InputY", -1, -1, -1, -1, 0.0)
+	poles.add_node("OutputSdf", y, -1, -1, -1, 0.0)
+	poles.bake_sphere_bumpmap(bump, radius, -radius, radius)
+	var south := bump.get_pixel(0, 0).r
+	var north := bump.get_pixel(0, height - 1).r
+	_ok(
+		south > 0.99 and north < 0.05,
+		"a panorama starts at the south pole and ends at the north one (%f, %f)" % [south, north]
+	)
+
+	# A flat surface: every normal points straight out of the sphere.
+	var flat: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+	var constant: int = flat.add_node("Constant", -1, -1, -1, -1, 0.5)
+	flat.add_node("OutputSdf", constant, -1, -1, -1, 0.0)
+	var normals := Image.create(width, height, false, Image.FORMAT_RGBAF)
+	flat.bake_sphere_normalmap(normals, radius, 1.0)
+	var flat_worst := 0.0
+	for iy in height:
+		for ix in width:
+			var color := normals.get_pixel(ix, iy)
+			var error := maxf(absf(color.r - 0.5), maxf(absf(color.g - 0.5), absf(color.b - 1.0)))
+			flat_worst = maxf(flat_worst, error)
+	_ok(
+		flat_worst < 1e-4,
+		"VoxelGeneratorGraph.bake_sphere_normalmap gives a flat surface straight normals (worst %f)" % flat_worst
+	)
+
+	# The plane z = 0 rises towards +z, which is east of the west of the
+	# sphere: the normal there leans east, and a negative strength flips it.
+	var slope: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+	var z: int = slope.add_node("InputZ", -1, -1, -1, -1, 0.0)
+	slope.add_node("OutputSdf", z, -1, -1, -1, 0.0)
+	slope.bake_sphere_normalmap(normals, 100.0, 1.0)
+	var leaning := normals.get_pixel(0, height / 2)
+	_ok(
+		leaning.r > 0.5 and absf(leaning.g - 0.5) < 1e-3 and leaning.b < 1.0,
+		"a slope tilts the normal away from straight out (%s)" % str(leaning))
+	slope.bake_sphere_normalmap(normals, 100.0, -1.0)
+	_ok(
+		normals.get_pixel(0, height / 2).b < 0.5,
+		"a negative strength turns the normal into the sphere")
+
+	# What cannot be baked leaves the image as it was.
+	bump.fill(Color(0.25, 0.25, 0.25))
+	var outputless: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+	outputless.add_node("Constant", -1, -1, -1, -1, -1.0)
+	outputless.bake_sphere_bumpmap(bump, radius, -radius, radius)
+	plane.bake_sphere_bumpmap(bump, radius, 3.0, 3.0)
+	outputless.bake_sphere_normalmap(normals, radius, 1.0)
+	var untouched := true
+	for iy in height:
+		for ix in width:
+			if absf(bump.get_pixel(ix, iy).r - 0.25) > 1e-6:
+				untouched = false
+	_ok(
+		untouched and normals.get_pixel(0, 0).b < 0.5,
+		"a graph without an SDF output, or bounds that meet, bake nothing")
+	var empty := Image.create(0, 0, false, Image.FORMAT_RF)
+	plane.bake_sphere_bumpmap(empty, radius, -radius, radius)
+	_ok(empty.is_empty(), "an empty image is refused and stays empty")
+	var too_big := Image.create(512, 512, false, Image.FORMAT_RF)
+	too_big.fill(Color(0.75, 0.75, 0.75))
+	plane.bake_sphere_bumpmap(too_big, radius, -radius, radius)
+	_ok(
+		absf(too_big.get_pixel(256, 256).r - 0.75) < 1e-6,
+		"an image past the pixel budget is refused")
+
+
 func _exercise_blocky_terrain() -> void:
 	print("--- blocky terrain with a VoxelBlockyLibrary ---")
 	var library: Resource = ClassDB.instantiate("VoxelBlockyLibrary")
@@ -1145,6 +1246,7 @@ func _exercise_blocky_terrain() -> void:
 func _run() -> void:
 	print("=== voxel tools: buffer, terrain, LOD terrain and blocky terrain ===")
 	_exercise_buffer_tool()
+	_exercise_graph_sphere_bakes()
 	await _exercise_mesh_sdf()
 	await _exercise_terrain_tool(false)
 	await _exercise_terrain_tool(true)

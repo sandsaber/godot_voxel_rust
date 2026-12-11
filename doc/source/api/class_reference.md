@@ -389,6 +389,32 @@ A graph-based terrain generator: build a node graph programmatically, compile it
 - `compile_and_sample(x: f32, y: f32, z: f32) -> f32` — compile the current graph and sample SDF at a world point (`NaN` on failure)
 - `sample_sphere_sdf(cx: f32, cy: f32, cz: f32, r: f32, px: f32, py: f32, pz: f32) -> f32` — standalone helper; returns the signed distance (negative = inside), or `NaN` if the graph fails to compile
 - `get_node_count() -> i32`
+- `compile() -> Dictionary` — `{success, node_id, message}`
+- `clear()` — the canonical name of `clear_graph`
+- `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+- `debug_analyze_range(min_pos: Vector3, max_pos: Vector3) -> Vector2`
+- `raycast_sdf_approx(ray_origin: Vector3, ray_end: Vector3, stride: f64) -> f32`
+- `generate_image_from_sdf(im: Image, transform: Transform3D, size: Vector2)`
+- `bake_sphere_bumpmap(im: Image, ref_radius: f32, sdf_min: f32, sdf_max: f32)` — height map of the SDF over a sphere, in panorama projection
+- `bake_sphere_normalmap(im: Image, ref_radius: f32, strength: f32)` — normal map of the same surface
+- `debug_load_waves_preset()`
+- `debug_measure_microseconds_per_voxel(use_singular_queries: bool) -> f32`
+
+**Properties**
+
+`debug_block_clipping`, `sdf_clip_threshold`, `subdivision_size`,
+`texture_mode`, `use_optimized_execution_map`, `use_subdivision`,
+`use_xz_caching` — each with its `get_`/`set_` or `is_`/`set_` pair.
+
+**Constants**
+
+`TEXTURE_MODE_MIXEL4 = 0`, `TEXTURE_MODE_SINGLE = 1`.
+
+**Signals**
+
+`node_name_changed(node_id)` — declared, not emitted yet.
+
+Still missing: `get_main_function()`, which needs `VoxelGraphFunction`.
 
 ### VoxelGeneratorMultipass
 

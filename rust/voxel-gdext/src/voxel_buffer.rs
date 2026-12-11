@@ -4083,6 +4083,80 @@ impl VoxelGeneratorGraphGD {
         }
     }
 
+    /// Canonical `bake_sphere_bumpmap`: fill `im` with a height map of the
+    /// graph's signed distance on the sphere of `ref_radius` around the
+    /// origin, in panorama projection (the image wraps the sphere once along
+    /// its width; its top row is the south pole). Each pixel is the distance
+    /// brought from `sdf_min..sdf_max` to `0..1` and turned around: the
+    /// brighter, the closer the surface. The image must not be compressed and
+    /// may have at most as many pixels as `generate_image_from_sdf` accepts.
+    /// Nothing is written when the graph does not compile or has no SDF
+    /// output.
+    #[func]
+    fn bake_sphere_bumpmap(
+        &self,
+        mut im: Gd<godot::classes::Image>,
+        ref_radius: f32,
+        sdf_min: f32,
+        sdf_max: f32,
+    ) {
+        let Some((width, height)) = sphere_bake_image_size(&im, "bake_sphere_bumpmap") else {
+            return;
+        };
+        let baked = bake_sphere(&self.graph, |compiled| {
+            voxel_core::generators::graph::bake_sphere_bumpmap(
+                compiled, width, height, ref_radius, sdf_min, sdf_max,
+            )
+        });
+        match baked {
+            Ok(pixels) => {
+                for (i, value) in pixels.iter().enumerate() {
+                    im.set_pixel(
+                        (i % width) as i32,
+                        (i / width) as i32,
+                        Color::from_rgb(*value, *value, *value),
+                    );
+                }
+            }
+            Err(message) => godot_error!("VoxelGeneratorGraph.bake_sphere_bumpmap: {message}"),
+        }
+    }
+
+    /// Canonical `bake_sphere_normalmap`: fill `im` with a normal map of the
+    /// same surface over the same panorama, for a generator that makes a
+    /// planet. `strength` says how much the distance tilts the normals, and
+    /// its sign which way is out; a normal pointing straight out of the
+    /// sphere is `(0.5, 0.5, 1)`. Same image requirements and failures as
+    /// [`Self::bake_sphere_bumpmap`].
+    #[func]
+    fn bake_sphere_normalmap(
+        &self,
+        mut im: Gd<godot::classes::Image>,
+        ref_radius: f32,
+        strength: f32,
+    ) {
+        let Some((width, height)) = sphere_bake_image_size(&im, "bake_sphere_normalmap") else {
+            return;
+        };
+        let baked = bake_sphere(&self.graph, |compiled| {
+            voxel_core::generators::graph::bake_sphere_normalmap(
+                compiled, width, height, ref_radius, strength,
+            )
+        });
+        match baked {
+            Ok(pixels) => {
+                for (i, color) in pixels.iter().enumerate() {
+                    im.set_pixel(
+                        (i % width) as i32,
+                        (i / width) as i32,
+                        Color::from_rgb(color[0], color[1], color[2]),
+                    );
+                }
+            }
+            Err(message) => godot_error!("VoxelGeneratorGraph.bake_sphere_normalmap: {message}"),
+        }
+    }
+
     // -----------------------------------------------------------------
     // Pinned VoxelGeneratorGraph members (upstream VoxelGeneratorGraph.xml).
     // -----------------------------------------------------------------
@@ -4548,6 +4622,41 @@ fn sample_compiled_sdf(
         .find(|(kind, _)| *kind == GraphOutput::Sdf)
         .and_then(|(_, values)| values.into_iter().next())
         .unwrap_or(f32::NAN)
+}
+
+/// The size of the image a sphere bake writes into, or `None` with an error
+/// when it has no pixels, is compressed, or has more pixels than the script
+/// workload budget allows.
+fn sphere_bake_image_size(im: &Gd<godot::classes::Image>, caller: &str) -> Option<(usize, usize)> {
+    let width = usize::try_from(im.get_width()).unwrap_or(0);
+    let height = usize::try_from(im.get_height()).unwrap_or(0);
+    if width == 0 || height == 0 {
+        godot_error!("VoxelGeneratorGraph.{caller}: image must not be empty");
+        return None;
+    }
+    if im.is_compressed() {
+        godot_error!("VoxelGeneratorGraph.{caller}: image must not be compressed");
+        return None;
+    }
+    if i64::try_from(width * height).unwrap_or(i64::MAX)
+        > crate::resources3::MAX_GENERATED_IMAGE_PIXELS
+    {
+        godot_error!("VoxelGeneratorGraph.{caller}: pixel count exceeds the script workload limit");
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Compile `graph` and bake from it, with the failures of either as messages.
+fn bake_sphere<R>(
+    graph: &voxel_core::generators::graph::Graph,
+    bake: impl FnOnce(
+        &voxel_core::generators::graph::CompiledGraph,
+    ) -> Result<R, voxel_core::generators::graph::SphereBakeError>,
+) -> Result<R, String> {
+    voxel_core::generators::graph::CompiledGraph::compile(graph)
+        .map_err(|error| graph_compile_error_report(&error).1)
+        .and_then(|compiled| bake(&compiled).map_err(|error| error.to_string()))
 }
 
 /// Interval estimate of the graph's SDF output over the axis-aligned box with

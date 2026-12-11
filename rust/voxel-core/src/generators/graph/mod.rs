@@ -25,10 +25,14 @@ pub mod expression_node;
 pub mod generator_graph;
 pub mod image;
 pub mod runtime;
+pub mod sphere_bake;
 
 pub use generator_graph::GraphGenerator;
 pub use runtime::{
     graph_to_json, node_kind_from_spec, node_kind_to_spec, optional_graph_port, CompiledGraph,
     CompiledScratch, Graph, GraphInputs, GraphNode, GraphNodeId, GraphOutput, GraphParam,
     GraphPort, GraphScratch, NodeKind, NodeSpec, TopoError,
+};
+pub use sphere_bake::{
+    bake_sphere_bumpmap, bake_sphere_normalmap, panorama_direction, SphereBakeError,
 };

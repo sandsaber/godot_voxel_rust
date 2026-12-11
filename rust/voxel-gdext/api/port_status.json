@@ -359,16 +359,18 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelGeneratorGraph",
-   "evidence": "Feasible pinned subset implemented and tested: clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range via core interval analysis, raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, all seven pinned members with validation (use_xz_caching is wired to the core XZ-prefix cache flag with output-equivalence tested; the other six are stored-but-inert pending core culling/texture/execution-map support), TEXTURE_MODE constants and the node_name_changed signal declaration. Remaining blockers: bake_sphere_bumpmap/bake_sphere_normalmap need panorama baking support absent from the core, and get_main_function requires the VoxelGraphFunction registry rework (separate stage).",
+   "evidence": "Feasible pinned subset implemented and tested: clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range via core interval analysis, raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, and the two sphere bakes (bake_sphere_bumpmap and bake_sphere_normalmap sample the SDF on a sphere in panorama projection, one row of the image as one graph slice, in voxel-core). use_xz_caching is wired to the core XZ-prefix cache flag with output-equivalence tested; the other six properties are stored but steer nothing pending core culling, texture and execution-map support. TEXTURE_MODE constants and the node_name_changed signal are declared. Remaining blocker: get_main_function requires the VoxelGraphFunction registry rework (separate stage).",
    "source_paths": [
     "upstream:doc/classes/VoxelGeneratorGraph.xml",
-    "rust/voxel-gdext/src/voxel_buffer.rs"
+    "rust/voxel-gdext/src/voxel_buffer.rs",
+    "rust/voxel-core/src/generators/graph/sphere_bake.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_compile_report_maps_topology_errors_to_node_ids",
     "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_raycast_sdf_approx_hits_sphere_within_stride",
     "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_debug_analyze_range_returns_constant_interval",
-    "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_waves_preset_compiles_and_produces_wavy_sdf"
+    "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_waves_preset_compiles_and_produces_wavy_sdf",
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_graph_sphere_bakes"
    ]
   },
   {

@@ -101,6 +101,44 @@ then evaluated per block on worker threads).
 | `compile_graph()` | `true` if the graph compiles (no cycles / dangling ports). |
 | `get_graph_json()` / `set_graph_json(json)` | Compact interchange. `set_graph_json` parses `{"nodes":[{"kind":...,"a":...,"value":...}]}`. |
 | `sample_sphere_sdf(cx, cy, cz, r, px, py, pz)` | Standalone helper: builds a sphere-SDF graph and samples it. Negative = inside, `NaN` on compile failure. |
+| `compile()` | Compiles and returns `{success, node_id, message}`. |
+| `generate_block(out_buffer, origin_in_voxels, lod)` | Runs the graph into a `VoxelBuffer`. |
+| `debug_analyze_range(min_pos, max_pos)` | Interval estimate of the SDF over a box, as `Vector2(min, max)`. |
+| `raycast_sdf_approx(ray_origin, ray_end, stride)` | Distance along the ray where the SDF first turns negative, within `stride`; `-1.0` when it never does. |
+| `generate_image_from_sdf(im, transform, size)` | Writes the SDF over a plane into a float image. |
+| `bake_sphere_bumpmap(im, ref_radius, sdf_min, sdf_max)` | Height map of the SDF over a sphere, in panorama projection. |
+| `bake_sphere_normalmap(im, ref_radius, strength)` | Normal map of the same surface. |
+| `debug_load_waves_preset()` | Replaces the graph with a built-in sin-waves terrain. |
+| `debug_measure_microseconds_per_voxel(use_singular_queries)` | Indicative timing of the graph. |
+
+### Bakes over a sphere
+
+A generator that makes a planet can bake two maps a shader uses to sharpen
+it seen from far away. Both sample the graph's signed distance on the sphere
+of `ref_radius` around the origin and write an image in panorama projection:
+the image wraps the sphere once along its width, with the south pole on its
+top row and the north pole on its bottom row.
+
+`bake_sphere_bumpmap(im, ref_radius, sdf_min, sdf_max)` writes a height map:
+each pixel is the distance brought from `sdf_min..sdf_max` to `0..1` and
+turned around, so the brighter it is, the closer the surface.
+`bake_sphere_normalmap(im, ref_radius, strength)` writes a normal map: each
+normal comes from the distance at the pixel and half a pixel east and north
+of it, and a normal pointing straight out of the sphere is `(0.5, 0.5, 1)`.
+The greater `strength`, the more a slope tilts the normals; a negative value
+turns them the other way.
+
+```gdscript
+# `graph` makes a planet: its signed distance is negative inside it.
+var bump := Image.create(256, 256, false, Image.FORMAT_RF)
+graph.bake_sphere_bumpmap(bump, 500.0, -30.0, 30.0)
+var normals := Image.create(256, 256, false, Image.FORMAT_RGBAF)
+graph.bake_sphere_normalmap(normals, 500.0, 1.0)
+```
+
+The image must not be compressed, and may have at most 65 536 pixels, as for
+`generate_image_from_sdf`. A graph that does not compile or has no SDF
+output writes nothing.
 
 ```gdscript
 # Smooth-union of a plane at y=0 and a sphere of radius 10 at the origin.
