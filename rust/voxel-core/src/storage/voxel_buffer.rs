@@ -1485,6 +1485,112 @@ impl VoxelBuffer {
         Ok(dst)
     }
 
+    /// Inclusive `min` and `max`, in local voxel coordinates, of the voxels
+    /// whose value differs between `self` and `other` in any channel; `None`
+    /// when both hold the same voxels. Buffers of different sizes differ over
+    /// both. Voxel metadata is not compared.
+    ///
+    /// Equal rows of equal layout are skipped with one comparison, so a buffer
+    /// that changed in one corner costs a few comparisons per channel.
+    pub fn difference_bounds(&self, other: &VoxelBuffer) -> Option<(Vector3i, Vector3i)> {
+        if self.size != other.size {
+            let largest = self.size.max(other.size) - Vector3i::splat(1);
+            if largest.x < 0 || largest.y < 0 || largest.z < 0 {
+                return None;
+            }
+            return Some((Vector3i::zero(), largest));
+        }
+        let size = self.size;
+        if size.x <= 0 || size.y <= 0 || size.z <= 0 {
+            return None;
+        }
+        let (sx, sy, sz) = (size.x as usize, size.y as usize, size.z as usize);
+        let mut minimum = Vector3i::splat(i32::MAX);
+        let mut maximum = Vector3i::splat(i32::MIN);
+        for channel in 0..MAX_CHANNELS {
+            let a = &self.channels[channel];
+            let b = &other.channels[channel];
+            let a_uniform = a.compression != Compression::None;
+            let b_uniform = b.compression != Compression::None;
+            if a_uniform && b_uniform {
+                if a.defval != b.defval {
+                    return Some((Vector3i::zero(), size - Vector3i::splat(1)));
+                }
+                continue;
+            }
+            if a.depth != b.depth {
+                // Same values at different widths: compare decoded.
+                for x in 0..sx {
+                    for y in 0..sy {
+                        for z in 0..sz {
+                            if self.get_voxel(x as i32, y as i32, z as i32, channel)
+                                != other.get_voxel(x as i32, y as i32, z as i32, channel)
+                            {
+                                minimum = minimum.min(Vector3i::new(x as i32, y as i32, z as i32));
+                                maximum = maximum.max(Vector3i::new(x as i32, y as i32, z as i32));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let width = a.depth.byte_count() as usize;
+            // A uniform channel is a row of one voxel.
+            let a_uniform_bytes = a.defval.to_le_bytes();
+            let b_uniform_bytes = b.defval.to_le_bytes();
+            let a_bytes: &[u8] = if a_uniform {
+                &a_uniform_bytes[..width]
+            } else {
+                a.data.as_bytes()
+            };
+            let b_bytes: &[u8] = if b_uniform {
+                &b_uniform_bytes[..width]
+            } else {
+                b.data.as_bytes()
+            };
+            let a_stride = if a_uniform { 0 } else { width };
+            let b_stride = if b_uniform { 0 } else { width };
+            let row_bytes = sy * width;
+            for z in 0..sz {
+                for x in 0..sx {
+                    let base = sy * (x + sx * z);
+                    // Equal materialized rows are the common case.
+                    if !a_uniform
+                        && !b_uniform
+                        && a_bytes[base * width..][..row_bytes]
+                            == b_bytes[base * width..][..row_bytes]
+                    {
+                        continue;
+                    }
+                    let a_row = &a_bytes[base * a_stride..];
+                    let b_row = &b_bytes[base * b_stride..];
+                    let mut span: Option<(usize, usize)> = None;
+                    for y in 0..sy {
+                        if a_row[y * a_stride..].starts_with(&b_row[y * b_stride..][..width]) {
+                            continue;
+                        }
+                        span = Some(match span {
+                            Some((first, _)) => (first, y),
+                            None => (y, y),
+                        });
+                    }
+                    if let Some((first, last)) = span {
+                        for y in [first, last] {
+                            let voxel = Vector3i::new(x as i32, y as i32, z as i32);
+                            minimum = minimum.min(voxel);
+                            maximum = maximum.max(voxel);
+                        }
+                    }
+                }
+            }
+            if minimum == Vector3i::zero() && maximum == size - Vector3i::splat(1) {
+                // Nothing outside remains.
+                break;
+            }
+        }
+        (minimum != Vector3i::splat(i32::MAX)).then_some((minimum, maximum))
+    }
+
     /// Copy a rectangular area of one channel from `other`. Matches the C++
     /// `copy_channel_from(other, src_min, src_max, dst_min, channel)` overload.
     pub fn copy_channel_from_area(
@@ -2216,6 +2322,118 @@ mod tests {
         vb.set_voxel_f(0.5, 0, 0, 0, ChannelId::Sdf.index());
         let back = vb.get_voxel_f(0, 0, 0, ChannelId::Sdf.index());
         assert!((back - 0.5).abs() < 0.02, "got {back}");
+    }
+
+    #[test]
+    fn difference_bounds_follows_the_changed_voxels() {
+        let size = Vector3i::new(4, 5, 6);
+        let reference = VoxelBuffer::with_size(size);
+        let type_channel = ChannelId::Type.index();
+        assert_eq!(reference.difference_bounds(&reference), None);
+
+        // One voxel of a materialized channel.
+        let mut changed = reference.copy_to_owned();
+        changed.set_voxel(3, 1, 2, 3, type_channel);
+        assert_eq!(
+            changed.difference_bounds(&reference),
+            Some((Vector3i::new(1, 2, 3), Vector3i::new(1, 2, 3)))
+        );
+        assert_eq!(
+            reference.difference_bounds(&changed),
+            Some((Vector3i::new(1, 2, 3), Vector3i::new(1, 2, 3))),
+            "the comparison goes both ways"
+        );
+
+        // Two channels: the bounds enclose every changed voxel.
+        changed.set_voxel_f(1.0, 3, 0, 0, ChannelId::Sdf.index());
+        assert_eq!(
+            changed.difference_bounds(&reference),
+            Some((Vector3i::new(1, 0, 0), Vector3i::new(3, 2, 3)))
+        );
+    }
+
+    #[test]
+    fn difference_bounds_compares_uniform_channels_by_value() {
+        let reference = VoxelBuffer::with_size(Vector3i::new(3, 3, 3));
+        let type_channel = ChannelId::Type.index();
+
+        // Same values, one side materialized.
+        let mut same = reference.copy_to_owned();
+        same.decompress_channel(type_channel);
+        assert_eq!(same.channel_compression(type_channel), Compression::None);
+        assert_eq!(same.difference_bounds(&reference), None);
+
+        // One voxel written back as the default is still no difference.
+        same.set_voxel(0, 2, 1, 0, type_channel);
+        assert_eq!(same.difference_bounds(&reference), None);
+
+        // A differing voxel against the uniform value.
+        same.set_voxel(4, 2, 2, 2, type_channel);
+        assert_eq!(
+            same.difference_bounds(&reference),
+            Some((Vector3i::new(2, 2, 2), Vector3i::new(2, 2, 2)))
+        );
+
+        // Two uniform values that differ: the whole buffer.
+        let mut other = VoxelBuffer::with_size(Vector3i::new(3, 3, 3));
+        other.clear_channel(type_channel, 9);
+        assert_eq!(
+            other.difference_bounds(&reference),
+            Some((Vector3i::zero(), Vector3i::splat(2)))
+        );
+    }
+
+    #[test]
+    fn difference_bounds_handles_other_widths_and_sizes() {
+        // Two uniform defaults agree whatever the depth.
+        let mut narrow = VoxelBuffer::with_size(Vector3i::new(2, 2, 2));
+        narrow.set_channel_depth(ChannelId::Type.index(), ChannelDepth::Bit8);
+        let mut wide = VoxelBuffer::with_size(Vector3i::new(2, 2, 2));
+        wide.set_channel_depth(ChannelId::Type.index(), ChannelDepth::Bit32);
+        assert_eq!(wide.difference_bounds(&narrow), None);
+
+        wide.set_voxel(300, 1, 1, 0, ChannelId::Type.index());
+        assert_eq!(
+            wide.difference_bounds(&narrow),
+            Some((Vector3i::new(1, 1, 0), Vector3i::new(1, 1, 0)))
+        );
+        // Same bytes, another value: the narrow side lost the high byte.
+        narrow.set_voxel(300, 1, 1, 0, ChannelId::Type.index());
+        assert_eq!(narrow.get_voxel(1, 1, 0, ChannelId::Type.index()), 44);
+        assert_eq!(
+            wide.difference_bounds(&narrow),
+            Some((Vector3i::new(1, 1, 0), Vector3i::new(1, 1, 0)))
+        );
+        wide.set_voxel(44, 1, 1, 0, ChannelId::Type.index());
+        assert_eq!(wide.difference_bounds(&narrow), None);
+
+        // Buffers of different sizes differ over both.
+        let bigger = VoxelBuffer::with_size(Vector3i::new(4, 1, 2));
+        assert_eq!(
+            bigger.difference_bounds(&narrow),
+            Some((Vector3i::zero(), Vector3i::new(3, 1, 1)))
+        );
+    }
+
+    #[test]
+    fn difference_bounds_finds_changes_far_apart_in_a_large_block() {
+        // Rows that are the same are skipped whole: a change in the first row
+        // and one in the last are both found between them.
+        let size = Vector3i::splat(32);
+        let sdf = ChannelId::Sdf.index();
+        let mut block = VoxelBuffer::with_size(size);
+        let bytes = block.channel_bytes_mut(sdf);
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let mut changed = block.copy_to_owned();
+        assert_eq!(changed.difference_bounds(&block), None);
+        changed.set_voxel(7, 0, 1, 0, ChannelId::Type.index());
+        changed.set_voxel(7, 31, 30, 31, ChannelId::Type.index());
+        assert_eq!(
+            changed.difference_bounds(&block),
+            Some((Vector3i::new(0, 1, 0), Vector3i::new(31, 30, 31)))
+        );
     }
 
     #[test]

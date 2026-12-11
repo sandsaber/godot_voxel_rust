@@ -84,6 +84,12 @@ makes no changes. The source snapshot is limited to 16,777,216 voxels;
 oversized requests report an error. Only voxels inside the brush sphere are
 changed, including when the sphere crosses a data-block boundary.
 
+After a brush, only the meshes around the voxels whose value changed are
+built again, at every level of detail, whatever the size of the data blocks
+the brush overlaps: a small brush costs a handful of meshes, where one mesh
+per block it touches can be dozens. A brush that writes the values already
+there builds none.
+
 ## Brushes that do not stall: `do_sphere_async` and `do_graph`
 
 Both are only on `VoxelToolLodTerrain`.

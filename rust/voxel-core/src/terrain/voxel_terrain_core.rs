@@ -3518,6 +3518,9 @@ impl VoxelTerrainCore {
     /// change, so brushes and pastes should go through this rather than one
     /// [`try_edit_voxel`] per voxel. [`AreaEditOutcome::edited_blocks`] lists
     /// the level-0 blocks `editor` changed.
+    ///
+    /// Only the meshes the changed voxels reach are invalidated, wherever the
+    /// editor wrote them: an edit that changes no value queues none.
     pub fn try_edit_voxels(
         &mut self,
         area: &Box3i,
@@ -3792,7 +3795,11 @@ impl VoxelTerrainCore {
         };
         // Meshes are invalidated over the true extent of the blocks, at their
         // own levels.
-        self.publish_area_edit_in(prepared_edit, minimum, maximum - Vector3i::splat(1), false)
+        self.publish_area_edit_in(
+            prepared_edit,
+            Some((minimum, maximum - Vector3i::splat(1))),
+            false,
+        )
     }
 
     /// Publish a prepared area edit: every viewed mesh it reaches is
@@ -3814,35 +3821,24 @@ impl VoxelTerrainCore {
             );
         }
 
-        // Meshes are invalidated around the blocks that changed, which can be
-        // narrower than the requested area.
-        let mut minimum = Vector3i::splat(i32::MAX);
-        let mut maximum = Vector3i::splat(i32::MIN);
-        for (location, _) in prepared_edit.edited_blocks() {
-            minimum = minimum.min(location.position);
-            maximum = maximum.max(location.position);
-        }
-        let (mesh_voxel_min, mesh_voxel_max) =
-            block_range_to_voxel_range(minimum, maximum, self.data.block_size_po2())?;
-        self.publish_area_edit_in(
-            prepared_edit,
-            mesh_voxel_min,
-            mesh_voxel_max,
-            record_edited_area,
-        )
+        // Meshes are invalidated around the voxels that changed: narrower
+        // than the requested area when the editor only wrote part of it, and
+        // than their blocks when it wrote a corner of each. No value changed:
+        // no mesh can.
+        let mesh_voxel_range = prepared_edit.changed_voxel_range();
+        self.publish_area_edit_in(prepared_edit, mesh_voxel_range, record_edited_area)
     }
 
-    /// [`Self::publish_area_edit`] over an explicit voxel range: meshes are
-    /// invalidated around `[mesh_voxel_min, mesh_voxel_max]` at every level.
+    /// [`Self::publish_area_edit`] over an explicit inclusive voxel range, at
+    /// every level; `None` reaches no mesh.
     fn publish_area_edit_in(
         &mut self,
         prepared_edit: crate::storage::voxel_data::PreparedSharedVoxelDataBoxEdit,
-        mesh_voxel_min: Vector3i,
-        mesh_voxel_max: Vector3i,
+        mesh_voxel_range: Option<(Vector3i, Vector3i)>,
         record_edited_area: bool,
     ) -> Result<Option<AreaEditOutcome>, VoxelTerrainRuntimeError> {
         let Some(publication) =
-            self.prepare_area_edit_publication(prepared_edit, mesh_voxel_min, mesh_voxel_max)?
+            self.prepare_area_edit_publication(prepared_edit, mesh_voxel_range)?
         else {
             return Ok(None);
         };
@@ -4577,18 +4573,17 @@ impl VoxelTerrainCore {
         else {
             return Ok(None);
         };
-        self.prepare_area_edit_publication(prepared_edit, position, position)
+        self.prepare_area_edit_publication(prepared_edit, Some((position, position)))
     }
 
     /// Publishes a prepared area edit: mesh state, residency bookkeeping and
     /// the storage transaction are all staged before anything becomes visible.
-    /// Meshes are invalidated around the voxel range
-    /// `[mesh_voxel_min, mesh_voxel_max]`.
+    /// Meshes are invalidated around the inclusive voxel range
+    /// `[mesh_voxel_min, mesh_voxel_max]`, at every level.
     fn prepare_area_edit_publication(
         &mut self,
         mut prepared_edit: PreparedSharedVoxelDataBoxEdit,
-        mesh_voxel_min: Vector3i,
-        mesh_voxel_max: Vector3i,
+        mesh_voxel_range: Option<(Vector3i, Vector3i)>,
     ) -> Result<Option<PreparedVoxelEditPublication>, VoxelTerrainRuntimeError> {
         let mut inserted_data_locations = Vec::new();
         inserted_data_locations
@@ -4694,6 +4689,10 @@ impl VoxelTerrainCore {
         let mut next_request_generation = self.next_request_generation;
         let mut next_mesh_revision = self.next_mesh_revision;
         for (lod_index, queue_additions) in queue_additions.iter_mut().enumerate() {
+            // No changed voxel: every queue stays empty below.
+            let Some((mesh_voxel_min, mesh_voxel_max)) = mesh_voxel_range else {
+                break;
+            };
             let (minimum, maximum, candidate_count) = checked_edit_mesh_block_bounds(
                 mesh_voxel_min,
                 mesh_voxel_max,

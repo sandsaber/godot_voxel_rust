@@ -1164,6 +1164,173 @@ fn batch_box_edit_fills_inclusive_bounds() {
     );
 }
 
+/// Views the LOD-0 meshes of the blocks `range` holds, and the one LOD-1 mesh
+/// that covers them all.
+fn view_edit_meshes(core: &mut VoxelTerrainCore, range: std::ops::RangeInclusive<i32>) {
+    for z in range.clone() {
+        for y in range.clone() {
+            for x in range.clone() {
+                reset_viewed_edit_mesh(core, Vector3i::new(x, y, z), 0);
+            }
+        }
+    }
+    reset_viewed_edit_mesh(core, Vector3i::zero(), 1);
+}
+
+fn brush(
+    center: crate::math::Vector3f,
+    radius: f32,
+) -> impl FnMut(&mut VoxelBuffer, Vector3i) -> bool {
+    move |voxels, _origin| {
+        crate::edition::do_sphere(
+            voxels,
+            ChannelId::Type.index(),
+            crate::edition::EditMode::Set,
+            7,
+            center,
+            radius,
+        );
+        true
+    }
+}
+
+#[test]
+fn a_brush_edit_reaches_the_meshes_around_what_it_changed() {
+    let mut core = make_edit_core_with_lods(2);
+    view_edit_meshes(&mut core, -1..=1);
+    let outcome = core
+        .try_edit_voxels(
+            // The whole block the brush is in.
+            &Box3i::new(Vector3i::zero(), Vector3i::splat(core.data_block_size())),
+            &mut brush(crate::math::Vector3f::splat(8.0), 3.0),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.edited_blocks.len(), 1);
+    // The 27 meshes around the block do not all change: only the one holding
+    // the brush, and the coarser mesh above it.
+    let expected = vec![
+        MeshBlockLocation::new(Vector3i::zero(), 0),
+        MeshBlockLocation::new(Vector3i::zero(), 1),
+    ];
+    assert_eq!(outcome.affected_mesh_blocks, expected);
+    assert_eq!(requested_mesh_locations(&core), expected);
+}
+
+#[test]
+fn a_brush_across_block_corners_reaches_each_mesh_it_enters() {
+    let mut core = make_edit_core_with_lods(2);
+    view_edit_meshes(&mut core, 0..=1);
+    let outcome = core
+        .try_edit_voxels(
+            &Box3i::new(Vector3i::zero(), Vector3i::splat(core.data_block_size())),
+            // The corner where eight blocks meet.
+            &mut brush(
+                crate::math::Vector3f::splat(core.data_block_size() as f32),
+                2.0,
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.edited_blocks.len(), 1);
+    let mut expected: Vec<_> = (0..=1)
+        .flat_map(|x| {
+            (0..=1).flat_map(move |y| {
+                (0..=1).map(move |z| MeshBlockLocation::new(Vector3i::new(x, y, z), 0))
+            })
+        })
+        .collect();
+    expected.push(MeshBlockLocation::new(Vector3i::zero(), 1));
+    assert_eq!(outcome.affected_mesh_blocks, expected);
+}
+
+#[test]
+fn an_edit_that_changes_no_value_reaches_no_mesh() {
+    let mut core = make_edit_core_with_lods(2);
+    view_edit_meshes(&mut core, -1..=1);
+    let outcome = core
+        .try_edit_voxels(
+            &Box3i::new(Vector3i::new(1, 1, 1), Vector3i::new(4, 4, 4)),
+            &mut |voxels: &mut VoxelBuffer, _origin| {
+                // The block is empty: its type voxels already hold 0.
+                voxels.fill_area(
+                    0,
+                    Vector3i::zero(),
+                    Vector3i::splat(15),
+                    ChannelId::Type.index(),
+                );
+                true
+            },
+        )
+        .unwrap()
+        .unwrap();
+    // The block is still edited: it is marked and saved like any other.
+    assert_eq!(outcome.edited_blocks.len(), 1);
+    assert!(core
+        .data()
+        .block_snapshot(Vector3i::zero(), 0)
+        .is_some_and(|block| block.is_modified() && block.is_edited()));
+    assert!(outcome.affected_mesh_blocks.is_empty());
+    assert!(requested_mesh_locations(&core).is_empty());
+}
+
+#[test]
+fn a_one_voxel_area_edit_is_its_own_range() {
+    // Its block is not copied to find narrower: the voxel is the range.
+    let written = Vector3i::new(5, 6, 7);
+    let mut area = make_edit_core_with_lods(2);
+    view_edit_meshes(&mut area, -1..=1);
+    let outcome = area
+        .try_edit_voxels(
+            &Box3i::new(written, Vector3i::splat(1)),
+            &mut |voxels: &mut VoxelBuffer, _origin| {
+                voxels.set_voxel(9, 5, 6, 7, ChannelId::Type.index());
+                true
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.edited_blocks.len(), 1);
+
+    let mut single = make_edit_core_with_lods(2);
+    view_edit_meshes(&mut single, -1..=1);
+    let reference = single
+        .try_edit_voxel(9, written, ChannelId::Type.index())
+        .unwrap()
+        .unwrap();
+    assert_eq!(reference.affected_mesh_blocks.len(), 2, "a mesh per level");
+    assert_eq!(outcome.affected_mesh_blocks, reference.affected_mesh_blocks);
+}
+
+#[test]
+fn meshes_follow_what_the_editor_wrote_even_outside_the_area() {
+    // One voxel written at the far corner of the block, through an area that
+    // does not hold it.
+    let written = Vector3i::splat(14);
+    let mut outside = make_edit_core_with_lods(2);
+    view_edit_meshes(&mut outside, -1..=1);
+    let outcome = outside
+        .try_edit_voxels(
+            &Box3i::new(Vector3i::new(0, 0, 0), Vector3i::new(2, 1, 1)),
+            &mut |voxels: &mut VoxelBuffer, _origin| {
+                voxels.set_voxel(9, 14, 14, 14, ChannelId::Type.index());
+                true
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    // The same voxel through the single-voxel path.
+    let mut single = make_edit_core_with_lods(2);
+    view_edit_meshes(&mut single, -1..=1);
+    let reference = single
+        .try_edit_voxel(9, written, ChannelId::Type.index())
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.affected_mesh_blocks, reference.affected_mesh_blocks);
+    assert_eq!(outcome.affected_mesh_blocks.len(), 2, "a mesh per level");
+}
+
 #[test]
 fn batch_paste_copies_source_buffer_into_lod0() {
     use crate::storage::VoxelBuffer;

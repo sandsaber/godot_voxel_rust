@@ -529,6 +529,9 @@ pub(crate) struct PreparedSharedVoxelDataBoxEdit {
     /// commit.
     edited_blocks: Vec<(BlockLocation, u64)>,
     inserted_locations: Vec<BlockLocation>,
+    /// Level-0 voxels whose value an edit changed. `None` when none did, and
+    /// for a refresh, which the caller ranges itself.
+    changed_voxels: Option<Box3i>,
 }
 
 /// The edit state of a block, kept across a refresh.
@@ -2064,6 +2067,7 @@ impl SharedVoxelData {
         // parents are written next.
         let mut frontier: Vec<usize> = Vec::new();
         let mut lod0_draft_count = 0usize;
+        let mut changed_voxels = None;
         let last_voxel = area.position + area.size - Vector3i::splat(1);
 
         for lod_index in 0..lod_count {
@@ -2122,9 +2126,39 @@ impl SharedVoxelData {
                     block.set_voxels(voxels);
                 }
                 // Unchanged blocks are dropped here: nothing below sees them.
+                // Which meshes an edit reaches follows the voxels it changes,
+                // so each edited block is kept as it was, to be compared. One
+                // voxel is its own range: its block is not copied.
+                let is_edit = lod_index == 0 && !operation.keep_states();
+                let single_voxel = area.size == Vector3i::splat(1);
+                let before = (is_edit && !single_voxel)
+                    .then(|| block.voxels().try_copy_to_owned().ok())
+                    .flatten();
                 if !operation.write_block(block.voxels_mut(), block_bounds.min_pos, lod_index as u8)
                 {
                     continue;
+                }
+                if is_edit {
+                    // The bounds are local to the block.
+                    let origin = block_bounds.min_pos;
+                    let changed = match before {
+                        Some(before) => {
+                            before.difference_bounds(block.voxels()).map(|(min, max)| {
+                                Box3i::from_min_max(origin + min, origin + max + Vector3i::splat(1))
+                            })
+                        }
+                        // A block that could not be copied counts as whole.
+                        None if !single_voxel => Some(Box3i::new(
+                            block_bounds.min_pos,
+                            Vector3i::splat(block_size_i32),
+                        )),
+                        None => Some(area),
+                    };
+                    changed_voxels = match (changed_voxels, changed) {
+                        (Some(a), Some(b)) => Some(Box3i::get_bounding_box(a, b)),
+                        (None, Some(changed)) | (Some(changed), None) => Some(changed),
+                        (None, None) => None,
+                    };
                 }
                 if operation.keep_states() {
                     // A block the operation brings in stays generated.
@@ -2333,6 +2367,7 @@ impl SharedVoxelData {
             transaction,
             edited_blocks,
             inserted_locations,
+            changed_voxels,
         }))
     }
 
@@ -3224,8 +3259,16 @@ impl SharedVoxelDataTransactionBlockSnapshot {
 }
 
 impl PreparedSharedVoxelDataBoxEdit {
-    pub(crate) fn edited_blocks(&self) -> &[(BlockLocation, u64)] {
-        &self.edited_blocks
+    /// Inclusive range of the level-0 voxels whose value the edit changed:
+    /// what an edit of a few voxels changes is far less than the blocks it
+    /// touches. `None` when no value changed, and for a refresh.
+    pub(crate) fn changed_voxel_range(&self) -> Option<(Vector3i, Vector3i)> {
+        self.changed_voxels.map(|changed| {
+            (
+                changed.position,
+                changed.position + changed.size - Vector3i::splat(1),
+            )
+        })
     }
 
     /// Takes the edited level-0 blocks out, leaving none behind.
