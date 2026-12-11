@@ -133,7 +133,8 @@ persistence), `voxel_tool.tscn` (buffer/terrain/LOD tools and the baked mesh
 SDF), `mesher_api.tscn` (mesher build/material/palette behavior and
 `VoxelRaycastResult` members), `instancer_library.tscn` (an instancer taking
 its items from a `VoxelInstanceLibrary`: mesh levels of detail, removals,
-edits under the instances) and `modifiers.tscn` (sphere and mesh modifiers
+edits under the instances, its debug draw and scene dump) and
+`modifiers.tscn` (sphere and mesh modifiers
 changing a `VoxelLodTerrain`). Requires `godot` (4.7+) on `PATH`.
 
 ## Conventions

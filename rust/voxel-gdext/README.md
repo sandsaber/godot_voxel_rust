@@ -12,7 +12,7 @@ in Godot 4.7+ and the paging/generation/meshing, editing, remeshing, RegionFiles
 persistence, transition masks, topology events, collision_surface paths and
 instancing run end-to-end. Canonical API compatibility is still partial: of the
 73 documented classes, 23 are complete, 40 are partial and 10 are deferred, and
-`api/compare_upstream.py` finds 66 methods, 46 properties, 3 signals and 22
+`api/compare_upstream.py` finds 61 methods, 46 properties, 3 signals and 22
 constants missing against the pinned commit. Sixteen declarations differ in
 the type of an argument or property: gdext cannot register an abstract base or
 make one extension class inherit another, so the binding takes or gives the
@@ -71,15 +71,15 @@ terrain.add_child(viewer)   # viewer must be a child of the terrain
 
 ### Verified
 
-Tested headless against Godot 4.7.1.stable on Linux x86_64 (2026-07-30).
-The `smoke_test/` Godot project ships ten runnable checks plus a driver script.
+Tested headless against Godot 4.7.2.stable on Linux x86_64 (2026-12-11).
+The `smoke_test/` Godot project ships eleven runnable checks plus a driver script.
 
 **Reproducing on a clean checkout** — the compiled library is a git-ignored build
 artifact, so build it first. The driver does everything:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 10 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 11 checks
 ./voxel-gdext/smoke_test/run_smoke_test.sh --release
 ```
 
@@ -111,6 +111,9 @@ It (1) `cargo build`s `voxel-gdext`, (2) copies the `.so`/`.dylib` next to the
   materials/palette modes/`generate_mesh_from_image` (orientation pinned),
   Blocky `build_mesh` with a library, palette properties, and
   `VoxelRaycastResult` member composition.
+- **`instancer_library.tscn`** — a `VoxelInstancer` taking its items from a
+  `VoxelInstanceLibrary`: mesh levels of detail by distance, removal scenes
+  and callbacks, instances under an edit, the debug draw and the scene dump.
 - **`voxel_tool.tscn`** — the buffer, terrain and LOD-terrain tools
   (sphere/box/hemisphere/paste, rays, channels) and `VoxelMeshSDF` baking a
   Godot mesh in four modes, painted with `do_mesh`.

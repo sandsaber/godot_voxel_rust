@@ -816,14 +816,16 @@ Scatters the items of a `VoxelInstanceLibrary` over a parent `VoxelTerrain` or `
 - `debug_get_instance_counts() -> Dictionary` — `{item id: count}`
 - `debug_get_block_infos(world_position: Vector3, item_id: int) -> Dictionary`
 - `remove_instances_in_sphere(center: Vector3, radius: f64)`
+- `debug_set_draw_enabled(enabled: bool)`, `debug_is_draw_enabled() -> bool` — show or hide the debug draw, a child `MeshInstance3D` of lines drawn through the terrain; off by default
+- `debug_set_draw_flag(flag: int, enabled: bool)`, `debug_get_draw_flag(flag: int) -> bool` — `DEBUG_DRAW_ALL_BLOCKS` draws a box around every block the node holds (orange-red when it holds no instance), `DEBUG_DRAW_EDITED_BLOCKS` a box around each block an edit of the terrain built again (green) and each block holding a removal nothing saved (yellow). An unknown flag is refused with an error.
+- `debug_dump_as_scene(fpath: String)` — saves what the node shows as a scene: a root named `VoxelInstancerRoot`, one child per MultiMesh item holding a `MultiMeshInstance3D` per block, with the item's mesh, look and instances. Scene items are left out, as upstream does.
 
 **Constants**
 
 `MAX_LOD = 8`, `UP_MODE_POSITIVE_Y = 0`, `UP_MODE_SPHERE = 1`,
 `DEBUG_DRAW_ALL_BLOCKS = 0`, `DEBUG_DRAW_EDITED_BLOCKS = 1`,
-`DEBUG_DRAW_FLAGS_COUNT = 2`. The `UP_MODE_*` and `DEBUG_DRAW_*` constants
-are the upstream ones, kept for scripts; their features (`up_mode`, debug
-drawing) are not implemented.
+`DEBUG_DRAW_FLAGS_COUNT = 2`. The `UP_MODE_*` constants are the upstream
+ones, kept for scripts; `up_mode` is not implemented.
 
 ### VoxelInstanceLibrary
 

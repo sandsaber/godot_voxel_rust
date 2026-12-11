@@ -2,7 +2,7 @@
 
 The instancer scatters items (trees, rocks, grass) over voxel surfaces.
 
-!!! note "Status: implemented, without collisions, fading and debug drawing"
+!!! note "Status: implemented, without collisions and fading"
     A `VoxelInstancer` takes its items from a `VoxelInstanceLibrary`, a
     resource that survives scene save/reload: a
     `VoxelInstanceLibraryMultiMeshItem` draws one `MultiMeshInstance3D` per
@@ -10,10 +10,11 @@ The instancer scatters items (trees, rocks, grass) over voxel surfaces.
     As a child of `VoxelTerrain` or `VoxelLodTerrain` the node streams one
     instance block per paged LOD0 mesh block, with levels of detail for the
     meshes, and follows edits of the terrain. It works on smooth and on
-    blocky terrain. Still missing from the upstream class: the collision
-    properties and bodies (they need the deferred physics path), fading and
-    the debug draw flags (they need the deferred GPU path), `up_mode` for
-    planet-shaped terrain, and `debug_dump_as_scene`.
+    blocky terrain. Its debug draw shows the blocks as boxes, and
+    `debug_dump_as_scene` saves what it shows as a scene. Still missing from
+    the upstream class: the collision properties and bodies (they need the
+    deferred physics path), fading and `up_mode` for planet-shaped terrain
+    (they need the deferred GPU path).
 
 ## VoxelInstancer
 
@@ -40,6 +41,11 @@ has none.
 | `debug_get_instance_counts()` | method | `{item id: count}` over the blocks. The id is the item's index, or its id in the library. |
 | `debug_get_block_infos(world_position, item_id)` | method | What the node holds in the block under `world_position` for an item: `lod_index`, `aabb`, `grid_position` and `allocated`; then `mesh_lod`, `instances` as transforms, `bodies` and `scenes`. The transforms come from what the node generated, so they read the same with and without a renderer. |
 | `remove_instances_in_sphere(center, radius)` | method | Removes every instance whose origin is in the sphere. `center` is in the node's own coordinates. |
+| `debug_set_draw_enabled(enabled)` | method | Shows or hides the debug draw: a child `MeshInstance3D` of lines drawn through the terrain. Off by default. |
+| `debug_is_draw_enabled()` | method | Whether the debug draw shows. |
+| `debug_set_draw_flag(flag, enabled)` | method | `DEBUG_DRAW_ALL_BLOCKS` draws a box around every block the node holds, orange-red when it holds no instance. `DEBUG_DRAW_EDITED_BLOCKS` draws a box around each block an edit built again (green) and each block holding a removal nothing saved (yellow). An unknown flag is refused with an error. |
+| `debug_get_draw_flag(flag)` | method | Whether a draw flag is set. |
+| `debug_dump_as_scene(fpath)` | method | Saves what the node shows as a scene: a root named `VoxelInstancerRoot`, one child per MultiMesh item with a `MultiMeshInstance3D` per block, with the item's mesh, look and instances. Scene items are left out. |
 
 ```gdscript
 # A library, in a script or saved as a resource.

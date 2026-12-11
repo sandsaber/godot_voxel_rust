@@ -212,7 +212,7 @@ eleven checks: `api_test.gd` (class registration + `#[func]` surface),
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
 persistence), 3-LOD variable LOD, blocky terrain, the voxel tools (with the
 baked mesh SDF), instancer streaming, the instancer library (items, mesh
-levels of detail, removals, edits), the mesher API (canonical mesher
+levels of detail, removals, edits, debug draw and scene dump), the mesher API (canonical mesher
 surface: paddings, build paths, palette modes, generate_mesh_from_image,
 raycast-result members), and the modifier nodes. Requires `godot` (4.7+) on
 `PATH`.

@@ -214,7 +214,7 @@ pub(crate) fn collect_debug_boxes(
     boxes
 }
 
-fn build_line_mesh(boxes: &[DebugBox]) -> Option<Gd<ArrayMesh>> {
+pub(crate) fn build_line_mesh(boxes: &[DebugBox]) -> Option<Gd<ArrayMesh>> {
     if boxes.is_empty() {
         return None;
     }

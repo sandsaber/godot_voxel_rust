@@ -9,8 +9,10 @@ use std::sync::Arc;
 use crate::resources3::MAX_MESH_LODS;
 use godot::classes::image::Format as ImageFormat;
 use godot::classes::multi_mesh::TransformFormat;
+use godot::classes::resource_saver::SaverFlags;
 use godot::classes::{
-    BoxMesh, Image, Material, Mesh, MultiMesh, MultiMeshInstance3D, Node3D, PackedScene,
+    BoxMesh, Image, Material, Mesh, MeshInstance3D, MultiMesh, MultiMeshInstance3D, Node, Node3D,
+    PackedScene, Resource, ResourceSaver,
 };
 use godot::prelude::*;
 use voxel_core::edition::voxel_tool::SdfRayHit;
@@ -1621,6 +1623,26 @@ struct MultiMeshIdentity {
 
 /// A block of the node, in units of its blocks: `(x, y, z, lod)`.
 type BlockKey = (i32, i32, i32, u8);
+/// A box of `size` around the block at `position`, the blocks being `unit`
+/// wide: a larger box stays centered on the block.
+fn block_debug_box(
+    position: Vector3i,
+    unit: f32,
+    size: f32,
+    color: [f32; 4],
+) -> crate::debug_draw::DebugBox {
+    let margin = (size - unit) * 0.5;
+    crate::debug_draw::DebugBox {
+        origin: [
+            position.x as f32 * unit - margin,
+            position.y as f32 * unit - margin,
+            position.z as f32 * unit - margin,
+        ],
+        size: [size, size, size],
+        color,
+    }
+}
+
 /// What tells an instance of a block apart from the same one after a new
 /// scatter: its item and where it stands.
 type InstanceKey = (u32, [u32; 3]);
@@ -1855,6 +1877,15 @@ pub struct VoxelInstancerGD {
     /// The seed and the density multiplier every scatter was made with. A
     /// change of either starts over.
     scatter_settings_seen: (u32, u32),
+    /// Whether the debug draw shows, and which of its flags are set.
+    debug_draw_enabled: bool,
+    debug_draw_flags: u32,
+    /// The lines of the debug draw, while it shows something.
+    debug_draw_node: Option<Gd<MeshInstance3D>>,
+    /// Whether the debug draw is out of date.
+    debug_draw_stale: bool,
+    /// The blocks an edit of the terrain scattered again since they loaded.
+    edited_blocks: HashSet<BlockKey>,
 }
 
 /// A node spawned for one streamed instance block: one `MultiMeshInstance3D`
@@ -1917,6 +1948,11 @@ impl INode3D for VoxelInstancerGD {
             wanted_revision: -1,
             removed_instances: HashMap::new(),
             scatter_settings_seen: (0, 1.0f32.to_bits()),
+            debug_draw_enabled: false,
+            debug_draw_flags: 0,
+            debug_draw_node: None,
+            debug_draw_stale: false,
+            edited_blocks: HashSet::new(),
         }
     }
 
@@ -2264,6 +2300,7 @@ impl VoxelInstancerGD {
             }
         }
         self.update_mesh_lods();
+        self.redraw_debug();
         self.resident_count()
     }
 
@@ -2399,6 +2436,92 @@ impl VoxelInstancerGD {
         dict
     }
 
+    /// Show or hide the debug draw of the node: the boxes of its blocks, as
+    /// the draw flags say. Off by default.
+    #[func]
+    fn debug_set_draw_enabled(&mut self, enabled: bool) {
+        self.debug_draw_enabled = enabled;
+        self.debug_draw_stale = true;
+        self.redraw_debug();
+    }
+
+    /// Whether the debug draw shows.
+    #[func]
+    fn debug_is_draw_enabled(&self) -> bool {
+        self.debug_draw_enabled
+    }
+
+    /// Set one of the draw flags: `DEBUG_DRAW_ALL_BLOCKS` draws a box around
+    /// every block the node holds, `DEBUG_DRAW_EDITED_BLOCKS` around those an
+    /// edit of the terrain scattered again (green) and those with a removal
+    /// nothing saved (yellow).
+    #[func]
+    fn debug_set_draw_flag(&mut self, flag: i64, enabled: bool) {
+        let Some(bit) = Self::draw_flag_bit(flag) else {
+            godot_error!(
+                "VoxelInstancer.debug_set_draw_flag: flag must be one of the DEBUG_DRAW_* constants"
+            );
+            return;
+        };
+        if enabled {
+            self.debug_draw_flags |= bit;
+        } else {
+            self.debug_draw_flags &= !bit;
+        }
+        self.debug_draw_stale = true;
+        self.redraw_debug();
+    }
+
+    /// Whether a draw flag is set.
+    #[func]
+    fn debug_get_draw_flag(&self, flag: i64) -> bool {
+        match Self::draw_flag_bit(flag) {
+            Some(bit) => self.debug_draw_flags & bit != 0,
+            None => {
+                godot_error!(
+                    "VoxelInstancer.debug_get_draw_flag: flag must be one of the DEBUG_DRAW_* constants"
+                );
+                false
+            }
+        }
+    }
+
+    /// Save what the node shows as a scene, at `fpath`: a root named
+    /// `VoxelInstancerRoot` with one child per MultiMesh item, holding a
+    /// `MultiMeshInstance3D` per block of its instances, with the mesh and
+    /// the look of the item. The meshes are bundled in the file. Scene items
+    /// are left out, as upstream does.
+    #[func]
+    fn debug_dump_as_scene(&self, fpath: GString) {
+        if fpath.is_empty() {
+            godot_error!("VoxelInstancer.debug_dump_as_scene: a file path is required");
+            return;
+        }
+        let root = self.dump_nodes();
+        let mut packed = PackedScene::new_gd();
+        let pack_error = packed.pack(&root);
+        if pack_error.ord() != 0 {
+            godot_error!(
+                "VoxelInstancer.debug_dump_as_scene: the scene could not be packed (error {})",
+                pack_error.ord()
+            );
+            root.free();
+            return;
+        }
+        let save_error = ResourceSaver::singleton()
+            .save_ex(&packed.upcast::<Resource>())
+            .path(&fpath)
+            .flags(SaverFlags::BUNDLE_RESOURCES)
+            .done();
+        if save_error.ord() != 0 {
+            godot_error!(
+                "VoxelInstancer.debug_dump_as_scene: the scene could not be saved (error {})",
+                save_error.ord()
+            );
+        }
+        root.free();
+    }
+
     /// Remove every instance whose origin is inside the sphere. `center` is
     /// in the node's own coordinates. What the item of each removed instance
     /// asks for happens to it. The removal lasts while the blocks stay
@@ -2451,6 +2574,8 @@ impl VoxelInstancerGD {
                 .collect();
             self.announce_removals(item_index, &of_item);
         }
+        // The blocks with a removal show in the debug draw.
+        self.debug_draw_stale |= !removed.is_empty();
     }
 }
 
@@ -2767,6 +2892,9 @@ impl VoxelInstancerGD {
             self.scatter_block_again(position, lod, block_size);
             self.block_mesh_revisions
                 .insert((position.x, position.y, position.z, lod), current);
+            self.debug_draw_stale |= self
+                .edited_blocks
+                .insert((position.x, position.y, position.z, lod));
         }
     }
 
@@ -2938,6 +3066,178 @@ impl VoxelInstancerGD {
         }
         self.removed_instances.remove(&key);
         self.block_mesh_revisions.remove(&key);
+        if self.edited_blocks.remove(&key) {
+            self.debug_draw_stale = true;
+        }
+    }
+
+    /// The bit of a draw flag in `debug_draw_flags`, or `None` with an error
+    /// when `flag` names none.
+    fn draw_flag_bit(flag: i64) -> Option<u32> {
+        u32::try_from(flag)
+            .ok()
+            .filter(|flag| *flag < Self::DEBUG_DRAW_FLAGS_COUNT as u32)
+            .map(|flag| 1 << flag)
+    }
+
+    /// Bring the lines of the debug draw in step with the blocks, when they
+    /// are out of date. Without the draw on, or a flag set, there are none.
+    fn redraw_debug(&mut self) {
+        if !self.debug_draw_stale {
+            return;
+        }
+        self.debug_draw_stale = false;
+        let shows = self.debug_draw_enabled && self.debug_draw_flags != 0;
+        let boxes = if shows {
+            self.debug_boxes()
+        } else {
+            Vec::new()
+        };
+        // The lines are the node's own: freed with it, or by the user.
+        self.debug_draw_node
+            .take_if(|node| !node.is_instance_valid());
+        if let Some(mesh) = crate::debug_draw::build_line_mesh(&boxes) {
+            if let Some(node) = &mut self.debug_draw_node {
+                node.set_mesh(&mesh);
+            } else {
+                let mut node = MeshInstance3D::new_alloc();
+                node.set_name("debug_blocks");
+                node.set_mesh(&mesh);
+                // Lines over the terrain, not shadows on it.
+                node.set_cast_shadows_setting(
+                    godot::classes::geometry_instance_3d::ShadowCastingSetting::OFF,
+                );
+                self.base_mut().add_child(&node);
+                self.debug_draw_node = Some(node);
+            }
+        } else if let Some(mut old) = self.debug_draw_node.take() {
+            self.base_mut().remove_child(&old);
+            old.queue_free();
+        }
+    }
+
+    /// The boxes of the debug draw, as its flags say: every block in green,
+    /// orange-red when it has no instance; the blocks an edit of the terrain
+    /// scattered again in green, and those with a removal nothing saved in
+    /// yellow. The last two are drawn a little larger than their block, so
+    /// they show over the first.
+    fn debug_boxes(&self) -> Vec<crate::debug_draw::DebugBox> {
+        const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+        const WITHOUT_INSTANCE: [f32; 4] = [1.0, 0.25, 0.0, 1.0];
+        const UNSAVED: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
+        let unit = self.parent_block_size().max(1) as f32;
+        let mut boxes = Vec::new();
+        if self.debug_draw_flags & (1 << Self::DEBUG_DRAW_ALL_BLOCKS) != 0 {
+            let mut blocks: Vec<(Vector3i, u8)> = self.instance_blocks.keys().collect();
+            blocks.sort_unstable_by_key(|(pos, lod)| (pos.x, pos.y, pos.z, *lod));
+            for (position, lod) in blocks {
+                let size = unit * (1u32 << lod) as f32;
+                let has_instances = self
+                    .instance_blocks
+                    .get(position, lod)
+                    .is_some_and(|block| !block.instances.is_empty());
+                boxes.push(block_debug_box(
+                    position,
+                    size,
+                    size,
+                    if has_instances {
+                        GREEN
+                    } else {
+                        WITHOUT_INSTANCE
+                    },
+                ));
+            }
+        }
+        if self.debug_draw_flags & (1 << Self::DEBUG_DRAW_EDITED_BLOCKS) != 0 {
+            let mut unsaved: Vec<BlockKey> = self
+                .removed_instances
+                .iter()
+                .filter(|(_, removed)| !removed.is_empty())
+                .map(|(key, _)| *key)
+                .collect();
+            unsaved.sort_unstable();
+            let mut edited: Vec<BlockKey> = self
+                .edited_blocks
+                .iter()
+                .filter(|key| !unsaved.contains(key))
+                .copied()
+                .collect();
+            edited.sort_unstable();
+            for (key, color) in edited
+                .iter()
+                .map(|key| (*key, GREEN))
+                .chain(unsaved.iter().map(|key| (*key, UNSAVED)))
+            {
+                let position = Vector3i::new(key.0, key.1, key.2);
+                // A little larger than the block, about the same on each
+                // side, so it shows over the box of the first flag.
+                let block_size = unit * (1u32 << key.3) as f32;
+                boxes.push(block_debug_box(
+                    position,
+                    block_size,
+                    block_size + unit * 0.04,
+                    color,
+                ));
+            }
+        }
+        boxes
+    }
+
+    /// The instances of the node as a tree of nodes, for
+    /// `debug_dump_as_scene`. The nodes belong to the caller.
+    fn dump_nodes(&self) -> Gd<Node3D> {
+        let mut root = Node3D::new_alloc();
+        root.set_name("VoxelInstancerRoot");
+        root.set_transform(self.base().get_transform());
+        let mut blocks: Vec<(Vector3i, u8)> = self.instance_blocks.keys().collect();
+        blocks.sort_unstable_by_key(|(pos, lod)| (pos.x, pos.y, pos.z, *lod));
+        for (item_index, look) in self.item_looks.iter().enumerate() {
+            if !matches!(look, ItemLook::MultiMesh(_)) {
+                continue;
+            }
+            let mut layer = Node3D::new_alloc();
+            layer.set_name(&format!("Item{item_index}"));
+            let mut holds_any = false;
+            for (position, lod) in blocks.iter().copied() {
+                let instances: Vec<BlockInstanceData> = self
+                    .instance_blocks
+                    .get(position, lod)
+                    .map(|block| {
+                        block
+                            .instances
+                            .iter()
+                            .filter(|instance| instance.item_index as usize == item_index)
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if instances.is_empty() {
+                    continue;
+                }
+                holds_any = true;
+                let mut node = self.multimesh_node(
+                    self.mesh_at(item_index, 0),
+                    &instances,
+                    &format!("block_{}_{}_{}", position.x, position.y, position.z),
+                );
+                self.apply_look(item_index, &mut node);
+                layer.add_child(&node);
+            }
+            if holds_any {
+                root.add_child(&layer);
+            } else {
+                layer.free();
+            }
+        }
+        // A scene saves the root's descendants, and only those it owns.
+        for child in root.get_children().iter_shared() {
+            let mut child = child.clone();
+            child.set_owner(&root.clone().upcast::<Node>());
+            for mut grandchild in child.get_children().iter_shared() {
+                grandchild.set_owner(&root.clone().upcast::<Node>());
+            }
+        }
+        root
     }
 
     /// Do what the item asks for its removed instances: put a scene in their

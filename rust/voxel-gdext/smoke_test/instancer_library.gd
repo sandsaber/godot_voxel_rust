@@ -97,6 +97,7 @@ func _ready() -> void:
 	await _check_mesh_levels()
 	await _check_removals()
 	await _check_edits()
+	await _check_debug_draw_and_dump()
 	_check_template_and_callback()
 
 	print("=== instancer library result: %d failure(s) ===" % failures)
@@ -298,6 +299,105 @@ func _check_edits() -> void:
 	_ok(
 		instancer.get_streamed_instance_count() > 0 and instancer.get_streamed_block_count() > 1,
 		"the rest of the terrain keeps its instances")
+
+
+## Vertices of the lines of the debug draw: a box of 12 edges holds 24.
+func debug_vertices() -> int:
+	var node = instancer.get_node_or_null("debug_blocks")
+	if node == null:
+		return 0
+	return node.mesh.surface_get_array_len(0)
+
+
+## How many vertices of the debug draw are yellow, and how many green.
+func debug_colors() -> Vector2i:
+	var node = instancer.get_node_or_null("debug_blocks")
+	if node == null:
+		return Vector2i.ZERO
+	var colors: PackedColorArray = node.mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	var yellow := 0
+	var green := 0
+	for color in colors:
+		if color.r > 0.9 and color.g > 0.9:
+			yellow += 1
+		elif color.g > 0.9 and color.r < 0.1:
+			green += 1
+	return Vector2i(green, yellow)
+
+
+## The debug draw shows a box per block the node holds, and, of those, the
+## blocks an edit of the terrain built again (green) and the ones holding a
+## removal nothing saved (yellow). The dump saves what the node shows.
+func _check_debug_draw_and_dump() -> void:
+	var blocks: int = instancer.get_streamed_block_count()
+	_ok(
+		not instancer.debug_is_draw_enabled()
+			and not instancer.debug_get_draw_flag(instancer.DEBUG_DRAW_ALL_BLOCKS)
+			and instancer.get_node_or_null("debug_blocks") == null,
+		"the debug draw is off by default")
+	instancer.debug_set_draw_enabled(true)
+	_ok(
+		instancer.debug_is_draw_enabled() and debug_vertices() == 0,
+		"on, without a flag, the debug draw shows nothing")
+	instancer.debug_set_draw_flag(instancer.DEBUG_DRAW_ALL_BLOCKS, true)
+	_ok(
+		debug_vertices() == 24 * blocks,
+		"a box per block of the node (%d of %d)" % [debug_vertices() / 24, blocks])
+	instancer.debug_set_draw_flag(instancer.DEBUG_DRAW_ALL_BLOCKS, false)
+	_ok(debug_vertices() == 0, "a flag taken back takes its boxes away")
+	instancer.debug_set_draw_flag(instancer.DEBUG_DRAW_EDITED_BLOCKS, true)
+	# The brush of the last check reached the four blocks around its corner,
+	# one of which also holds the removals of the one before.
+	var colors := debug_colors()
+	_ok(
+		debug_vertices() == 24 * 4 and colors == Vector2i(3 * 24, 1 * 24),
+		"the four blocks an edit built again, the one with a removal in yellow (%s)" % str(colors))
+	instancer.debug_set_draw_flag(instancer.DEBUG_DRAW_ALL_BLOCKS, true)
+	_ok(
+		debug_vertices() == 24 * (blocks + 4),
+		"both flags draw both sets (%d)" % debug_vertices())
+	instancer.debug_set_draw_flag(7, true)
+	_ok(
+		not instancer.debug_get_draw_flag(7) and debug_vertices() == 24 * (blocks + 4),
+		"an unknown flag is refused")
+	instancer.debug_set_draw_enabled(false)
+	_ok(
+		not instancer.debug_is_draw_enabled() and instancer.get_node_or_null("debug_blocks") == null,
+		"off takes the lines away")
+
+	var path := ProjectSettings.globalize_path("user://instancer_dump.tscn")
+	if FileAccess.file_exists(path):
+		DirAccess.remove_absolute(path)
+	instancer.debug_dump_as_scene("")
+	_ok(not FileAccess.file_exists(path), "a dump needs a file path")
+	instancer.debug_dump_as_scene(path)
+	var saved := FileAccess.file_exists(path)
+	_ok(saved, "the dump is saved")
+	if saved:
+		var dumped: Node = (load(path) as PackedScene).instantiate()
+		var multimeshes := 0
+		var instances := 0
+		var of_the_item := true
+		for layer in dumped.get_children():
+			for child in layer.get_children():
+				if child is MultiMeshInstance3D:
+					multimeshes += 1
+					instances += child.multimesh.instance_count
+					if not (child.multimesh.mesh is BoxMesh) or child.layers != 3 \
+							or child.cast_shadow != 0 or child.gi_mode != 2 \
+							or child.material_override == null:
+						of_the_item = false
+		var live: Dictionary = instancer.debug_get_instance_counts()
+		_ok(
+			String(dumped.name) == "VoxelInstancerRoot"
+				and multimeshes == instancer.get_streamed_block_count()
+				and of_the_item,
+			"the dump holds one MultiMesh per block of the item, with its mesh and look (%d)" % multimeshes)
+		_ok(
+			instances == int(live[4]),
+			"with every instance of the item (%d of %d)" % [instances, live[4]])
+		dumped.free()
+		DirAccess.remove_absolute(path)
 
 
 ## The scene of a MultiMesh item gives it its meshes, by the names of the

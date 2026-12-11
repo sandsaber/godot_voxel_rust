@@ -214,8 +214,8 @@ the plan):
       the library classes
 - [ ] **Stage 6 — Tools**: remaining `VoxelTool*` variants
 - [x] **Stage 7 — Instancing**: `VoxelInstancer`, instance-library items,
-      `VoxelMeshSDF` (collisions, fading and debug drawing of the instancer
-      stay deferred with the physics and GPU paths)
+      `VoxelMeshSDF` (collisions and fading of the instancer stay deferred
+      with the physics and GPU paths)
 - [ ] **Stage 8 — Aux**: `VoxelBoxMover`, `VoxelAStarGrid3D`,
       `VoxelVoxLoader`, `VoxelSaveCompletionTracker`, plugin hosts
 
