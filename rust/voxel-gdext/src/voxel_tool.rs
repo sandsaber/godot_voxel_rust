@@ -8,7 +8,10 @@
 //! [`ToolOpsHost`], which binds the core `VoxelToolOps` engine to the class'
 //! target (a buffer, a `VoxelTerrain` or a `VoxelLodTerrain`).
 
-use godot::builtin::{Aabb, Color as ColorGd, Vector3i as Vector3iGd, Vector4i as Vector4iGd};
+use godot::builtin::{
+    Aabb, Color as ColorGd, Transform3D as Transform3DGd, Vector3i as Vector3iGd,
+    Vector4i as Vector4iGd,
+};
 use godot::classes::RefCounted;
 use godot::prelude::*;
 use std::sync::Arc;
@@ -22,11 +25,11 @@ use voxel_core::edition::voxel_tool_terrain::{
     run_blocky_random_tick, ToolRandom, VoxelTerrainToolAccess,
 };
 use voxel_core::math::vector3::math as v3;
-use voxel_core::math::{Box3i, Color, Vector3f, Vector3i, Vector4i};
+use voxel_core::math::{Basis3f, Box3i, Color, Transform3f, Vector3f, Vector3i, Vector4i};
 use voxel_core::meshers::blocky::BakedLibrary;
 use voxel_core::storage::voxel_buffer::MAX_CHANNELS;
 
-use crate::resources2::VoxelLodTerrainGD;
+use crate::resources2::{VoxelLodTerrainGD, VoxelMeshSDFGD};
 use crate::terrain::VoxelTerrain;
 use crate::voxel_buffer::{VoxelBufferGD, VoxelRaycastResultGD};
 
@@ -99,6 +102,12 @@ fn report_input_error(error: ToolInputError) {
         }
         ToolInputError::MetadataUnsupported => {
             godot_error!("VoxelTool: this target cannot hold voxel metadata yet");
+        }
+        ToolInputError::InvalidTransform => {
+            godot_error!("VoxelTool: the mesh transform must be finite and invertible");
+        }
+        ToolInputError::BrushTooLarge => {
+            godot_error!("VoxelTool: the mesh covers too many voxels for one operation");
         }
     }
 }
@@ -176,9 +185,6 @@ trait ToolOpsHost {
     }
 }
 
-/// The canonical `VoxelTool` surface (upstream 5828cbeb: VoxelTool.xml), over
-/// a [`ToolOpsHost`]. Since custom classes cannot inherit each other in
-/// gdext, every concrete tool includes it.
 /// The canonical `VoxelTool` surface (upstream 5828cbeb: VoxelTool.xml) as
 /// `#[func]` items. Since custom classes cannot inherit each other in gdext,
 /// every concrete tool includes it. Hands the items to `$continue`, a macro
@@ -462,6 +468,25 @@ macro_rules! voxel_tool_funcs {
                 .collect();
             let radii = radii.as_slice().to_vec();
             self.run_tool_checked(|ops| ops.do_path(&positions, &radii));
+        }
+
+        /// Apply the brush with the baked `mesh_sdf`, placed by `transform`
+        /// (voxel space for a buffer tool, the terrain's local space
+        /// otherwise). Requires `channel` SDF. The brush surface is where the
+        /// mesh's distance equals `isolevel`; scaling the transform scales
+        /// the distances too, so the shape stays smooth.
+        #[func]
+        fn do_mesh(
+            &mut self,
+            mesh_sdf: Gd<VoxelMeshSDFGD>,
+            transform: Transform3DGd,
+            #[opt(default = 0.0)] isolevel: f32,
+        ) {
+            let Some(mesh_sdf) = mesh_sdf.bind().baked_sdf() else {
+                godot_error!("VoxelTool.do_mesh: the VoxelMeshSDF is not baked");
+                return;
+            };
+            self.run_tool_checked(|ops| ops.do_mesh(mesh_sdf, to_core_transform(transform), isolevel));
         }
 
         /// Average the SDF around a sphere to soften its surface.
@@ -889,6 +914,25 @@ macro_rules! finish_lod_with {
             fn get_raycast_binary_search_iterations(&self) -> i32 {
                 self.raycast_binary_search_iterations
             }
+
+            /// Deprecated upstream in favour of [`do_mesh`](Self::do_mesh),
+            /// which this calls with `sdf_scale` for this one operation.
+            #[func]
+            fn stamp_sdf(
+                &mut self,
+                mesh_sdf: Gd<VoxelMeshSDFGD>,
+                transform: Transform3DGd,
+                isolevel: f32,
+                sdf_scale: f32,
+            ) {
+                godot_warn!("VoxelToolLodTerrain.stamp_sdf: this method is deprecated. Use `do_mesh` instead.");
+                let Some(mesh_sdf) = mesh_sdf.bind().baked_sdf() else {
+                    godot_error!("VoxelToolLodTerrain.stamp_sdf: the VoxelMeshSDF is not baked");
+                    return;
+                };
+                let transform = to_core_transform(transform);
+                self.run_tool_checked(|ops| ops.stamp_sdf(mesh_sdf, transform, isolevel, sdf_scale));
+            }
         }
     };
 }
@@ -910,6 +954,21 @@ macro_rules! voxel_tool_api {
     ($ty:ty, lod_terrain) => {
         voxel_tool_funcs!($ty, finish_lod_terrain);
     };
+}
+
+/// Convert a Godot transform to the engine-agnostic [`Transform3f`].
+fn to_core_transform(transform: Transform3DGd) -> Transform3f {
+    let rows = transform.basis.rows;
+    Transform3f {
+        basis: Basis3f {
+            rows: [
+                to_core_vec3(rows[0]),
+                to_core_vec3(rows[1]),
+                to_core_vec3(rows[2]),
+            ],
+        },
+        origin: to_core_vec3(transform.origin),
+    }
 }
 
 /// Convert a Godot color to the engine-agnostic [`Color`].

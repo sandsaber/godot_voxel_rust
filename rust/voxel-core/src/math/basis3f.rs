@@ -185,6 +185,37 @@ impl Basis3f {
         b
     }
 
+    /// Inverse, or `None` when the basis is singular or holds a non-finite
+    /// component.
+    pub fn inverse(&self) -> Option<Self> {
+        let m = self.rows;
+        for row in m {
+            if !row.x.is_finite() || !row.y.is_finite() || !row.z.is_finite() {
+                return None;
+            }
+        }
+        let det = self.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return None;
+        }
+        let cofactor = |r: usize, c: usize| -> f32 {
+            let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
+            let (c1, c2) = ((c + 1) % 3, (c + 2) % 3);
+            m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]
+        };
+        let inverse_det = 1.0 / det;
+        // The inverse is the transposed cofactor matrix divided by the determinant.
+        let mut rows = [Vector3f::zero(); 3];
+        for (r, row) in rows.iter_mut().enumerate() {
+            *row = Vector3f::new(
+                cofactor(0, r) * inverse_det,
+                cofactor(1, r) * inverse_det,
+                cofactor(2, r) * inverse_det,
+            );
+        }
+        Some(Self { rows })
+    }
+
     #[inline]
     pub fn determinant(&self) -> f32 {
         self.rows[0][0] * (self.rows[1][1] * self.rows[2][2] - self.rows[2][1] * self.rows[1][2])
@@ -291,5 +322,46 @@ mod tests {
         let b = Basis3f::identity().scaled(3.0).orthonormalized();
         let diff = b.get_scale_abs() - Vector3f::new(1.0, 1.0, 1.0);
         assert!(v3::length(diff) < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod inverse_tests {
+    use super::*;
+    use crate::math::transform3f::Transform3f;
+
+    #[test]
+    fn inverse_undoes_rotation_scale_and_translation() {
+        let basis = Basis3f::from_axes(
+            Vector3f::new(0.0, -3.0, 0.0),
+            Vector3f::new(2.0, 0.0, 0.0),
+            Vector3f::new(0.0, 0.0, 0.5),
+        );
+        let transform = Transform3f::new(basis, Vector3f::new(4.0, -5.0, 6.0));
+        let inverse = transform.inverse().expect("invertible");
+        let point = Vector3f::new(1.5, -2.0, 7.0);
+        let round_trip = inverse.xform(transform.xform(point));
+        assert!(v3::distance(round_trip, point) < 1e-4, "{round_trip:?}");
+        let product = transform.basis.xform(inverse.basis.xform(point));
+        assert!(v3::distance(product, point) < 1e-4, "{product:?}");
+    }
+
+    #[test]
+    fn singular_and_non_finite_bases_have_no_inverse() {
+        assert!(Basis3f::identity().inverse().is_some());
+        let zero = Basis3f::from_axes(Vector3f::zero(), Vector3f::zero(), Vector3f::zero());
+        assert!(zero.inverse().is_none());
+        let flat = Basis3f::from_axes(
+            Vector3f::new(1.0, 0.0, 0.0),
+            Vector3f::new(2.0, 0.0, 0.0),
+            Vector3f::new(0.0, 0.0, 1.0),
+        );
+        assert!(flat.inverse().is_none());
+        let nan = Basis3f::from_axes(
+            Vector3f::new(f32::NAN, 0.0, 0.0),
+            Vector3f::new(0.0, 1.0, 0.0),
+            Vector3f::new(0.0, 0.0, 1.0),
+        );
+        assert!(nan.inverse().is_none());
     }
 }

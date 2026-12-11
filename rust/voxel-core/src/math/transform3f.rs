@@ -38,6 +38,14 @@ impl Transform3f {
     pub fn xform(&self, v: Vector3f) -> Vector3f {
         self.basis.xform(v) + self.origin
     }
+
+    /// Inverse, or `None` when the basis is singular or holds a non-finite
+    /// component.
+    pub fn inverse(&self) -> Option<Self> {
+        let basis = self.basis.inverse()?;
+        let origin = basis.xform(self.origin) * -1.0;
+        Some(Self { basis, origin })
+    }
 }
 
 #[cfg(test)]

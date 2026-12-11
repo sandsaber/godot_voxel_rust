@@ -15,14 +15,16 @@ use crate::math::funcs::{self, interpolate_trilinear_f32};
 use crate::math::sdf::{self, SdfRoundConePrecalc};
 use crate::math::vector3::math as v3;
 
+use super::mesh_sdf::MeshSdf;
 use super::raycast::voxel_raycast;
-use crate::math::{Box3i, Color, Color8, Vector3f, Vector3i, Vector4i};
+use crate::math::{Box3i, Color, Color8, Transform3f, Vector3f, Vector3i, Vector4i};
 use crate::storage::mixel4;
 use crate::storage::voxel_buffer::{
     channel_id_from_index, get_default_raw_value, raw_voxel_to_real, real_to_raw_voxel,
     MAX_CHANNELS, SDF_FAR_INSIDE, SDF_FAR_OUTSIDE,
 };
 use crate::storage::{Allocator, ChannelDepth, ChannelId, MetadataValue, VoxelBuffer};
+use std::sync::Arc;
 
 /// How a brush combines its shape with existing voxels. Matches upstream
 /// `VoxelTool::Mode`.
@@ -119,6 +121,10 @@ pub enum ToolInputError {
     AllocationFailed,
     /// The target failed while publishing the edit.
     EditFailed,
+    /// A mesh brush was placed with a singular or non-finite transform.
+    InvalidTransform,
+    /// A mesh brush covers more voxels than the port edits in one operation.
+    BrushTooLarge,
 }
 
 /// Shared brush state of every `VoxelTool` implementation. Defaults match the
@@ -480,8 +486,38 @@ pub trait VoxelToolAccess {
 // Shapes
 // ---------------------------------------------------------------------------
 
+/// Most voxels a single mesh brush may cover, before clipping to the target.
+pub const MAX_MESH_BRUSH_VOXELS: u128 = 1 << 26;
+
+/// Voxels of the bake area's box of a mesh brush, once placed in the world
+/// and padded by two, or `None` when it is too large to edit.
+fn mesh_voxel_bounds(mesh_sdf: &MeshSdf, local_to_world: &Transform3f) -> Option<Box3i> {
+    // Far below `i32::MAX`, so padding and differences cannot overflow.
+    const COORDINATE_LIMIT: f32 = 1.0e9;
+    let (min, max) = mesh_sdf.aabb();
+    let mut lo = local_to_world.xform(min);
+    let mut hi = lo;
+    for x in [min.x, max.x] {
+        for y in [min.y, max.y] {
+            for z in [min.z, max.z] {
+                let corner = local_to_world.xform(Vector3f::new(x, y, z));
+                lo = v3::min(lo, corner);
+                hi = v3::max(hi, corner);
+            }
+        }
+    }
+    let within = |v: Vector3f| v3::length_squared(v) < COORDINATE_LIMIT * COORDINATE_LIMIT;
+    if !within(lo) || !within(hi) {
+        return None;
+    }
+    let bounds = Box3i::from_min_max(conv::floor_to_int(lo), conv::ceil_to_int(hi)).padded(2);
+    let extent = |axis: i32| axis.max(0) as u128;
+    let volume = extent(bounds.size.x) * extent(bounds.size.y) * extent(bounds.size.z);
+    (volume <= MAX_MESH_BRUSH_VOXELS).then_some(bounds)
+}
+
 /// A brush shape: a signed distance plus an inside test, in voxel space.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum BrushShape {
     Sphere {
         center: Vector3f,
@@ -512,14 +548,26 @@ pub enum BrushShape {
         r1: f32,
         r2: f32,
     },
+    /// A mesh baked with [`bake_mesh_sdf`](super::mesh_sdf::bake_mesh_sdf),
+    /// moved into voxels by `local_to_world` and cut at `isolevel`. Matches
+    /// upstream `ops::SdfMesh`.
+    Mesh {
+        mesh_sdf: Arc<MeshSdf>,
+        local_to_world: Transform3f,
+        world_to_local: Transform3f,
+        isolevel: f32,
+        /// Largest scale of `local_to_world`: making the model bigger makes
+        /// its distances bigger too.
+        size_scale: f32,
+    },
 }
 
 impl BrushShape {
     /// Signed distance at `pos`, multiplied by `sdf_scale`.
     pub fn sdf(&self, pos: Vector3f, sdf_scale: f32) -> f32 {
-        match *self {
+        match self {
             BrushShape::Sphere { center, radius } => {
-                sdf_scale * sdf::sdf_sphere(pos, center, radius)
+                sdf_scale * sdf::sdf_sphere(pos, *center, *radius)
             }
             BrushShape::Hemisphere {
                 center,
@@ -534,59 +582,84 @@ impl BrushShape {
                 // origin; negating both gives the documented shape everywhere.
                 sdf_scale
                     * sdf::sdf_smooth_subtract(
-                        sdf::sdf_sphere(pos, center, radius),
-                        sdf::sdf_plane(pos, -flat_direction, -plane_d),
-                        smoothness,
+                        sdf::sdf_sphere(pos, *center, *radius),
+                        sdf::sdf_plane(pos, -*flat_direction, -*plane_d),
+                        *smoothness,
                     )
             }
             BrushShape::Box { center, half_size } => {
-                sdf_scale * sdf::sdf_box(pos - center, half_size)
+                sdf_scale * sdf::sdf_box(pos - *center, *half_size)
             }
             BrushShape::RoundCone { cone, .. } => sdf_scale * cone.eval(pos),
+            BrushShape::Mesh {
+                mesh_sdf,
+                world_to_local,
+                isolevel,
+                size_scale,
+                ..
+            } => {
+                // Outside the bake area the shape is far away. Under a
+                // non-uniform scale this stops being a true distance.
+                match mesh_sdf.sample_inside(world_to_local.xform(pos)) {
+                    Some(distance) => distance * sdf_scale * *size_scale - *isolevel,
+                    None => SDF_FAR_OUTSIDE,
+                }
+            }
         }
     }
 
     /// Whether the voxel at integer coordinates `pos` is part of the shape.
     pub fn is_inside(&self, pos: Vector3f) -> bool {
-        match *self {
+        match self {
             BrushShape::Sphere { center, radius } => {
-                v3::distance_squared(pos, center) < radius * radius
+                v3::distance_squared(pos, *center) < *radius * *radius
             }
             BrushShape::Box { center, half_size } => {
-                let offset = pos - center;
+                let offset = pos - *center;
                 offset.x.abs() <= half_size.x
                     && offset.y.abs() <= half_size.y
                     && offset.z.abs() <= half_size.z
             }
             BrushShape::Hemisphere { .. } => self.sdf(pos, 1.0) < 0.0,
             BrushShape::RoundCone { cone, .. } => cone.eval(pos) < 0.0,
+            BrushShape::Mesh { .. } => self.sdf(pos, 1.0) < 0.0,
         }
     }
 
     /// How deep `pos` is below the surface, in the units texture paint uses:
     /// for a sphere, the distance to its surface divided by its radius.
     pub fn paint_depth(&self, pos: Vector3f) -> f32 {
-        match *self {
+        match self {
             BrushShape::Sphere { center, radius } => {
-                let distance = v3::distance_squared(pos, center).sqrt();
-                (radius - distance) / radius
+                let distance = v3::distance_squared(pos, *center).sqrt();
+                (*radius - distance) / *radius
             }
             _ => -self.sdf(pos, 1.0),
         }
     }
 
     /// Voxel bounds where the shape's signed distance matters, with a
-    /// two-voxel margin for SDF blending. Matches `get_box` of upstream shapes.
+    /// two-voxel margin for SDF blending. Matches `get_box` of upstream
+    /// shapes. A mesh too large to edit gives an empty box;
+    /// [`do_mesh`](VoxelToolOps::do_mesh) reports it instead.
     pub fn bounds(&self) -> Box3i {
-        match *self {
+        match self {
             BrushShape::Sphere { center, radius }
-            | BrushShape::Hemisphere { center, radius, .. } => get_sdf_sphere_box(center, radius),
+            | BrushShape::Hemisphere { center, radius, .. } => get_sdf_sphere_box(*center, *radius),
             BrushShape::Box { center, half_size } => Box3i::from_min_max(
-                conv::floor_to_int(center - half_size),
-                conv::ceil_to_int(center + half_size),
+                conv::floor_to_int(*center - *half_size),
+                conv::ceil_to_int(*center + *half_size),
             )
             .padded(2),
-            BrushShape::RoundCone { a, b, r1, r2, .. } => get_round_cone_int_bounds(a, b, r1, r2),
+            BrushShape::RoundCone { a, b, r1, r2, .. } => {
+                get_round_cone_int_bounds(*a, *b, *r1, *r2)
+            }
+            BrushShape::Mesh {
+                mesh_sdf,
+                local_to_world,
+                ..
+            } => mesh_voxel_bounds(mesh_sdf, local_to_world)
+                .unwrap_or_else(|| Box3i::new(Vector3i::zero(), Vector3i::zero())),
         }
     }
 }
@@ -876,6 +949,63 @@ impl<'a> VoxelToolOps<'a> {
         self.rasterize(&area, &shape);
         self.access.post_edit(&area);
         Ok(())
+    }
+
+    /// Apply the brush within a mesh baked into a signed distance field.
+    /// `transform` places the mesh in voxels. Only the SDF channel takes a
+    /// mesh. Matches `do_mesh`.
+    pub fn do_mesh(
+        &mut self,
+        mesh_sdf: Arc<MeshSdf>,
+        transform: Transform3f,
+        isolevel: f32,
+    ) -> Result<(), ToolInputError> {
+        if !isolevel.is_finite() {
+            return Err(ToolInputError::NonFiniteInput);
+        }
+        validate_finite(transform.origin)?;
+        for row in transform.basis.rows {
+            validate_finite(row)?;
+        }
+        if self.channel_index() != ChannelId::Sdf.index() {
+            return Err(ToolInputError::RequiresSdfChannel);
+        }
+        let world_to_local = transform
+            .inverse()
+            .ok_or(ToolInputError::InvalidTransform)?;
+        let scale = transform.basis.get_scale_abs();
+        let size_scale = scale.x.max(scale.y).max(scale.z);
+        if !size_scale.is_finite() {
+            return Err(ToolInputError::InvalidTransform);
+        }
+        let bounds =
+            mesh_voxel_bounds(&mesh_sdf, &transform).ok_or(ToolInputError::BrushTooLarge)?;
+        let shape = BrushShape::Mesh {
+            mesh_sdf,
+            local_to_world: transform,
+            world_to_local,
+            isolevel,
+            size_scale,
+        };
+        let area = self.editable_area(bounds)?;
+        self.rasterize(&area, &shape);
+        self.access.post_edit(&area);
+        Ok(())
+    }
+
+    /// [`do_mesh`](Self::do_mesh) with `sdf_scale` for this operation only.
+    /// Matches the deprecated `stamp_sdf`.
+    pub fn stamp_sdf(
+        &mut self,
+        mesh_sdf: Arc<MeshSdf>,
+        transform: Transform3f,
+        isolevel: f32,
+        sdf_scale: f32,
+    ) -> Result<(), ToolInputError> {
+        let mut state = self.state.clone();
+        state.set_sdf_scale(sdf_scale)?;
+        let mut stamped = VoxelToolOps::new(&state, &mut *self.access);
+        stamped.do_mesh(mesh_sdf, transform, isolevel)
     }
 
     /// Apply the brush within a hemisphere. Matches `VoxelToolTerrain::do_hemisphere`.
@@ -1906,6 +2036,200 @@ mod tests {
         // One voxel outside the surface: twice the unscaled distance of 1.
         let outside = access.buffer.get_voxel_f(21, 16, 16, sdf);
         assert!(approximate(outside, 2.0, 0.1), "scaled value {outside}");
+    }
+
+    /// Closed octahedron of "radius" `r` around the origin: 8 triangles.
+    fn octahedron(r: f32) -> super::super::mesh_sdf::MeshGeometry {
+        let vertices = vec![
+            Vector3f::new(r, 0.0, 0.0),
+            Vector3f::new(-r, 0.0, 0.0),
+            Vector3f::new(0.0, r, 0.0),
+            Vector3f::new(0.0, -r, 0.0),
+            Vector3f::new(0.0, 0.0, r),
+            Vector3f::new(0.0, 0.0, -r),
+        ];
+        let mut indices = Vec::new();
+        for face in [
+            [0usize, 2, 4],
+            [2, 1, 4],
+            [1, 3, 4],
+            [3, 0, 4],
+            [2, 0, 5],
+            [1, 2, 5],
+            [3, 1, 5],
+            [0, 3, 5],
+        ] {
+            let [a, b, c] = face;
+            // Godot's front-face normal, like the bake uses.
+            let normal = v3::cross(vertices[a] - vertices[c], vertices[a] - vertices[b]);
+            let facing = v3::dot(normal, vertices[a] + vertices[b] + vertices[c]);
+            indices.extend_from_slice(&[a, b, c]);
+            if facing < 0.0 {
+                let n = indices.len();
+                indices.swap(n - 2, n - 1);
+            }
+        }
+        indices.shrink_to_fit();
+        super::super::mesh_sdf::MeshGeometry {
+            vertices,
+            indices: indices.iter().map(|&i| i as u32).collect(),
+        }
+    }
+
+    fn baked_octahedron() -> Arc<MeshSdf> {
+        use super::super::mesh_sdf::{bake_mesh_sdf, BakeMode, MeshSdfBakeSettings};
+        Arc::new(
+            bake_mesh_sdf(
+                &octahedron(2.0),
+                MeshSdfBakeSettings {
+                    mode: BakeMode::AccurateNaive,
+                    cell_count: 32,
+                    margin_ratio: 0.5,
+                    boundary_sign_fix_enabled: false,
+                    ..MeshSdfBakeSettings::default()
+                },
+            )
+            .expect("octahedron bakes"),
+        )
+    }
+
+    fn mesh_state() -> VoxelToolState {
+        VoxelToolState {
+            channel: ChannelId::Sdf as u8,
+            allow_out_of_bounds: true,
+            ..VoxelToolState::default()
+        }
+    }
+
+    fn placed(offset: Vector3f) -> Transform3f {
+        Transform3f::new(crate::math::Basis3f::identity(), offset)
+    }
+
+    #[test]
+    fn mesh_brush_carves_a_baked_shape_where_it_is_placed() {
+        let sdf_channel = ChannelId::Sdf.index();
+        let mut buffer = sdf_buffer(40, ChannelDepth::Bit32, SDF_FAR_OUTSIDE);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        VoxelToolOps::new(&mesh_state(), &mut access)
+            .do_mesh(baked_octahedron(), placed(Vector3f::splat(20.0)), 0.0)
+            .expect("mesh brush applies");
+        let buffer = access.buffer;
+        // The center of the octahedron is `2 / sqrt(3)` from its faces.
+        let center = buffer.get_voxel_f(20, 20, 20, sdf_channel);
+        assert!(
+            approximate(center, -2.0 / 3.0f32.sqrt(), 0.05),
+            "center {center}"
+        );
+        // Four voxels above the center: two past the tip.
+        let tip = buffer.get_voxel_f(20, 24, 20, sdf_channel);
+        assert!(approximate(tip, 2.0, 0.2), "past the tip {tip}");
+        // Diagonally off the center, `(1, 1, 1)` is `1/sqrt(3)` outside the
+        // faces of the octahedron `|x| + |y| + |z| = 2`.
+        let near = buffer.get_voxel_f(21, 21, 21, sdf_channel);
+        assert!(approximate(near, 1.0 / 3.0f32.sqrt(), 0.05), "near {near}");
+        // Outside the brush bounds nothing is written.
+        assert_eq!(buffer.get_voxel_f(0, 0, 0, sdf_channel), SDF_FAR_OUTSIDE);
+    }
+
+    #[test]
+    fn mesh_brush_honors_isolevel_sdf_scale_and_rotation() {
+        let sdf_channel = ChannelId::Sdf.index();
+        let octahedron = baked_octahedron();
+        // A positive isolevel grows the shape by that distance.
+        let mut buffer = sdf_buffer(40, ChannelDepth::Bit32, SDF_FAR_OUTSIDE);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        VoxelToolOps::new(&mesh_state(), &mut access)
+            .do_mesh(octahedron.clone(), placed(Vector3f::splat(20.0)), 1.5)
+            .expect("mesh brush applies");
+        let center = access.buffer.get_voxel_f(20, 20, 20, sdf_channel);
+        assert!(
+            approximate(center, -2.0 / 3.0f32.sqrt() - 1.5, 0.05),
+            "center {center}"
+        );
+        // `(1, 1, 1)` is air without the isolevel and solid with it.
+        assert!(access.buffer.get_voxel_f(21, 21, 21, sdf_channel) < -0.8);
+
+        // `stamp_sdf` scales the gradient for one operation.
+        let mut buffer = sdf_buffer(40, ChannelDepth::Bit32, SDF_FAR_OUTSIDE);
+        let mut access = BufferToolAccess::new(&mut buffer);
+        VoxelToolOps::new(&mesh_state(), &mut access)
+            .stamp_sdf(octahedron, placed(Vector3f::splat(20.0)), 0.0, 3.0)
+            .expect("stamp applies");
+        let center = access.buffer.get_voxel_f(20, 20, 20, sdf_channel);
+        assert!(
+            approximate(center, -6.0 / 3.0f32.sqrt(), 0.15),
+            "stamped center {center}"
+        );
+    }
+
+    #[test]
+    fn mesh_brush_rejects_unusable_requests() {
+        let octahedron = baked_octahedron();
+        let sdf_channel = ChannelId::Sdf.index();
+        let mut buffer = sdf_buffer(40, ChannelDepth::Bit32, SDF_FAR_OUTSIDE);
+        let mut access = BufferToolAccess::new(&mut buffer);
+
+        // Only the SDF channel takes a mesh.
+        let blocky = VoxelToolState {
+            channel: ChannelId::Type as u8,
+            allow_out_of_bounds: true,
+            ..VoxelToolState::default()
+        };
+        assert_eq!(
+            VoxelToolOps::new(&blocky, &mut access).do_mesh(
+                octahedron.clone(),
+                placed(Vector3f::splat(20.0)),
+                0.0
+            ),
+            Err(ToolInputError::RequiresSdfChannel)
+        );
+        assert_eq!(
+            VoxelToolOps::new(&mesh_state(), &mut access).do_mesh(
+                octahedron.clone(),
+                placed(Vector3f::splat(f32::NAN)),
+                0.0
+            ),
+            Err(ToolInputError::NonFiniteInput)
+        );
+        assert_eq!(
+            VoxelToolOps::new(&mesh_state(), &mut access).do_mesh(
+                octahedron.clone(),
+                placed(Vector3f::splat(20.0)),
+                f32::INFINITY
+            ),
+            Err(ToolInputError::NonFiniteInput)
+        );
+        // A flat basis cannot place a volume.
+        let flat = Transform3f::new(
+            crate::math::Basis3f::from_axes(
+                Vector3f::new(1.0, 0.0, 0.0),
+                Vector3f::new(0.0, 1.0, 0.0),
+                Vector3f::zero(),
+            ),
+            Vector3f::splat(20.0),
+        );
+        assert_eq!(
+            VoxelToolOps::new(&mesh_state(), &mut access).do_mesh(octahedron.clone(), flat, 0.0),
+            Err(ToolInputError::InvalidTransform)
+        );
+        // A giant placement is refused before any voxel is visited.
+        let giant = Transform3f::new(
+            crate::math::Basis3f::from_axes(
+                Vector3f::new(1.0e9, 0.0, 0.0),
+                Vector3f::new(0.0, 1.0e9, 0.0),
+                Vector3f::new(0.0, 0.0, 1.0e9),
+            ),
+            Vector3f::zero(),
+        );
+        assert_eq!(
+            VoxelToolOps::new(&mesh_state(), &mut access).do_mesh(octahedron, giant, 0.0),
+            Err(ToolInputError::BrushTooLarge)
+        );
+        // Nothing above wrote.
+        assert_eq!(
+            access.buffer.get_voxel_f(20, 20, 20, sdf_channel),
+            SDF_FAR_OUTSIDE
+        );
     }
 
     #[test]

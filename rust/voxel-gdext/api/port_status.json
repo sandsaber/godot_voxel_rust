@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 14,
-  "partial": 49,
+  "complete": 18,
+  "partial": 45,
   "deferred": 10
  },
  "classes": [
@@ -592,15 +592,18 @@
   },
   {
    "name": "VoxelMeshSDF",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelMeshSDF",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: bake, bake_async(scene_tree) with the `baked` signal, is_baked, is_baking, mesh, cell_count, margin_ratio, bake_mode, partition_subdiv and boundary_sign_fix_enabled with the upstream defaults and upstream clamping/refusal, get_aabb, get_voxel_buffer (32-bit SDF channel), debug_check_sdf(mesh), `_data`, and the five BAKE_MODE_* constants. The bake lives in voxel-core (edition/mesh_sdf.rs) and covers all four modes on the first surface of a Godot mesh: accurate naive, accurate partitioned (identical values, partitions near the mesh and a bounding hierarchy far from it), approx interp and approx floodfill, with Godot's clockwise front-face winding (the front face is outside), the sign-boundary fix, and a margin proportional to each axis. Unit-tested in voxel-core (analytic sphere distances, mode agreement, Godot winding, stored data, neighbor check) and checked on real SphereMesh/BoxMesh/PlaneMesh resources by the smoke scene. Deviations: grid points sit at cell corners (cell_count + 1 points along the longest axis, where upstream stores cell_count points at cell centers); bake_async runs on its own thread and is taken over on the main thread through a deferred poll rather than upstream's engine task pool; `_data` uses the upstream keys plus `origin` and `cell_size`, and also reads data saved by upstream.",
    "source_paths": [
     "upstream:doc/classes/VoxelMeshSDF.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/resources2.rs",
+    "rust/voxel-core/src/edition/mesh_sdf.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_mesh_sdf"
+   ]
   },
   {
    "name": "VoxelMesher",
@@ -829,33 +832,36 @@
   },
   {
    "name": "VoxelTool",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelTool",
-   "evidence": "Registered under its canonical name. gdext 0.5 cannot make one custom class inherit another, so VoxelTool registers as a RefCounted class whose Godot parent is RefCounted rather than upstream's chain root; the three concrete tools include its whole surface as siblings instead of inheriting it. The class itself edits nothing, like upstream: every brush reports an error when called on it. Its properties, brushes, paths, copy/paste, grow/smooth, voxel metadata, SDF raycast with binary search and the static encoding helpers are implemented over voxel-core (voxel-core/src/edition/voxel_tool.rs). `do_mesh` is not implemented: it needs VoxelMeshSDF baking.",
+   "evidence": "Pinned surface complete. Registered under its canonical name. gdext 0.5 cannot make one custom class inherit another, so VoxelTool registers as a RefCounted class whose Godot parent is RefCounted rather than upstream's chain root; the three concrete tools include its whole surface as siblings instead of inheriting it. The class itself edits nothing, like upstream: every brush reports an error when called on it. Its properties, brushes, paths, do_mesh with a baked VoxelMeshSDF, copy/paste, grow/smooth, voxel metadata, SDF raycast with binary search and the static encoding helpers are implemented over voxel-core (voxel-core/src/edition/voxel_tool.rs). do_mesh requires `channel` to be SDF, and reports a non-finite or non-invertible transform, a brush covering more than 67 million voxels, or an unbaked VoxelMeshSDF.",
    "source_paths": [
     "upstream:doc/classes/VoxelTool.xml",
     "rust/voxel-gdext/src/voxel_tool.rs",
-    "rust/voxel-core/src/edition/voxel_tool.rs"
+    "rust/voxel-core/src/edition/voxel_tool.rs",
+    "rust/voxel-core/src/edition/mesh_sdf.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_buffer_tool",
-    "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_buffer_edits_its_buffer_in_place"
+    "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_buffer_edits_its_buffer_in_place",
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_mesh_sdf"
    ]
   },
   {
    "name": "VoxelToolBuffer",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelToolBuffer",
-   "evidence": "Registered under its canonical name and returned by `VoxelBuffer.get_voxel_tool()`, which it edits in place. It exposes the VoxelTool surface (properties, brushes, paths, copy/paste and masked paste, grow/smooth, voxel metadata, SDF raycast with binary search and normal, static encoding helpers) over voxel-core; out-of-bounds edits are clipped like upstream. The class's own upstream XML declares no member, but as a sibling of VoxelTool it lacks the inherited `do_mesh`, so it is not counted complete.",
+   "evidence": "Registered under its canonical name and returned by `VoxelBuffer.get_voxel_tool()`, which it edits in place. It exposes the whole VoxelTool surface (properties, brushes, paths, do_mesh with a baked VoxelMeshSDF, copy/paste and masked paste, grow/smooth, voxel metadata, SDF raycast with binary search and normal, static encoding helpers) over voxel-core; out-of-bounds edits are clipped like upstream. The class's own upstream XML declares no member; the inherited surface is included as a sibling (gdext 0.5 limitation).",
    "source_paths": [
     "upstream:doc/classes/VoxelToolBuffer.xml",
     "rust/voxel-gdext/src/voxel_tool.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_buffer_edits_its_buffer_in_place",
-    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_buffer_tool"
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_buffer_tool",
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_mesh_sdf"
    ]
   },
   {
@@ -863,11 +869,12 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelToolLodTerrain",
-   "evidence": "Registered under its canonical name and returned by `VoxelLodTerrain.get_voxel_tool()`. It edits the node's Variable-LOD terrain core: edits cascade to the parent LOD and remesh, rays are cast in world space and refined with `set_raycast_binary_search_iterations` (0..16), and `get_voxel_f_interpolated` samples the edited channel trilinearly. Implements the VoxelTool surface plus `do_hemisphere` and `run_blocky_random_tick`. Missing: `do_mesh`, `do_graph`, `separate_floating_chunks`, `do_sphere_async`, `stamp_sdf`, and Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
+   "evidence": "Registered under its canonical name and returned by `VoxelLodTerrain.get_voxel_tool()`. It edits the node's Variable-LOD terrain core: edits cascade to the parent LOD and remesh, rays are cast in world space and refined with `set_raycast_binary_search_iterations` (0..16), and `get_voxel_f_interpolated` samples the edited channel trilinearly. Implements the VoxelTool surface plus `do_hemisphere`, `do_mesh`, the deprecated `stamp_sdf` (do_mesh with a scale for one call) and `run_blocky_random_tick`. Missing: `do_graph`, `do_sphere_async`, `separate_floating_chunks`, and Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
    "source_paths": [
     "upstream:doc/classes/VoxelToolLodTerrain.xml",
     "rust/voxel-gdext/src/voxel_tool.rs",
-    "rust/voxel-core/src/edition/voxel_tool_terrain.rs"
+    "rust/voxel-core/src/edition/voxel_tool_terrain.rs",
+    "rust/voxel-core/src/edition/mesh_sdf.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_lod_terrain_cascades_edits_and_refines_rays",
@@ -887,10 +894,10 @@
   },
   {
    "name": "VoxelToolTerrain",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelToolTerrain",
-   "evidence": "Registered under its canonical name and returned by `VoxelTerrain.get_voxel_tool()`. It edits the node's paged terrain core: every written voxel is one terrain edit that marks its data block modified and remeshes the affected block. Implements the VoxelTool surface plus `do_hemisphere` and `run_blocky_random_tick` (batched random picks filtered by model random_tickable/tags_mask). Missing: `do_mesh` (needs VoxelMeshSDF baking) and Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
+   "evidence": "Registered under its canonical name and returned by `VoxelTerrain.get_voxel_tool()`. It edits the node's paged terrain core: every written voxel is one terrain edit that marks its data block modified and remeshes the affected block. Implements the VoxelTool surface plus `do_hemisphere`, `do_mesh` (a baked VoxelMeshSDF placed in terrain-local space) and `run_blocky_random_tick` (batched random picks filtered by model random_tickable/tags_mask). Deviation: Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
    "source_paths": [
     "upstream:doc/classes/VoxelToolTerrain.xml",
     "rust/voxel-gdext/src/voxel_tool.rs",
@@ -899,7 +906,8 @@
    "behavioral_tests": [
     "rust/voxel-gdext/src/voxel_tool.rs#voxel_tool_terrain_edits_mark_blocks_and_remesh",
     "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_terrain_tool",
-    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_blocky_terrain"
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_blocky_terrain",
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_mesh_sdf"
    ]
   },
   {

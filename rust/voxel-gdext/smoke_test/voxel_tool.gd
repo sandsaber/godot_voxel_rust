@@ -4,6 +4,9 @@ extends Node3D
 ## Everything is asserted through public, Godot-visible state:
 ##  - `VoxelBuffer.get_voxel_tool()`: SDF and blocky brushes, paths, copy/paste,
 ##    grow/smooth, raycasts and invalid-input safety on a buffer;
+##  - `VoxelMeshSDF`: Godot meshes baked in every bake mode, checked for
+##    errors, saved and restored through `_data`, baked asynchronously, and
+##    applied with `VoxelTool.do_mesh` on every tool;
 ##  - `VoxelTerrain.get_voxel_tool()`: a sphere edit on loaded terrain remeshes
 ##    its block, area editability, world-space raycasts;
 ##  - `VoxelLodTerrain.get_voxel_tool()`: edits on a variable-LOD volume,
@@ -433,6 +436,240 @@ func _exercise_buffer_tool() -> void:
 	)
 
 
+## A Godot `SphereMesh` of radius 4 baked into a signed distance field.
+func _baked_sphere(mode := VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED) -> RefCounted:
+	var sphere := SphereMesh.new()
+	sphere.radius = 4.0
+	sphere.height = 8.0
+	sphere.radial_segments = 24
+	sphere.rings = 12
+	var mesh_sdf: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	mesh_sdf.set("mesh", sphere)
+	mesh_sdf.set("bake_mode", mode)
+	mesh_sdf.bake()
+	return mesh_sdf
+
+
+func _sdf_at(buffer: RefCounted, pos: Vector3i) -> float:
+	return float(buffer.get_voxel_f(pos.x, pos.y, pos.z, VoxelBuffer.CHANNEL_SDF))
+
+
+## `VoxelMeshSDF` on real Godot meshes, and `VoxelTool.do_mesh` on a buffer.
+func _exercise_mesh_sdf() -> void:
+	print("--- VoxelMeshSDF ---")
+	var defaults: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	_ok(
+		defaults != null
+		and not bool(defaults.is_baked())
+		and not bool(defaults.is_baking())
+		and defaults.get_aabb() == AABB()
+		and defaults.get_voxel_buffer() == null
+		and int(defaults.get("bake_mode")) == VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED
+		and int(defaults.get("cell_count")) == 64
+		and is_equal_approx(float(defaults.get("margin_ratio")), 0.25)
+		and int(defaults.get("partition_subdiv")) == 32
+		and bool(defaults.get("boundary_sign_fix_enabled"))
+		and defaults.get_mesh() == null,
+		"a new VoxelMeshSDF starts unbaked with the upstream defaults"
+	)
+	# Out-of-range settings clamp or are refused, like upstream.
+	defaults.set("cell_count", 1000)
+	var clamped_high := int(defaults.get("cell_count"))
+	defaults.set("cell_count", 0)
+	var clamped_low := int(defaults.get("cell_count"))
+	defaults.set("margin_ratio", 3.0)
+	var clamped_margin := float(defaults.get("margin_ratio"))
+	defaults.set("bake_mode", VoxelMeshSDF.BAKE_MODE_COUNT)
+	defaults.set("partition_subdiv", 0)
+	_ok(
+		clamped_high == 256
+		and clamped_low == 2
+		and is_equal_approx(clamped_margin, 1.0)
+		and int(defaults.get("bake_mode")) == VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED
+		and int(defaults.get("partition_subdiv")) == 32,
+		"cell_count and margin_ratio clamp; invalid bake_mode and partition_subdiv are refused"
+	)
+
+	var sphere := SphereMesh.new()
+	sphere.radius = 4.0
+	sphere.height = 8.0
+	sphere.radial_segments = 24
+	sphere.rings = 12
+	var modes := [
+		VoxelMeshSDF.BAKE_MODE_ACCURATE_NAIVE,
+		VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED,
+		VoxelMeshSDF.BAKE_MODE_APPROX_INTERP,
+		VoxelMeshSDF.BAKE_MODE_APPROX_FLOODFILL,
+	]
+	var baked: RefCounted = null
+	var naive_values := PackedFloat32Array()
+	for mode in modes:
+		var mesh_sdf := _baked_sphere(mode)
+		if mesh_sdf == null or not bool(mesh_sdf.is_baked()):
+			_ok(false, "a SphereMesh bakes in mode %d" % mode)
+			continue
+		var aabb: AABB = mesh_sdf.get_aabb()
+		var mesh_aabb: AABB = sphere.get_aabb()
+		var buffer: RefCounted = mesh_sdf.get_voxel_buffer()
+		var size: Vector3i = buffer.get_size()
+		var center := _sdf_at(buffer, size / 2)
+		var corner := _sdf_at(buffer, Vector3i.ZERO)
+		var errors: Array = mesh_sdf.debug_check_sdf(sphere)
+		var accurate: bool = mode in [
+			VoxelMeshSDF.BAKE_MODE_ACCURATE_NAIVE, VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED
+		]
+		# Godot winds front faces clockwise: the sphere is solid inside, and the
+		# bake area is the mesh grown by 25% of its size on each axis.
+		var area_ok := (
+			absf(aabb.position.x - (mesh_aabb.position.x - mesh_aabb.size.x * 0.25)) < 1e-3
+			and absf(aabb.end.y - (mesh_aabb.end.y + mesh_aabb.size.y * 0.25)) < 1e-3
+			and aabb.encloses(mesh_aabb)
+		)
+		_ok(
+			center < -3.0
+			and center > -4.5
+			and corner > 0.0
+			and size.x == 65
+			and int(buffer.get_channel_depth(VoxelBuffer.CHANNEL_SDF)) == int(VoxelBuffer.DEPTH_32_BIT)
+			and area_ok
+			and (not accurate or errors.is_empty()),
+			"a SphereMesh bakes solid inside in mode %d (center %.2f, corner %.2f, %d check errors)" % [
+					mode, center, corner, errors.size()
+			]
+		)
+		match mode:
+			VoxelMeshSDF.BAKE_MODE_ACCURATE_NAIVE:
+				naive_values = PackedFloat32Array(mesh_sdf.get("_data")["sdf_f32"])
+			VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED:
+				baked = mesh_sdf
+				# Same grid: the two accurate modes differ by float rounding only.
+				var partitioned_values := PackedFloat32Array(mesh_sdf.get("_data")["sdf_f32"])
+				var largest := 0.0
+				for i in mini(naive_values.size(), partitioned_values.size()):
+					largest = maxf(largest, absf(naive_values[i] - partitioned_values[i]))
+				_ok(
+					naive_values.size() == partitioned_values.size() and largest < 1e-4,
+					"the naive and partitioned bakes agree (largest difference %.6f)" % largest
+				)
+	if baked == null:
+		return
+	# The buffer handed out stays the same object until the next bake.
+	_ok(
+		baked.get_voxel_buffer() == baked.get_voxel_buffer(),
+		"get_voxel_buffer returns a stable buffer"
+	)
+	_ok(
+		bool(baked.debug_check_sdf(sphere).is_empty()),
+		"debug_check_sdf finds no error in an accurate bake"
+	)
+	# One grid point made inconsistent with its neighbors is reported.
+	var broken: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	var damaged: Dictionary = baked.get("_data").duplicate()
+	damaged["sdf_f32"] = damaged["sdf_f32"].duplicate()
+	var middle := (int(damaged["res"].y) / 2) * int(damaged["res"].x) + int(damaged["res"].x) / 2
+	damaged["sdf_f32"][middle] += 5.0
+	broken.set("_data", damaged)
+	var reported: Array = broken.debug_check_sdf(sphere)
+	_ok(
+		reported.size() == 8 and reported[0] is Vector3 and reported[1] is Vector3,
+		"debug_check_sdf reports two grid positions and their closest triangles"
+	)
+
+	# `_data` restores the field without the mesh.
+	var restored: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	restored.set("_data", baked.get("_data"))
+	_ok(
+		bool(restored.is_baked())
+		and restored.get_mesh() == null
+		and restored.get_aabb().is_equal_approx(baked.get_aabb())
+		and restored.get("_data")["sdf_f32"] == baked.get("_data")["sdf_f32"],
+		"_data saves and restores a bake without the mesh"
+	)
+	var refused: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	refused.set("_data", {"res": Vector3i(2, 2, 2)})
+	refused.set("_data", {})
+	_ok(not bool(refused.is_baked()), "incomplete _data is refused and leaves the resource unbaked")
+
+	# The mesh brush on a buffer tool.
+	var buffer: RefCounted = ClassDB.instantiate("VoxelBuffer")
+	buffer.create(64, 64, 64)
+	buffer.set_channel_depth(VoxelBuffer.CHANNEL_SDF, VoxelBuffer.DEPTH_32_BIT)
+	buffer.fill_f(100.0, VoxelBuffer.CHANNEL_SDF)
+	var tool: RefCounted = buffer.get_voxel_tool()
+	tool.channel = int(VoxelBuffer.CHANNEL_SDF)
+	tool.mode = tool.MODE_ADD
+	var placed := Transform3D(Basis(), Vector3(32, 32, 32))
+	tool.do_mesh(baked, placed)
+	_ok(
+		_sdf_at(buffer, Vector3i(32, 32, 32)) < -3.0
+		and _sdf_at(buffer, Vector3i(32 + 5, 32, 32)) > 0.0
+		and _sdf_at(buffer, Vector3i(2, 2, 2)) > 99.0,
+		"do_mesh adds the shape where the transform places it and leaves the rest"
+	)
+	# A larger isolevel grows the shape, a scaled transform scales it.
+	tool.mode = tool.MODE_SET
+	tool.do_mesh(baked, placed, 2.0)
+	var grown := _sdf_at(buffer, Vector3i(32 + 5, 32, 32))
+	tool.do_mesh(baked, Transform3D(Basis().scaled(Vector3(2, 2, 2)), placed.origin))
+	var scaled_center := _sdf_at(buffer, Vector3i(32, 32, 32))
+	var scaled_rim := _sdf_at(buffer, Vector3i(32 + 6, 32, 32))
+	_ok(
+		grown < 0.0 and scaled_center < -7.0 and scaled_rim < 0.0,
+		"isolevel and transform scale resize the brush (grown %.2f, scaled %.2f and %.2f)" % [
+				grown, scaled_center, scaled_rim
+			]
+	)
+	# The brush needs the SDF channel, a usable transform and a baked field.
+	var kept := _sdf_at(buffer, Vector3i(2, 2, 2))
+	tool.set_channel(int(VoxelBuffer.CHANNEL_TYPE))
+	tool.do_mesh(baked, placed)
+	tool.set_channel(int(VoxelBuffer.CHANNEL_SDF))
+	tool.do_mesh(baked, Transform3D(Basis(), Vector3(NAN, 0, 0)))
+	tool.do_mesh(baked, Transform3D(Basis.from_scale(Vector3.ZERO), Vector3.ZERO))
+	var unbaked: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	tool.do_mesh(unbaked, placed)
+	_ok(
+		int(tool.get_channel()) == int(VoxelBuffer.CHANNEL_SDF) and _sdf_at(buffer, Vector3i(2, 2, 2)) == kept,
+		"do_mesh refuses other channels, degenerate transforms and unbaked fields"
+	)
+
+	# Asynchronous bake, taken over on the main thread.
+	var box := BoxMesh.new()
+	box.size = Vector3(6, 6, 6)
+	var listener := VoxelMeshSDF.new()
+	var got_signal := [false]
+	listener.baked.connect(func() -> void: got_signal[0] = true)
+	listener.set("mesh", box)
+	listener.bake_async(get_tree())
+	var running := bool(listener.is_baking())
+	var waited := 0
+	while not got_signal[0] and waited < 600:
+		await get_tree().process_frame
+		waited += 1
+	var async_buffer: RefCounted = listener.get_voxel_buffer()
+	_ok(
+		running
+		and got_signal[0]
+		and bool(listener.is_baked())
+		and not bool(listener.is_baking())
+		and async_buffer != null
+		and _sdf_at(async_buffer, async_buffer.get_size() / 2) < -2.0
+		and _sdf_at(async_buffer, Vector3i.ZERO) > 0.0,
+		"bake_async bakes off the main thread and emits `baked` after %d frames" % waited
+	)
+	# A mesh that cannot be baked is reported, not crashed on; a flat one can.
+	var empty: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	empty.bake()
+	empty.bake_async(get_tree())
+	var flat: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	flat.set("mesh", PlaneMesh.new())
+	flat.bake()
+	_ok(
+		not bool(empty.is_baked()) and not bool(empty.is_baking()) and bool(flat.is_baked()),
+		"a resource without a mesh cannot bake; a flat mesh can"
+	)
+
+
 func _exercise_terrain_tool(lod: bool) -> void:
 	var label := "VoxelToolLodTerrain" if lod else "VoxelToolTerrain"
 	print("--- %s ---" % label)
@@ -511,6 +748,38 @@ func _exercise_terrain_tool(lod: bool) -> void:
 		replacement != null,
 		"the edit remeshes the block that held the edited voxel"
 	)
+
+	# A baked Godot mesh applied as a brush, in terrain-local space.
+	var mesh_sdf := _baked_sphere()
+	var mesh_probe := _air_above_ground(tool)
+	var mesh_before := float(tool.get_voxel_f(mesh_probe))
+	tool.mode = tool.MODE_ADD
+	tool.do_mesh(mesh_sdf, Transform3D(Basis(), Vector3(mesh_probe)))
+	var mesh_after := float(tool.get_voxel_f(mesh_probe))
+	_ok(
+		mesh_before > 0.0 and mesh_after < -1.0,
+		"%s applies a baked mesh with do_mesh" % label
+	)
+	# The brush surface sits where the field equals the isolevel: five voxels
+	# above the center are outside the default brush and inside the larger one.
+	var iso_probe := _air_above_ground(tool)
+	var above := iso_probe + Vector3i(0, 5, 0)
+	tool.do_mesh(mesh_sdf, Transform3D(Basis(), Vector3(iso_probe)))
+	var thin := float(tool.get_voxel_f(above))
+	tool.do_mesh(mesh_sdf, Transform3D(Basis(), Vector3(iso_probe)), 2.0)
+	var thickened := float(tool.get_voxel_f(above))
+	_ok(
+		thin > 0.0 and thickened < 0.0,
+		"%s honors the isolevel of a mesh brush (%.2f then %.2f)" % [label, thin, thickened]
+	)
+	if lod:
+		# Deprecated upstream, kept working: `do_mesh` with a scale for this call.
+		var stamp_probe := _air_above_ground(tool)
+		tool.stamp_sdf(mesh_sdf, Transform3D(Basis(), Vector3(stamp_probe)), 0.0, 1.0)
+		_ok(
+			float(tool.get_voxel_f(stamp_probe)) < -1.0,
+			"VoxelToolLodTerrain.stamp_sdf applies the mesh brush"
+		)
 
 	# Edits outside the paged area are refused, not applied.
 	var far := Vector3i(4096, 0, -4096)
@@ -704,6 +973,7 @@ func _exercise_blocky_terrain() -> void:
 func _run() -> void:
 	print("=== voxel tools: buffer, terrain, LOD terrain and blocky terrain ===")
 	_exercise_buffer_tool()
+	await _exercise_mesh_sdf()
 	await _exercise_terrain_tool(false)
 	await _exercise_terrain_tool(true)
 	await _exercise_blocky_terrain()
