@@ -2962,6 +2962,11 @@ impl VoxelTerrainDataView {
         self.data.bounds()
     }
 
+    /// Channel depths and defaults of the terrain's blocks.
+    pub fn format(&self) -> crate::storage::VoxelFormat {
+        self.data.format()
+    }
+
     pub fn block_size(&self) -> u32 {
         self.data.block_size()
     }
@@ -3066,6 +3071,8 @@ pub struct VoxelTerrainCore {
     /// emergency/test switch back to the three-stage route.
     variable_use_planner_path: bool,
     event_outbox: VecDeque<VoxelTerrainEvent>,
+    /// Boxes of the edits committed since the binding last asked for them.
+    edited_area_outbox: Vec<Box3i>,
     #[cfg(test)]
     fail_next_completion_normalization_for_test: bool,
     #[cfg(test)]
@@ -3293,6 +3300,7 @@ impl VoxelTerrainCore {
             // three-stage path stays behind `use_legacy_variable_path_for_test`.
             variable_use_planner_path: true,
             event_outbox: VecDeque::new(),
+            edited_area_outbox: Vec::new(),
             #[cfg(test)]
             fail_next_completion_normalization_for_test: false,
             #[cfg(test)]
@@ -3397,6 +3405,7 @@ impl VoxelTerrainCore {
         }
 
         let outcome = self.commit_prepared_area_edit(publication)?;
+        self.record_edited_area(&outcome.edited_blocks);
         let Some((edited_block, block_revision)) = outcome.edited_blocks.into_iter().next() else {
             // A publication always carries the one block of its edit.
             return Err(VoxelTerrainRuntimeError::CoordinateOverflow);
@@ -3458,7 +3467,88 @@ impl VoxelTerrainCore {
         else {
             return Ok(None);
         };
-        self.commit_prepared_area_edit(publication).map(Some)
+        let outcome = self.commit_prepared_area_edit(publication)?;
+        self.record_edited_area(&outcome.edited_blocks);
+        Ok(Some(outcome))
+    }
+
+    /// Voxels changed by edits committed through [`Self::try_edit_voxel`] and
+    /// [`Self::try_edit_voxels`] since the last call, oldest first, as whole
+    /// level-0 blocks. Past 256 pending boxes the newest are merged into the
+    /// last one, so a caller that never drains cannot grow it without bound.
+    pub fn take_edited_areas(&mut self) -> Vec<Box3i> {
+        std::mem::take(&mut self.edited_area_outbox)
+    }
+
+    fn record_edited_area(&mut self, edited_blocks: &[(BlockLocation, u64)]) {
+        let mut minimum = Vector3i::splat(i32::MAX);
+        let mut maximum = Vector3i::splat(i32::MIN);
+        for (location, _) in edited_blocks {
+            minimum = minimum.min(location.position);
+            maximum = maximum.max(location.position);
+        }
+        let Ok((first_voxel, last_voxel)) =
+            block_range_to_voxel_range(minimum, maximum, self.data.block_size_po2())
+        else {
+            return;
+        };
+        let area = Box3i::new(first_voxel, last_voxel - first_voxel + Vector3i::splat(1));
+        const MAX_PENDING: usize = 256;
+        if self.edited_area_outbox.len() >= MAX_PENDING {
+            if let Some(previous) = self.edited_area_outbox.last_mut() {
+                previous.merge_with(area);
+            }
+        } else {
+            self.edited_area_outbox.push(area);
+        }
+    }
+
+    /// Replaces the voxels and voxel metadata of the resident level-0 block
+    /// at `block_position` with a copy of `voxels`, remeshing whatever the
+    /// change reaches. Matches `VoxelTerrain.try_set_block_data`.
+    ///
+    /// The answer is `Ok(false)` when the block is not resident (streaming
+    /// never loaded it), or when `voxels` is not a block of this terrain's
+    /// size. The replacement counts as an edit, so the block is saved.
+    pub fn try_set_block_data(
+        &mut self,
+        block_position: Vector3i,
+        voxels: &VoxelBuffer,
+    ) -> Result<bool, VoxelTerrainRuntimeError> {
+        if self.shutdown_epoch.is_some() {
+            return Err(VoxelTerrainRuntimeError::ShutdownRetryPending);
+        }
+        let block_size_po2 = self.data.block_size_po2();
+        let block_size = Vector3i::splat(1 << block_size_po2);
+        if voxels.size() != block_size || self.data.block_snapshot(block_position, 0).is_none() {
+            return Ok(false);
+        }
+        // Meshing gathers neighbouring blocks as one format, so a buffer of
+        // other channel depths reaches the block converted to the terrain's.
+        let format = self.data.format();
+        let converted;
+        let source: &VoxelBuffer = if (0..crate::storage::voxel_buffer::MAX_CHANNELS)
+            .all(|channel| voxels.channel_depth(channel) == format.depths[channel])
+        {
+            voxels
+        } else {
+            let mut buffer = VoxelBuffer::with_size(block_size);
+            format.configure_buffer(&mut buffer);
+            for channel in 0..crate::storage::voxel_buffer::MAX_CHANNELS {
+                buffer.copy_channel_converting(voxels, channel);
+            }
+            converted = buffer;
+            &converted
+        };
+        let origin = block_position << u32::from(block_size_po2);
+        let area = Box3i::new(origin, block_size);
+        let outcome =
+            self.try_edit_voxels(&area, &mut |block: &mut VoxelBuffer, _: Vector3i| {
+                block.copy_channels_from(source);
+                block.clone_metadata_from(voxels);
+                true
+            })?;
+        Ok(outcome.is_some())
     }
 
     fn prepare_voxel_edit_publication(

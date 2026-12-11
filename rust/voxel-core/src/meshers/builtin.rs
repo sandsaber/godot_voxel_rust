@@ -156,6 +156,7 @@ fn checked_regular_collision_prefix_ends(
 /// algorithm's `MIN_PADDING=1` / `MAX_PADDING=2` requirement.
 pub struct TransvoxelMesher {
     sdf_channel: usize,
+    edge_clamp_margin: f32,
 }
 
 impl Default for TransvoxelMesher {
@@ -168,6 +169,7 @@ impl TransvoxelMesher {
     pub fn new() -> Self {
         Self {
             sdf_channel: ChannelId::Sdf.index(),
+            edge_clamp_margin: 0.0,
         }
     }
 
@@ -175,6 +177,39 @@ impl TransvoxelMesher {
     pub fn with_sdf_channel(mut self, channel: usize) -> Self {
         self.sdf_channel = channel;
         self
+    }
+
+    /// Keep vertices this far away from the endpoints of the cell edge they
+    /// sit on. Matches `edge_clamp_margin`. Negative values act as zero.
+    pub fn with_edge_clamp_margin(mut self, margin: f32) -> Self {
+        self.edge_clamp_margin = margin.max(0.0);
+        self
+    }
+
+    /// Vertices of the transition cells on face `direction` of `voxels`,
+    /// which must include padding 2 on every axis. Matches
+    /// `VoxelMesherTransvoxel::build_transition_mesh`. `direction` is a
+    /// `SIDE_*` index; any other value gives an empty mesh.
+    pub fn build_transition_mesh(&self, voxels: &VoxelBuffer, direction: u8) -> MeshArrays {
+        let mut arrays = MeshArrays::default();
+        if direction >= SIDE_COUNT {
+            return arrays;
+        }
+        let transvoxel_input = VoxelBufferTransvoxelInput::new(voxels, self.sdf_channel);
+        let params = BuildRegularMeshParams {
+            lod_index: 0,
+            edge_clamp_margin: self.edge_clamp_margin,
+        };
+        TRANSVOXEL_CACHE.with(|cache| {
+            build_transition_mesh(
+                &transvoxel_input,
+                &params,
+                direction,
+                &mut cache.borrow_mut(),
+                &mut arrays,
+            );
+        });
+        arrays
     }
 }
 
@@ -191,7 +226,7 @@ impl VoxelMesher for TransvoxelMesher {
         let transvoxel_input = VoxelBufferTransvoxelInput::new(input.voxels, self.sdf_channel);
         let params = BuildRegularMeshParams {
             lod_index: u32::from(input.lod_index),
-            edge_clamp_margin: 0.0,
+            edge_clamp_margin: self.edge_clamp_margin,
         };
         // B3 (audit §9.6-B3): reuse a pooled `MeshArrays` when the terrain core
         // supplies a free-list. The pool returns a cleared buffer, and
@@ -695,6 +730,38 @@ mod tests {
             }
         }
         buf
+    }
+
+    #[test]
+    fn standalone_transition_mesh_reaches_every_valid_face() {
+        // A sphere cut by every face of the block: transition cells exist on
+        // all six sides.
+        const SIDE_COUNT: u8 = crate::meshers::transvoxel::SIDE_COUNT;
+        let size = 20;
+        let mut voxels = VoxelBuffer::with_size(Vector3i::splat(size));
+        for x in 0..size {
+            for y in 0..size {
+                for z in 0..size {
+                    let dx = x as f32 - 9.5;
+                    let dy = y as f32 - 9.5;
+                    let dz = z as f32 - 9.5;
+                    let distance = (dx * dx + dy * dy + dz * dz).sqrt() - 12.0;
+                    voxels.set_voxel_f(distance, x, y, z, ChannelId::Sdf.index());
+                }
+            }
+        }
+        let mesher = TransvoxelMesher::new();
+
+        for direction in 0..SIDE_COUNT {
+            let arrays = mesher.build_transition_mesh(&voxels, direction);
+            assert!(
+                !arrays.indices.is_empty(),
+                "face {direction} has no transition triangles"
+            );
+            assert_eq!(arrays.indices.len() % 3, 0);
+        }
+        let invalid = mesher.build_transition_mesh(&voxels, SIDE_COUNT);
+        assert!(invalid.vertices.is_empty());
     }
 
     #[test]

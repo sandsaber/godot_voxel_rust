@@ -49,7 +49,9 @@ pub use load_block_data_task::{
 pub use persistence_task::{
     FlushTaskTerminal, PersistenceAcknowledgement, PersistenceIoPhase, SaveTaskTerminal,
 };
-pub use region::RegionFilesStream;
+pub use region::{
+    RegionFilesLayout, RegionFilesLayoutError, RegionFilesStream, DEFAULT_REGION_SIZE_PO2,
+};
 pub use save_block_data_task::SaveBlockDataTask;
 pub use stream_cache::BlockCache;
 pub use stream_memory::MemoryStream;

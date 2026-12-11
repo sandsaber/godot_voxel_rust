@@ -1106,10 +1106,32 @@ impl<'a> VoxelToolOps<'a> {
         }
     }
 
-    /// Copy voxels at `pos` into `dst`.
-    pub fn copy(&mut self, pos: Vector3i, dst: &mut VoxelBuffer, channels_mask: u8) {
+    /// Copy voxels at `pos` into `dst`. With `with_metadata`, `dst` also takes
+    /// the value of every copied voxel: voxels the target has none for lose
+    /// theirs.
+    pub fn copy(
+        &mut self,
+        pos: Vector3i,
+        dst: &mut VoxelBuffer,
+        channels_mask: u8,
+        with_metadata: bool,
+    ) {
         let mask = self.resolved_mask(channels_mask);
         self.access.copy(pos, dst, mask);
+        if with_metadata {
+            for dst_pos in Box3i::new(Vector3i::zero(), dst.size()).iter_cells_zxy() {
+                let value = add_checked(pos, dst_pos)
+                    .and_then(|src_pos| self.access.get_voxel_metadata(src_pos));
+                match value {
+                    Some(value) => {
+                        dst.set_voxel_metadata(dst_pos, Some(value));
+                    }
+                    None => {
+                        dst.erase_voxel_metadata(dst_pos);
+                    }
+                }
+            }
+        }
     }
 
     /// Paste `src` at `pos`. Voxels the source has metadata for replace the
@@ -2159,6 +2181,7 @@ mod tests {
                 Vector3i::new(2, 3, 4),
                 &mut copied,
                 1 << channel,
+                false,
             );
         }
         assert_eq!(copied.channel_depth(channel), ChannelDepth::Bit16);
@@ -2181,8 +2204,56 @@ mod tests {
                 Vector3i::new(6, 6, 6),
                 &mut edge,
                 1 << channel,
+                false,
             );
         }
+
+        // Voxel values come along only when asked for. Where the source has
+        // none, the destination loses its own.
+        source.set_voxel_metadata(Vector3i::new(6, 6, 6), Some(vec![4]));
+        let mut with_values = VoxelBuffer::with_size(Vector3i::splat(4));
+        let mut without_values = VoxelBuffer::with_size(Vector3i::splat(4));
+        with_values.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![1]));
+        without_values.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![1]));
+        {
+            let mut access = BufferToolAccess::new(&mut source);
+            let mut ops = VoxelToolOps::new(&state, &mut access);
+            ops.copy(Vector3i::new(6, 6, 6), &mut with_values, 1 << channel, true);
+            ops.copy(
+                Vector3i::new(6, 6, 6),
+                &mut without_values,
+                1 << channel,
+                false,
+            );
+        }
+        assert_eq!(
+            with_values.get_voxel_metadata(Vector3i::zero()),
+            Some(&[4][..])
+        );
+        assert_eq!(with_values.get_voxel_metadata(Vector3i::new(1, 1, 1)), None);
+        assert_eq!(without_values.get_voxel_metadata(Vector3i::zero()), None);
+        assert_eq!(
+            without_values.get_voxel_metadata(Vector3i::new(1, 1, 1)),
+            Some(&[1][..])
+        );
+
+        // Pasting replaces the values of the pasted area with the source's.
+        let mut values = VoxelBuffer::with_size(Vector3i::splat(4));
+        values.set_voxel_metadata(Vector3i::new(2, 2, 2), Some(vec![6]));
+        {
+            let mut access = BufferToolAccess::new(&mut values);
+            VoxelToolOps::new(&state, &mut access).paste(Vector3i::splat(1), &copied, 0);
+        }
+        assert_eq!(values.get_voxel_metadata(Vector3i::new(2, 2, 2)), None);
+        copied.set_voxel_metadata(Vector3i::new(1, 1, 1), Some(vec![7]));
+        {
+            let mut access = BufferToolAccess::new(&mut values);
+            VoxelToolOps::new(&state, &mut access).paste(Vector3i::splat(1), &copied, 0);
+        }
+        assert_eq!(
+            values.get_voxel_metadata(Vector3i::new(2, 2, 2)),
+            Some(&[7][..])
+        );
         assert_eq!(edge.get_voxel(0, 0, 0, channel), 18);
         assert_eq!(edge.get_voxel(1, 1, 1, channel), 21);
         assert_eq!(edge.get_voxel(2, 2, 2, channel), 0);

@@ -6,6 +6,7 @@
 //! `terrain/variable_lod/`. Godot `Node3D` / `RenderingServer` glue lives in
 //! the `voxel-gdext` crate.
 
+pub mod a_star_grid_3d;
 pub mod clipbox_coordinator;
 #[allow(dead_code)] // Dormant Task 6 ledger; VoxelTerrainCore adoption is the next bounded slice.
 pub(super) mod coverage_hold_ledger;
@@ -14,6 +15,9 @@ pub mod lod_octree;
 pub mod variable_lod_coverage;
 pub mod voxel_terrain_core;
 
+pub use a_star_grid_3d::{
+    AStarGrid3D, SearchError, SolidSource, VoxelAStarGrid3D, VoxelSolidSource,
+};
 pub use clipbox_coordinator::MeshDemand;
 pub use lod_octree::{LodOctree, OctreeNodeData, OctreeUpdateActions};
 pub use variable_lod_coverage::{

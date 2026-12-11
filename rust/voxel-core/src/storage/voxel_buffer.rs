@@ -88,7 +88,7 @@ impl ChannelId {
 
     /// Convert to the channel index `0..MAX_CHANNELS`.
     #[inline]
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         self as usize
     }
 }
@@ -144,6 +144,15 @@ pub fn get_default_raw_value(channel: ChannelId, depth: ChannelDepth) -> u64 {
         ChannelId::Indices => get_default_indices_raw_value(depth),
         ChannelId::Weights => MIXEL4_DEFAULT_WEIGHTS,
         ChannelId::Color | ChannelId::Data5 | ChannelId::Data6 | ChannelId::Data7 => 0,
+    }
+}
+
+/// Bits a raw value keeps at `depth`.
+fn raw_value_mask(depth: ChannelDepth) -> u64 {
+    if depth.bit_count() >= u64::BITS {
+        u64::MAX
+    } else {
+        (1u64 << depth.bit_count()) - 1
     }
 }
 
@@ -691,6 +700,12 @@ impl VoxelBuffer {
             .collect();
         positions.sort_by_key(|position| (position.x, position.y, position.z));
         positions
+    }
+
+    /// Make this buffer's metadata a copy of `src`'s, replacing its own:
+    /// the whole-buffer value and every per-voxel value alike.
+    pub fn clone_metadata_from(&mut self, src: &VoxelBuffer) {
+        self.metadata = src.metadata.clone();
     }
 
     /// Adopt every per-voxel value and the block value of `src`, overwriting
@@ -1746,6 +1761,46 @@ impl VoxelBuffer {
         }
     }
 
+    /// Copy channel `channel_index` of `other` (same size) into this buffer,
+    /// which keeps its own depth for that channel. Signed distance values keep
+    /// their meaning across depths; other channels keep their raw value,
+    /// masked to the new depth. Returns whether a conversion happened.
+    pub fn copy_channel_converting(&mut self, other: &VoxelBuffer, channel_index: usize) -> bool {
+        assert_eq!(
+            self.size, other.size,
+            "copy_channel_converting requires equal buffer sizes"
+        );
+        let (source_depth, depth) = (
+            other.channel_depth(channel_index),
+            self.channel_depth(channel_index),
+        );
+        if source_depth == depth {
+            self.copy_channel_from(other, channel_index);
+            return false;
+        }
+        let convert = |raw: u64| match channel_id_from_index(channel_index) {
+            Some(ChannelId::Sdf) => real_to_raw_voxel(raw_voxel_to_real(raw, source_depth), depth),
+            _ => raw & raw_value_mask(depth),
+        };
+        if other.is_uniform(channel_index) {
+            self.fill(
+                convert(other.get_voxel(0, 0, 0, channel_index)),
+                channel_index,
+            );
+            return true;
+        }
+        let size = self.size;
+        for x in 0..size.x {
+            for y in 0..size.y {
+                for z in 0..size.z {
+                    let value = convert(other.get_voxel(x, y, z, channel_index));
+                    self.set_voxel(value, x, y, z, channel_index);
+                }
+            }
+        }
+        true
+    }
+
     // ---- internal helpers ----
 
     /// Allocate a typed voxel buffer of `voxel_count` elements for `depth`.
@@ -2270,6 +2325,48 @@ mod tests {
             selected.get_voxel(0, 0, 0, ChannelId::Type.index()),
             70000 & 0xffff
         );
+    }
+
+    #[test]
+    fn channel_copy_converts_depths() {
+        let sdf = ChannelId::Sdf.index();
+        let types = ChannelId::Type.index();
+        let mut source = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        source.set_channel_depth(sdf, ChannelDepth::Bit8);
+        source.set_voxel_f(-3.0, 0, 0, 0, sdf);
+        source.set_voxel_f(5.0, 1, 0, 0, sdf);
+        source.fill(0x1_2345, types);
+
+        let mut target = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        target.set_channel_depth(sdf, ChannelDepth::Bit16);
+        target.set_channel_depth(types, ChannelDepth::Bit8);
+        assert!(target.copy_channel_converting(&source, sdf));
+        // Uniform integer channels keep their value, masked to the new depth.
+        assert!(target.copy_channel_converting(&source, types));
+        assert!(!target.copy_channel_converting(&source, ChannelId::Color.index()));
+        // Distances keep their meaning within a step of the target depth.
+        let step = QUANTIZED_SDF_16_BITS_SCALE_INV / 32767.0;
+        for x in [0, 1] {
+            assert!(
+                (target.get_voxel_f(x, 0, 0, sdf) - source.get_voxel_f(x, 0, 0, sdf)).abs() <= step
+            );
+        }
+        assert!(target.is_uniform(types));
+        assert_eq!(target.get_voxel(0, 0, 0, types), 0x45);
+
+        // Float depths are exact in both directions, give or take the step of
+        // the quantized side.
+        let mut floats = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        floats.set_channel_depth(sdf, ChannelDepth::Bit32);
+        assert!(floats.copy_channel_converting(&source, sdf));
+        assert_eq!(
+            floats.get_voxel_f(1, 0, 0, sdf),
+            source.get_voxel_f(1, 0, 0, sdf)
+        );
+        let mut back = VoxelBuffer::with_size(Vector3i::new(2, 2, 1));
+        back.set_channel_depth(sdf, ChannelDepth::Bit8);
+        assert!(back.copy_channel_converting(&floats, sdf));
+        assert_eq!(back.get_voxel(1, 0, 0, sdf), source.get_voxel(1, 0, 0, sdf));
     }
 
     #[test]

@@ -329,7 +329,7 @@ impl Box3i {
 
     /// True if every cell satisfies `predicate`. ZYX order; short-circuits.
     /// Matches `all_cells_match`.
-    pub fn all_cells_match<P: Fn(Vector3i) -> bool>(&self, predicate: P) -> bool {
+    pub fn all_cells_match<P: FnMut(Vector3i) -> bool>(&self, predicate: P) -> bool {
         self.iter_cells().all(predicate)
     }
 

@@ -26,4 +26,6 @@ pub mod region_files_stream;
 
 pub use format::{RegionBlockInfo, RegionFormat, FILE_EXTENSION, FORMAT_VERSION, MAGIC};
 pub use region_file::{RegionError, RegionFile};
-pub use region_files_stream::RegionFilesStream;
+pub use region_files_stream::{
+    RegionFilesLayout, RegionFilesLayoutError, RegionFilesStream, DEFAULT_REGION_SIZE_PO2,
+};
