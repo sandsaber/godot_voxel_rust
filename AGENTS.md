@@ -124,11 +124,11 @@ checkout build it first via the driver:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 15 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 16 checks
 # (api_test, runtime paging, smoke scene, runtime correctness,
 #  3-LOD variable LOD, blocky terrain, voxel tools, instancer streaming,
 #  instancer library, mesher API, modifiers, LOD terrain API, blocky parity,
-#  type library, persistence)
+#  type library, script classes, persistence)
 ```
 
 It runs `api_test.gd` (class registration, the `#[func]` surface, and that
@@ -147,11 +147,13 @@ tiles through the terrain, the blocky library, a model's save and load,
 rays against collision boxes, surface materials and the box mover),
 `type_library.tscn` (blocky attributes, the ids and lookups of a
 `VoxelBlockyTypeLibrary`, the rotations of its types, a save and a load, the
-id map text and a terrain meshed with it) and `persistence.tscn` (every
-stored property of every registered Resource and Node class survives a save
-and a load). A permanent check is a `.tscn` with its `.gd` in the smoke
-project, listed in `run_smoke_test.sh`; a throwaway probe lives outside the
-repository.
+id map text and a terrain meshed with it), `script_classes.tscn` (a generator
+and a stream written in GDScript, whose callbacks the engine calls on its
+paging threads, and the base surface every stream answers) and
+`persistence.tscn` (every stored property of every registered Resource and
+Node class survives a save and a load). A permanent check is a `.tscn` with
+its `.gd` in the smoke project, listed in `run_smoke_test.sh`; a throwaway
+probe lives outside the repository.
 Requires `godot` (4.7+) on `PATH`.
 
 The registered surface is checked against the pinned upstream and renders
@@ -169,9 +171,12 @@ python3 voxel-gdext/api/render_class_reference.py /tmp/class_dump.json \
 ```
 
 `compare_upstream.py` reads the properties upstream registers (usage, order,
-groups, hints) out of the git history, so it needs the upstream objects; its
-lists of untyped arrays and of base classes the port cannot stand in for are
-the documented deviations. `port_status.json` is validated by
+groups, hints and the default each one is declared with) out of the git
+history, so it needs the upstream objects; its lists of untyped arrays, of
+base classes the port cannot stand in for and of defaults that differ on
+purpose (`DEFAULT_DEVIATIONS`) are the documented deviations. A property the
+port gives another default than upstream is a difference to fix or to list,
+never to leave unmentioned. `port_status.json` is validated by
 `voxel-gdext/tests/port_status.rs`: a class is `complete` only with every
 pinned member and a behavioral test the test can find and that the smoke
 driver runs.
@@ -188,6 +193,26 @@ driver runs.
   usage: no inspector shows it and no scene saves it. Every property also
   carries `#[export]`, and where upstream makes an exception,
   `#[var(usage_flags = [STORAGE])]` or `[EDITOR]` next to it.
+- **No `#[func(rename = "…")]`.** In gdext 0.5.4 the quotes end up in the
+  registered name, and on a virtual method also in the name it dispatches a
+  script override by. A method keeps its Rust name; what Godot sees is that
+  name without the `#[func(virtual)]` prefix `_`. So a virtual takes the Rust
+  name of the inherited method it answers for (`generate_block` is
+  `_generate_block`), and that inherited method cannot exist on the same
+  class.
+- **Both terrains stream.** `VoxelTerrain` and `VoxelLodTerrain` leave their
+  `VoxelData` in the streaming mode `VoxelData::new()` picks, which is
+  upstream's default: an edit needs loaded blocks, and on a LOD terrain the
+  parent blocks the edit is downscaled into (that is what
+  `is_area_editable` reports). Do not switch a paging terrain to the
+  non-streaming flags in the binding: they make every block in bounds
+  materializable, and the bounds are infinite by default.
+- **Script callbacks are a cargo feature.** `VoxelGeneratorScript` and
+  `VoxelStreamScript` (in `src/script_callbacks.rs`) need
+  `godot/experimental-threads` to call GDScript on the paging threads. The
+  default feature `script-callbacks` turns it on, at roughly 120 ns per
+  Godot→Rust call (measured on `VoxelBuffer`); `--no-default-features`
+  builds without the two classes, and the smoke driver then skips their check.
 
 - **No `unsafe`** in `voxel-core` production code (`#![deny(unsafe_op_in_unsafe_fn)]`;
   the only `unsafe` is in test helpers and `voxel-gdext`'s required

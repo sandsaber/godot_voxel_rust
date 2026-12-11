@@ -19,30 +19,42 @@ transvoxel mesher); Image can also write blocky `Type` data (pairs with the
 cubes mesher); Graph produces SDF from a node graph you build in GDScript.
 See [Meshers](meshers.md) for choosing the mesher.
 
+Every generator answers the surface of `VoxelGenerator`: `generate_block(out_buffer,
+origin_in_voxels, lod)`, `get_used_channels_mask()` and, where upstream gives
+them to the generator, the properties `channel` (the channel written: `1` is
+SDF, `0` is Type), `height_start` (world Y the heights start from), `height_range`
+(vertical extent), `iso_scale` and `offset`. The defaults below are upstream's.
+
 ## VoxelGeneratorFlat
 
 A horizontal plane at a fixed height.
 
 | Property | Type | Default | Notes |
 |---|---|---|---|
-| `height` | int | `0` | Height of the flat surface, in voxels. |
+| `height` | float | `0.0` | Height of the flat surface, in voxels. |
+| `height_int` | int | `0` | Integer alias of `height`. |
+| `channel` | int | `1` | Output channel: `0` = Type (blocky), `1` = SDF (smooth). |
+| `voxel_type` | int | `1` | Block type written into the Type channel. |
 
 ## VoxelGeneratorWaves
 
-Rolling wave terrain.
+Rolling wave terrain. The height at `(x, z)` is a wave over a pattern of
+`pattern_size` voxels.
 
 | Property | Type | Default | Notes |
 |---|---|---|---|
-| `amplitude` | float | `60.0` | Wave height (maps to the generator's height range). |
-| `frequency` | float | `0.02` | Exported, but not currently consumed by the terrain pipeline. |
-| `period` | float | `128.0` | Wave period; drives the pattern size. |
+| `height_start` | float | `-50.0` | World Y the waves start from. |
+| `height_range` | float | `30.0` | Amplitude, in voxels. |
+| `channel` | int | `1` | Output channel. |
+| `iso_scale` | float | `1.0` | Homothety applied to the signed distance. |
+| `offset` | `Vector2i` | `Vector2i(0, 0)` | Offset of the block-aligned chunk origins. |
+| `pattern_size` | `Vector2` | `Vector2(30, 30)` | Size of the wave pattern, in voxels. |
+| `pattern_offset` | `Vector2` | `Vector2(0, 0)` | Where the pattern starts. |
+| `amplitude` | float | `30.0` | Deprecated alias of `height_range`. |
+| `period` | float | `30.0` | Deprecated alias of `pattern_size`, both components. |
+| `frequency` | float | `0.02` | Deprecated. Kept for old scripts; it has to be positive and finite, and never influenced generation. |
 
 ## VoxelGeneratorNoise
-
-!!! note
-    The `noise` resource property is stored but not consumed: generation is
-    driven by the class's own `seed` and `frequency` properties. Configure
-    those directly.
 
 3D noise terrain (caves and overhangs) over a vertical slab.
 
@@ -52,27 +64,36 @@ Rolling wave terrain.
 | `frequency` | float | `0.05` | Higher = more detail. |
 | `height_start` | float | `-100.0` | Bottom of the noise slab (world Y). |
 | `height_range` | float | `200.0` | Vertical extent of the slab. |
+| `channel` | int | `1` | Output channel. |
+| `noise` | `Resource` | `null` | A noise resource, such as `ZN_FastNoiseLite`. When assigned, its settings drive the noise instead of `seed` and `frequency`. |
 
 ## VoxelGeneratorHeightmap
 
-Rolling hills from 2D noise — the usual choice for outdoor terrain.
+Rolling hills from 2D noise — the usual choice for outdoor terrain. It needs
+a `noise` resource: that resource owns the seed, the frequency, the noise type
+and the fractal settings. Without one, the generator makes nothing and says so.
 
 | Property | Type | Default | Notes |
 |---|---|---|---|
-| `seed` | int | `0` | Noise seed. |
-| `frequency` | float | `0.02` | Higher = more detail. |
-| `height_range` | float | `100.0` | Terrain amplitude in voxels. |
+| `noise` | `Resource` | `null` | The noise sampled for the heights, a `ZN_FastNoiseLite`. Required. |
+| `curve` | `Resource` | `null` | A `Curve` or `ZN_Curve` remapping the heights, sampled over `[0, 1]`. |
+| `height_start` | float | `-50.0` | World Y the heights start from. |
+| `height_range` | float | `200.0` | Terrain amplitude, in voxels. |
+| `channel` | int | `1` | Output channel. |
+| `iso_scale` | float | `1.0` | Homothety applied to the signed distance. |
+| `offset` | `Vector2i` | `Vector2i(0, 0)` | Offset of the block-aligned chunk origins. |
 
 | Method | Notes |
 |---|---|
-| `sample_height(x, z)` | Terrain height at world `(x, z)`, in `[0, height_range]`. Deterministic for a fixed seed/frequency. |
+| `sample_height(x, z)` | Terrain height at world `(x, z)`, in `[0, height_range]`. Deterministic for a given noise. |
 
 ```gdscript
 var gen := VoxelGeneratorHeightmap.new()
-gen.seed = 42
-gen.frequency = 0.008
+var noise := ZN_FastNoiseLite.new()
+noise.seed = 42
+noise.frequency = 0.008
+gen.noise = noise
 gen.height_range = 120.0
-print(gen.sample_height(512.0, 512.0))   # ground height there
 ```
 
 ## VoxelGeneratorGraph
@@ -158,28 +179,64 @@ terrain.set_generator(graph)   # drives VoxelTerrain
 
 ## VoxelGeneratorImage
 
-Heightmap terrain from an image: pixel luminance becomes terrain height,
-`height = height_start + luminance * height_range`. With `channel = 1` (SDF)
-it produces smooth terrain for the transvoxel mesher; with `channel = 0`
-(Type) it fills blocky voxels for the [cubes mesher](meshers.md) — a
-Minecraft-style world from any heightmap image.
+Heightmap terrain from an image: the red channel of each pixel becomes
+terrain height, `height = height_start + red * height_range`. With
+`channel = 1` (SDF) it produces smooth terrain for the transvoxel mesher; with
+`channel = 0` (Type) it fills blocky voxels for the [cubes
+mesher](meshers.md) — a Minecraft-style world from any heightmap image.
 
 | Property | Type | Default | Notes |
 |---|---|---|---|
-| `height_range` | float | `100.0` | Vertical extent; pixel values `0..1` scale by this. |
+| `image` | `Image` | `null` | The heightmap. Assigned through the property, or `set_image`. |
+| `height_range` | float | `200.0` | Vertical extent; pixel values `0..1` scale by this. |
 | `height_start` | float | `-50.0` | World Y that a black pixel maps to. |
 | `channel` | int | `1` | Output channel: `0` = Type (blocky), `1` = SDF (smooth). |
-| `repeat` | bool | `false` | Tile the image horizontally instead of clamping. |
+| `iso_scale` | float | `1.0` | Homothety applied to the signed distance. |
+| `offset` | `Vector2i` | `Vector2i(0, 0)` | Offset of the block-aligned chunk origins. |
+| `repeat` | bool | `true` | Tile the image beyond its edges instead of clamping to the last pixel. |
+| `blur_enabled` | bool | `false` | Smooth the heights with a 5-tap plus-shaped kernel before generating. |
 
 | Method | Notes |
 |---|---|
-| `set_image(image)` | Load heights from a Godot `Image` (Rec. 709 luminance per pixel). Returns `false` for empty images. |
+| `set_image(image)` | Load heights from a Godot `Image`, its red channel per pixel. Returns `false` for empty or compressed images. |
 | `set_heights(data, width, height)` | Load heights from raw bytes (`0..255`), row-major. Returns `false` if `data.size() != width * height`. |
 | `has_image()` | Whether an image/heightmap is loaded. |
+
+## VoxelGeneratorScript
+
+A generator written in GDScript: extend the class and override what the
+engine calls. It calls `_generate_block` on its paging threads, several at
+once, so anything two calls share is guarded with a `Mutex`.
+
+```gdscript
+extends VoxelGeneratorScript
+
+# A flat ground at y = 4.
+func _generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3i, lod: int) -> void:
+    for y in 16:
+        var sdf := float(origin_in_voxels.y + y) - 4.0
+        for z in 16:
+            for x in 16:
+                out_buffer.set_voxel_f(sdf, x, y, z, VoxelBuffer.CHANNEL_SDF)
+
+func _get_used_channels_mask() -> int:
+    return 1 << VoxelBuffer.CHANNEL_SDF
+```
+
+| Member | Kind | Notes |
+|---|---|---|
+| `_generate_block(out_buffer, origin_in_voxels, lod)` | virtual | Fills `out_buffer`, an empty 16³ buffer whose origin in voxels is `origin_in_voxels`. Without it the generator makes nothing, and says so once. |
+| `_get_used_channels_mask()` | virtual | The channels the generator writes. |
+
+The class cannot register the inherited `generate_block` and
+`get_used_channels_mask` next to these callbacks, so a script calls the
+callbacks by their names, as above.
 
 ## Base classes
 
 `VoxelGenerator` and `VoxelStream`/`VoxelMesher` base resources exist for API
 parity with the original C++ module (each exposes `get_category()`). In this
 port the concrete generators are standalone `Resource` subclasses — they do
-not inherit from `VoxelGenerator` in the class hierarchy.
+not inherit from `VoxelGenerator` in the class hierarchy — and each carries the
+base's surface itself. A property typed with such a base (`VoxelTerrain.generator`,
+for one) takes any `Resource` here, and the terrain checks what it is given.

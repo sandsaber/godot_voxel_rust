@@ -1,12 +1,13 @@
 # Editing voxels
 
-!!! note "Status: partially implemented"
+!!! note "Status"
     - **Works:** single-voxel SDF edits on `VoxelTerrain`
       (`set_voxel_sdf` / `get_voxel_sdf`) with automatic re-meshing; the
       standalone `VoxelToolBuffer` (sphere/box/set/get on a buffer); and a
-      live `VoxelToolTerrain` (obtained via `get_voxel_tool()`) with
-      sphere/box/hemisphere/smooth/paste, per-voxel metadata, and tags-aware
-      blocky random-tick — all batched per overlapping data block.
+      live `VoxelToolTerrain` or `VoxelToolLodTerrain` (obtained via
+      `get_voxel_tool()`) with sphere/box/hemisphere/smooth/paste, paths,
+      per-voxel metadata, and tags-aware blocky random-tick — all batched per
+      overlapping data block.
     - Modifier nodes (`VoxelModifierSphere`, `VoxelModifierMesh`) change the
       terrain a `VoxelLodTerrain` generates, and can be applied to a buffer by
       hand. The single-LOD `VoxelTerrain` does not apply them.
@@ -30,57 +31,89 @@ print($Terrain.get_voxel_sdf(100, 40, 100))   # ≈ -2.0
 ```
 
 `set_voxel_sdf()` returns `true` when the write landed, `false` if the terrain
-core is not initialised or the write failed. For picking/selection use
+core is not initialised or the block is not loaded. For picking/selection use
 `raycast()` — see [physics & collision](physics_collision.md).
+
+## What a tool is
+
+Every tool answers the surface of `VoxelTool`, with these properties:
+
+| Property | Default | Notes |
+|---|---|---|
+| `channel` | `0` | The channel every operation reads and writes: `VoxelBuffer.CHANNEL_TYPE` (0), `CHANNEL_SDF` (1), ... |
+| `mode` | `0` | How a brush blends: `MODE_ADD` (0), `MODE_REMOVE` (1), `MODE_SET` (2) or `MODE_TEXTURE_PAINT` (3). |
+| `value` / `eraser_value` | `0` | What a Set, or a Remove, writes on a channel other than SDF. |
+| `sdf_scale` / `sdf_strength` | `1.0` | Scale of a brush's distance, and how much of it an Add or a Remove blends in. |
+
+| Method | Notes |
+|---|---|
+| `do_sphere(center, radius)` / `do_box(begin, end)` / `do_point(pos)` | Brushes: a sphere, a box whose two corners are included, one voxel. |
+| `do_path(points, radii)` | A tube along a polyline: one radius per point, and both arrays the same length. |
+| `grow_sphere(sphere_center, sphere_radius, strength)` / `smooth_sphere(sphere_center, sphere_radius, blur_radius)` | Grows the surface outward; blurs the SDF over a box, across block boundaries. |
+| `do_mesh(mesh_sdf, transform, isolevel = 0.0)` | Paints a mesh baked with `VoxelMeshSDF` (see below). |
+| `paste(dst_pos, src_buffer, channels_mask)` / `paste_masked(...)` / `copy(src_pos, dst_buffer, channels_mask, with_metadata)` | Move blocks of voxels between buffers and the target. |
+| `get_voxel(pos)` / `get_voxel_f(pos)` / `set_voxel(pos, v)` / `set_voxel_f(pos, value)` | Single voxels on the tool's channel. |
+| `set_voxel_metadata(pos, value)` / `get_voxel_metadata(pos)` / `for_each_voxel_metadata_in_area(voxel_area, callback)` | Per-voxel metadata: nil/int/float/String/PackedByteArray and the usual Variants; nil clears. |
+| `is_area_editable(box)` | Whether an edit over the whole `box` will go through. |
+| `raycast(origin, direction, max_distance, collision_mask)` | A `VoxelRaycastResult` — see [physics & collision](physics_collision.md). |
+
+A brush over an area that is not editable is refused with a warning and
+changes nothing.
 
 ## VoxelToolBuffer
 
-A self-contained editing tool over its **own** buffer — it does not edit a
-live terrain. Default channel is the SDF channel (1); the internal buffer
-starts at 16³.
-
-| Method | Notes |
-|---|---|
-| `create_buffer(sx, sy, sz)` | (Re)create the internal buffer. |
-| `set_channel(channel)` | Channel all operations target. Invalid values keep the current channel. |
-| `do_sphere(cx, cy, cz, radius, mode, value)` | Sphere edit. `mode`: `0` = Add, `1` = Remove, `2` = Set. `value` is the voxel value used by Set (blocky-style channels). |
-| `do_box(min_x, min_y, min_z, max_x, max_y, max_z, mode, value)` | Box edit, bounds inclusive. Same mode/value semantics. |
-| `set_voxel(x, y, z, value)` / `get_voxel(x, y, z)` | Single-voxel access on the current channel. Out-of-range access is ignored / returns `0`. |
+A tool over its own `VoxelBuffer`, obtained from the buffer: it does not edit a
+live terrain. What lies outside the buffer is left alone.
 
 ```gdscript
-var tool := VoxelToolBuffer.new()
-tool.create_buffer(32, 32, 32)
-tool.set_channel(1)                              # SDF
-tool.do_sphere(16.0, 16.0, 16.0, 8.0, 0, 0)      # add a blob
-tool.do_sphere(16.0, 20.0, 16.0, 4.0, 1, 0)      # remove part of it
-tool.do_box(0, 0, 0, 31, 2, 31, 2, 0)            # set a slab
-print(tool.get_voxel(16, 16, 16))
+var buffer := VoxelBuffer.new()
+buffer.create(32, 32, 32)
+var tool := buffer.get_voxel_tool()
+tool.channel = VoxelBuffer.CHANNEL_SDF
+tool.do_sphere(Vector3(16, 16, 16), 8.0)        # MODE_ADD: a blob
+tool.mode = tool.MODE_REMOVE
+tool.do_sphere(Vector3(16, 20, 16), 4.0)        # take part of it away
+tool.mode = tool.MODE_SET
+tool.do_box(Vector3i(0, 0, 0), Vector3i(31, 2, 31))   # a slab
+print(tool.get_voxel_f(Vector3i(16, 16, 16)))
 ```
 
 Use it for precomputing volumes or tests. To apply a prepared buffer to a
-live terrain, use `VoxelToolTerrain.do_paste` (below).
+live terrain, use `paste` (below).
 
-## VoxelToolTerrain
+## VoxelToolTerrain and VoxelToolLodTerrain
 
-Obtained from a terrain via `get_voxel_tool()`; edits the live terrain with
-the same semantics, batched into one storage transaction per overlapping data
-block.
+Obtained from a terrain via `get_voxel_tool()`; edits the live terrain,
+batched into one storage transaction per overlapping data block.
+
+A terrain streams, so an edit needs the blocks it touches to be loaded. On a
+`VoxelLodTerrain` the edit also reaches the parent levels, so those blocks
+must be loaded too: a block that just arrived answers `false` to
+`is_area_editable` until they have. Wait for `true` before editing an area a
+viewer has just come into view of.
+
+```gdscript
+var tool := terrain.get_voxel_tool()
+tool.channel = VoxelBuffer.CHANNEL_SDF
+var area := AABB(Vector3(100, 40, 100) - Vector3(8, 8, 8), Vector3(16, 16, 16))
+if tool.is_area_editable(area):
+    tool.mode = tool.MODE_ADD
+    tool.do_sphere(Vector3(100, 40, 100), 8.0)
+```
+
+An edit made on a terrain that has no stream is kept in memory for as long as
+the terrain lives: it is still there when its block is loaded again.
 
 | Method | Notes |
 |---|---|
-| `do_sphere(center, radius, mode)` | Sphere edit. `mode`: `0` = Add, `1` = Remove. |
-| `do_box(min, max, mode)` | Axis-aligned box edit (inclusive bounds). |
-| `do_hemisphere(center, radius, flat_direction, smoothness, mode)` | Hemisphere brush; `mode`: 0 = Add, 1 = Remove. |
-| `do_smooth(center, radius, blur_radius)` | SDF box blur across data-block boundaries. |
-| `do_paste(position, buffer, channel_mask)` | Paste a `VoxelBuffer` (channels + per-voxel metadata) into the terrain; argument order matches upstream `paste`. |
-| `set_voxel(position, value)` | Single-voxel write on the tool's channel. |
+| `do_hemisphere(center, radius, flat_direction, smoothness = 0.0)` | A sphere cut by the plane through `center` normal to `flat_direction`. |
 | `set_voxel_metadata(position, value)` / `get_voxel_metadata(position)` | Per-voxel metadata (nil/int/float/String/PackedByteArray; nil clears). |
 | `for_each_voxel_metadata_in_area(aabb, callback)` | Visit metadata in a `[min, max)` box (inverted boxes are empty). |
 | `run_blocky_random_tick(aabb, count, callback, batch, tags_mask)` | Tick random-tickable blocky voxels matching `tags_mask`; the scan budget bounds candidates. |
 
 Smoothing reads the brush area and its `blur_radius` border before writing.
-For streamed terrain, that whole area must be loaded; otherwise the operation
-makes no changes. The source snapshot is limited to 16,777,216 voxels;
+That whole area must be loaded; otherwise the operation makes no changes. The
+source snapshot is limited to 16,777,216 voxels;
 oversized requests report an error. Only voxels inside the brush sphere are
 changed, including when the sphere crosses a data-block boundary.
 

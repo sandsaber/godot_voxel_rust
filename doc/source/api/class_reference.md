@@ -1,9 +1,9 @@
 # Class reference
 
-Every class the extension registers (78), with the members Godot
+Every class the extension registers (80), with the members Godot
 sees. This page is rendered from the registered API, so it cannot drift from the
 code. Against upstream `44ef4bf1`: 36 classes are complete,
-27 partial, 1 deferred, and 14 exist
+29 partial, 1 deferred, and 14 exist
 only in this port.
 
 Classes have the names upstream gives them. Classes of the port cannot inherit
@@ -418,7 +418,7 @@ A terrain of one level of detail. It loads, generates, meshes and unloads the bl
 - `area_edit_notification_enabled: bool` = false
 - `automatic_loading_enabled: bool` = true
 - `block_enter_notification_enabled: bool` = false
-- `bounds: AABB` = AABB(-512, -512, -512, 2048, 2048, 2048)
+- `bounds: AABB` = AABB(-536870900, -536870900, -536870900, 1073...
 - `cast_shadow: int` = 1
 - `collision_layer: int` = 1
 - `collision_margin: float` = 0.04
@@ -433,7 +433,7 @@ A terrain of one level of detail. It loads, generates, meshes and unloads the bl
 - `generator: Resource` = null
 - `gi_mode: int` = 0
 - `material_override: Material` = null
-- `max_view_distance: int` = 192
+- `max_view_distance: int` = 128
 - `mesh_block_size: int` = 16
 - `mesher: Resource` = null
 - `render_layers_mask: int` = 1
@@ -621,7 +621,7 @@ A terrain of several levels of detail, split and joined as viewers move.
 - `generator: Resource` = null
 - `gi_mode: int` = 0
 - `lod_count: int` = 4
-- `lod_distance: float` = 64.0
+- `lod_distance: float` = 48.0
 - `lod_fade_duration: float` = 0.0
 - `material: Material` = null
 - `mesh_block_size: int` = 16
@@ -640,7 +640,7 @@ A terrain of several levels of detail, split and joined as viewers move.
 - `threaded_update_enabled: bool` = false
 - `use_gpu_generation: bool` = false
 - `view_distance: int` = 512
-- `voxel_bounds: AABB` = AABB(-512, -512, -512, 2560, 2560, 2560)
+- `voxel_bounds: AABB` = AABB(-536870900, -536870900, -536870900, 1073...
 
 **Signals**
 
@@ -2118,7 +2118,7 @@ The base of the streams. On a `VoxelStream` of its own loading finds no block an
 
 **Properties**
 
-- `compression_mode: int` = 2
+- `compression_mode: int` = 1
 - `save_generator_output: bool` = false
 
 **Constants**
@@ -2140,8 +2140,10 @@ A stream that keeps its blocks in memory.
 - `flush()`
 - `get_artificial_save_latency_usec() -> int`
 - `get_block_count() -> int`
+- `get_block_size() -> Vector3`
 - `get_compression_mode() -> int`
 - `get_save_generator_output() -> bool`
+- `get_used_channels_mask() -> int`
 - `load_voxel_block(out_buffer: VoxelBuffer, block_position: Vector3i, lod_index: int) -> int`
 - `save_voxel_block(buffer: VoxelBuffer, block_position: Vector3i, lod_index: int)`
 - `set_artificial_save_latency_usec(latency_usec: int)`
@@ -2151,12 +2153,14 @@ A stream that keeps its blocks in memory.
 **Properties**
 
 - `artificial_save_latency_usec: int` = 0
-- `compression_mode: int` = 2
+- `compression_mode: int` = 1
 - `save_generator_output: bool` = false
 
-**This port's own:** `clear()`, `get_block_count() -> int`
+**Constants**
 
-**Not in this port yet:** `get_block_size() -> Vector3`, `get_used_channels_mask() -> int`, `RESULT_ERROR`, `RESULT_BLOCK_FOUND`, `RESULT_BLOCK_NOT_FOUND`
+`RESULT_BLOCK_FOUND = 2`, `RESULT_BLOCK_NOT_FOUND = 1`, `RESULT_ERROR = 0`
+
+**This port's own:** `clear()`, `get_block_count() -> int`
 
 
 ### VoxelStreamRegionFiles
@@ -2169,6 +2173,7 @@ A stream that keeps its blocks in region files on disk.
 
 - `convert_files(new_settings: Dictionary)`
 - `flush()`
+- `get_block_size() -> Vector3`
 - `get_block_size_po2() -> int`
 - `get_compression_mode() -> int`
 - `get_directory() -> String`
@@ -2176,6 +2181,7 @@ A stream that keeps its blocks in region files on disk.
 - `get_region_size_po2() -> int`
 - `get_save_generator_output() -> bool`
 - `get_sector_size() -> int`
+- `get_used_channels_mask() -> int`
 - `load_voxel_block(out_buffer: VoxelBuffer, block_position: Vector3i, lod_index: int) -> int`
 - `save_voxel_block(buffer: VoxelBuffer, block_position: Vector3i, lod_index: int)`
 - `set_block_size_po2(po2: int)`
@@ -2188,13 +2194,15 @@ A stream that keeps its blocks in region files on disk.
 **Properties**
 
 - `block_size_po2: int` = 4
-- `compression_mode: int` = 2
-- `directory: String` = "user://voxel_data"
+- `compression_mode: int` = 1
+- `directory: String` = ""
 - `region_size_po2: int` = 5
 - `save_generator_output: bool` = false
 - `sector_size: int` = 512
 
-**Not in this port yet:** `get_block_size() -> Vector3`, `get_used_channels_mask() -> int`, `RESULT_ERROR`, `RESULT_BLOCK_FOUND`, `RESULT_BLOCK_NOT_FOUND`
+**Constants**
+
+`RESULT_BLOCK_FOUND = 2`, `RESULT_BLOCK_NOT_FOUND = 1`, `RESULT_ERROR = 0`
 
 
 ### VoxelStreamSQLite
@@ -2211,7 +2219,7 @@ Registered, but SQLite streams are deferred in this port: the path is kept and n
 
 **Properties**
 
-- `database_path: String` = "res://data/voxels.db"
+- `database_path: String` = ""
 
 **This port's own:** `has_valid_extension() -> bool`
 
@@ -2294,7 +2302,7 @@ The items an instancer places, by id.
 
 **Properties**
 
-- `_data: Array` = [] *(saved, not in the inspector)*
+- `_data: Array` = [0] *(saved, not in the inspector)*
 - `_selected_item: Resource` = null *(inspector only, not saved)*
 
 **Constants**
@@ -2345,7 +2353,7 @@ The settings every item of a library has: how dense, how large, how it sits on t
 - `lod_index: int` = 0
 - `max_scale: float` = 1.2
 - `min_scale: float` = 0.8
-- `name: String` = "Item"
+- `name: String` = ""
 - `persistent: bool` = false
 - `snap_to_normal: bool` = true
 
@@ -2446,7 +2454,7 @@ An item drawn as a `MultiMesh`, with meshes of several levels of detail.
 - `mesh_lod3: Mesh` = null
 - `mesh_lod3_distance_ratio: float` = 1.0 *(inspector only, not saved)*
 - `min_scale: float` = 0.8
-- `name: String` = "Item"
+- `name: String` = ""
 - `persistent: bool` = false
 - `removal_behavior: int` = 0
 - `removal_scene: PackedScene` = null
@@ -2506,7 +2514,7 @@ An item that is a scene, instantiated once per instance.
 - `lod_index: int` = 0
 - `max_scale: float` = 1.2
 - `min_scale: float` = 0.8
-- `name: String` = "Item"
+- `name: String` = ""
 - `persistent: bool` = false
 - `scene: PackedScene` = null
 - `snap_to_normal: bool` = true
@@ -3168,3 +3176,49 @@ Remembers one camera position for the editor.
 - `get_z() -> float`
 - `has_cached() -> bool`
 - `store(x: float, y: float, z: float)`
+
+
+## Other
+
+### VoxelGeneratorScript
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+(No description yet: `VoxelGeneratorScript`.)
+
+**Methods**
+
+- `_generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3i, lod: int)`
+- `_get_used_channels_mask() -> int`
+
+**Not in this port yet:** `generate_block(out_buffer: VoxelBuffer, origin_in_voxels: Vector3, lod: int)`
+
+
+### VoxelStreamScript
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+(No description yet: `VoxelStreamScript`.)
+
+**Methods**
+
+- `_get_used_channels_mask() -> int`
+- `_load_voxel_block(out_buffer: VoxelBuffer, position_in_blocks: Vector3i, lod: int) -> int`
+- `_save_voxel_block(buffer: VoxelBuffer, position_in_blocks: Vector3i, lod: int)`
+- `flush()`
+- `get_block_size() -> Vector3`
+- `get_compression_mode() -> int`
+- `get_save_generator_output() -> bool`
+- `set_compression_mode(mode: int)`
+- `set_save_generator_output(enabled: bool)`
+
+**Properties**
+
+- `compression_mode: int` = 1
+- `save_generator_output: bool` = false
+
+**Constants**
+
+`RESULT_BLOCK_FOUND = 2`, `RESULT_BLOCK_NOT_FOUND = 1`, `RESULT_ERROR = 0`
+
+**Not in this port yet:** `get_used_channels_mask() -> int`, `load_voxel_block(out_buffer: VoxelBuffer, block_position: Vector3i, lod_index: int) -> int`, `save_voxel_block(buffer: VoxelBuffer, block_position: Vector3i, lod_index: int)`

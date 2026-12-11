@@ -203,11 +203,11 @@ The repo includes a runnable Godot project that verifies the binding:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 15 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 16 checks
 ```
 
 It builds the library, copies it next to the `.gdextension`, and runs the
-fifteen checks: `api_test.gd` (class registration, the `#[func]` surface,
+sixteen checks: `api_test.gd` (class registration, the `#[func]` surface,
 and that every declared property is shown in the inspector or saved),
 `runtime_scene.tscn` (paging, generation and editing), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
@@ -221,8 +221,17 @@ draw, scene dump), blocky parity (cube tiles through the terrain, the
 blocky library, a model's save and load, rays against collision boxes,
 surface materials, the box mover), the type library (blocky types, their
 attributes and rotations, ids, lookups, a save and a load, a terrain meshed
-with it) and persistence (every stored property of every registered class
-survives a save and a load). Requires `godot` (4.7+) on `PATH`.
+with it), the script classes (a generator and a stream written in GDScript,
+called on the paging threads, and the surface every stream answers) and
+persistence (every stored property of every registered class survives a save
+and a load). Requires `godot` (4.7+) on `PATH`.
+
+`VoxelGeneratorScript` and `VoxelStreamScript` call GDScript from the paging
+threads, which needs the `godot` crate's `experimental-threads`: the default
+cargo feature `script-callbacks` of `voxel-gdext` turns it on, at roughly
+120 ns per Godot→Rust call. A build that does not need the two classes leaves
+them out with `cargo build -p voxel-gdext --no-default-features`; the smoke
+driver then skips their check.
 
 Run cargo from `rust/`: from anywhere else it does not find
 `rust-toolchain.toml` and builds with another compiler than the pinned one.
