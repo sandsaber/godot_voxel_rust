@@ -1062,7 +1062,9 @@ impl VoxelBufferGD {
     fn set_block_metadata(&mut self, meta: Variant) {
         match metadata_from_variant(&meta) {
             Ok(value) => self.buffer.set_block_metadata(value),
-            Err(error) => godot_error!("VoxelBuffer.set_block_metadata: {error}"),
+            Err(error) => {
+                godot_error!("VoxelBuffer.set_block_metadata: {error}");
+            }
         }
     }
 
@@ -1082,7 +1084,9 @@ impl VoxelBufferGD {
         }
         match metadata_from_variant(&value) {
             Ok(value) => self.buffer.set_voxel_metadata(position, value),
-            Err(error) => godot_error!("VoxelBuffer.set_voxel_metadata: {error}"),
+            Err(error) => {
+                godot_error!("VoxelBuffer.set_voxel_metadata: {error}");
+            }
         }
     }
 
@@ -4419,7 +4423,9 @@ impl VoxelGeneratorGraphGD {
                     );
                 }
             }
-            Err(message) => godot_error!("VoxelGeneratorGraph.bake_sphere_bumpmap: {message}"),
+            Err(message) => {
+                godot_error!("VoxelGeneratorGraph.bake_sphere_bumpmap: {message}");
+            }
         }
     }
 
@@ -4454,7 +4460,9 @@ impl VoxelGeneratorGraphGD {
                     );
                 }
             }
-            Err(message) => godot_error!("VoxelGeneratorGraph.bake_sphere_normalmap: {message}"),
+            Err(message) => {
+                godot_error!("VoxelGeneratorGraph.bake_sphere_normalmap: {message}");
+            }
         }
     }
 

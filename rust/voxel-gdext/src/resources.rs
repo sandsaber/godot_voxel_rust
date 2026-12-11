@@ -730,7 +730,7 @@ impl VoxelMesherBlockyGD {
             let is_library = resource.clone().try_cast::<VoxelBlockyLibraryGD>().is_ok()
                 || resource
                     .clone()
-                    .try_cast::<crate::resources2::VoxelBlockyTypeLibraryGD>()
+                    .try_cast::<crate::blocky_types::VoxelBlockyTypeLibraryGD>()
                     .is_ok();
             if !is_library {
                 godot_error!(
@@ -937,12 +937,9 @@ impl VoxelMesherBlockyGD {
         Some(self.blocky_bake()?.library.clone())
     }
 
-    /// The bake of the library assigned through `library`, when that is a
-    /// `VoxelBlockyLibrary` with its materials, or a `VoxelBlockyTypeLibrary`
-    /// without any.
-    /// The bake of the library assigned through `library`, when that is a
-    /// `VoxelBlockyLibrary` with its materials, or a `VoxelBlockyTypeLibrary`
-    /// without any.
+    /// The bake of the library assigned through `library`: the models of a
+    /// `VoxelBlockyLibrary`, or the variants of the types of a
+    /// `VoxelBlockyTypeLibrary`, with their materials.
     pub fn blocky_bake(&self) -> Option<Rc<BakedBlockyLibrary>> {
         let resource = self.library_resource.clone()?;
         if let Ok(mut library) = resource.clone().try_cast::<VoxelBlockyLibraryGD>() {
@@ -950,11 +947,9 @@ impl VoxelMesherBlockyGD {
         }
         if let Ok(types) = resource
             .clone()
-            .try_cast::<crate::resources2::VoxelBlockyTypeLibraryGD>()
+            .try_cast::<crate::blocky_types::VoxelBlockyTypeLibraryGD>()
         {
-            let library = Arc::new(types.bind().core_library().clone());
-            let materials = vec![None; library.indexed_materials_count as usize];
-            return Some(Rc::new(BakedBlockyLibrary { library, materials }));
+            return Some(types.bind().baked());
         }
         None
     }
@@ -1159,7 +1154,9 @@ impl VoxelMesherCubesGD {
         match i64::from(id) {
             Self::MATERIAL_OPAQUE => self.opaque_material_resource = material,
             Self::MATERIAL_TRANSPARENT => self.transparent_material_resource = material,
-            _ => godot_error!("VoxelMesherCubes.set_material_by_index: id must be MATERIAL_OPAQUE or MATERIAL_TRANSPARENT"),
+            _ => {
+                godot_error!("VoxelMesherCubes.set_material_by_index: id must be MATERIAL_OPAQUE or MATERIAL_TRANSPARENT");
+            }
         }
     }
 
@@ -1411,7 +1408,9 @@ impl VoxelColorPaletteGD {
                 index,
                 voxel_core::math::Color::new(color.r, color.g, color.b, color.a),
             ),
-            Err(error) => godot_error!("VoxelColorPalette.set_color: {error}"),
+            Err(error) => {
+                godot_error!("VoxelColorPalette.set_color: {error}");
+            }
         }
     }
 
@@ -1641,7 +1640,7 @@ impl VoxelBlockyLibraryGD {
 
 /// Empty every tangent array of `library`, for a library baked without
 /// tangents.
-fn strip_tangents(library: &mut voxel_core::meshers::blocky::BakedLibrary) {
+pub(crate) fn strip_tangents(library: &mut voxel_core::meshers::blocky::BakedLibrary) {
     for model in &mut library.models {
         for surface in &mut model.model.surfaces {
             surface.tangents.clear();
@@ -1661,6 +1660,13 @@ fn strip_tangents(library: &mut voxel_core::meshers::blocky::BakedLibrary) {
 
 #[godot_api]
 impl VoxelBlockyLibraryGD {
+    /// Most models a library may hold.
+    #[constant]
+    const MAX_MODELS: i64 = 65536;
+    /// Most materials a library may index.
+    #[constant]
+    const MAX_MATERIALS: i64 = 65536;
+
     /// Bake every model now. Upstream asks for this after building a library
     /// from code; here a bake also happens on first use and after any change,
     /// so this only makes it happen right away.

@@ -190,12 +190,18 @@ fn chunk_material(
 
 fn report_input_error(error: ToolInputError) {
     match error {
-        ToolInputError::AreaNotEditable => godot_warn!("VoxelTool: area not editable"),
+        ToolInputError::AreaNotEditable => {
+            godot_warn!("VoxelTool: area not editable");
+        }
         ToolInputError::RequiresSdfChannel => {
             godot_error!("VoxelTool: this operation requires `channel` to be SDF");
         }
-        ToolInputError::InvalidChannel => godot_error!("VoxelTool: invalid channel"),
-        ToolInputError::NonFiniteInput => godot_error!("VoxelTool: arguments must be finite"),
+        ToolInputError::InvalidChannel => {
+            godot_error!("VoxelTool: invalid channel");
+        }
+        ToolInputError::NonFiniteInput => {
+            godot_error!("VoxelTool: arguments must be finite");
+        }
         ToolInputError::InvalidTextureIndex => {
             godot_error!("VoxelTool: texture index must be in 0..16");
         }
@@ -205,26 +211,36 @@ fn report_input_error(error: ToolInputError) {
         ToolInputError::InvalidSphereRadius => {
             godot_error!("VoxelTool: sphere radius must be at least 0.01");
         }
-        ToolInputError::TooFewPathPoints => godot_error!("VoxelTool: a path needs 2 points"),
+        ToolInputError::TooFewPathPoints => {
+            godot_error!("VoxelTool: a path needs 2 points");
+        }
         ToolInputError::MismatchedPathLengths => {
             godot_error!("VoxelTool: `points` and `radii` must have the same length");
         }
-        ToolInputError::InvalidMaskChannel => godot_error!("VoxelTool: invalid mask channel"),
+        ToolInputError::InvalidMaskChannel => {
+            godot_error!("VoxelTool: invalid mask channel");
+        }
         ToolInputError::InvalidWritableValue => {
             godot_error!("VoxelTool: writable list values must be in 0..=65535");
         }
         ToolInputError::AreaSmallerThanBlurRadius => {
             godot_error!("VoxelTool: the area is smaller than twice the blur radius");
         }
-        ToolInputError::EmptyStamp => godot_error!("VoxelTool: the stamp buffer is empty"),
+        ToolInputError::EmptyStamp => {
+            godot_error!("VoxelTool: the stamp buffer is empty");
+        }
         ToolInputError::InvalidTickBatchCount => {
             godot_error!("VoxelTool: `batch_count` must be positive");
         }
         ToolInputError::InvalidTickVoxelCount => {
             godot_error!("VoxelTool: `voxel_count` must be non-negative");
         }
-        ToolInputError::InvalidAreaSize => godot_error!("VoxelTool: the area has a negative size"),
-        ToolInputError::AllocationFailed => godot_error!("VoxelTool: out of memory"),
+        ToolInputError::InvalidAreaSize => {
+            godot_error!("VoxelTool: the area has a negative size");
+        }
+        ToolInputError::AllocationFailed => {
+            godot_error!("VoxelTool: out of memory");
+        }
         ToolInputError::EditFailed => {
             godot_error!("VoxelTool: the terrain could not apply the edit");
         }
@@ -373,7 +389,9 @@ macro_rules! voxel_tool_funcs {
         fn set_mode(&mut self, m: i32) {
             match ToolMode::from_index(m) {
                 Some(mode) => self.tool_state_mut().set_mode(mode),
-                None => godot_error!("VoxelTool.set_mode: unknown mode {m}"),
+                None => {
+                    godot_error!("VoxelTool.set_mode: unknown mode {m}");
+                },
             }
         }
 
@@ -501,7 +519,9 @@ macro_rules! voxel_tool_funcs {
                         ops.set_voxel_metadata(position, (!value.is_nil()).then_some(value))
                     });
                 }
-                Err(error) => godot_error!("VoxelTool.set_voxel_metadata: {error}"),
+                Err(error) => {
+                    godot_error!("VoxelTool.set_voxel_metadata: {error}");
+                },
             }
         }
 

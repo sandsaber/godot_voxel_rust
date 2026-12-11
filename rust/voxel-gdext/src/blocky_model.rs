@@ -160,9 +160,11 @@ macro_rules! blocky_model_items {
                         surface.material_override = material;
                         self.base_mut().emit_changed();
                     }
-                    None => godot_error!(
-                        "VoxelBlockyModel.set_material_override: surface {index} is out of range"
-                    ),
+                    None => {
+                        godot_error!(
+    "VoxelBlockyModel.set_material_override: surface {index} is out of range"
+    );
+                    },
                 }
             }
 
@@ -179,9 +181,11 @@ macro_rules! blocky_model_items {
             fn set_mesh_collision_enabled(&mut self, surface_index: i32, enabled: bool) {
                 match usize::try_from(surface_index).ok().and_then(|index| self.common.surfaces.get_mut(index)) {
                     Some(surface) => surface.collision_enabled = enabled,
-                    None => godot_error!(
-                        "VoxelBlockyModel.set_mesh_collision_enabled: surface {surface_index} is out of range"
-                    ),
+                    None => {
+                        godot_error!(
+    "VoxelBlockyModel.set_mesh_collision_enabled: surface {surface_index} is out of range"
+    );
+                    },
                 }
             }
 
@@ -198,9 +202,11 @@ macro_rules! blocky_model_items {
                     Ok(index) if index < voxel_core::math::ortho_basis::ORTHOGONAL_BASIS_COUNT => {
                         self.common.mesh_ortho_rotation_index = i;
                     }
-                    _ => godot_error!(
-                        "VoxelBlockyModel.set_mesh_ortho_rotation_index: {i} is not one of the 24 rotations"
-                    ),
+                    _ => {
+                        godot_error!(
+    "VoxelBlockyModel.set_mesh_ortho_rotation_index: {i} is not one of the 24 rotations"
+    );
+                    },
                 }
             }
 
@@ -368,7 +374,9 @@ impl BlockyModelCommon {
                     }
                     godot_error!("VoxelBlockyModel: surface {index} is out of range");
                 }
-                Err(_) => godot_error!("VoxelBlockyModel: {property} must be a Material"),
+                Err(_) => {
+                    godot_error!("VoxelBlockyModel: {property} must be a Material");
+                }
             }
             return true;
         }
@@ -381,7 +389,9 @@ impl BlockyModelCommon {
                     }
                     godot_error!("VoxelBlockyModel: surface {index} is out of range");
                 }
-                Err(_) => godot_error!("VoxelBlockyModel: {property} must be a bool"),
+                Err(_) => {
+                    godot_error!("VoxelBlockyModel: {property} must be a bool");
+                }
             }
             return true;
         }
@@ -614,7 +624,9 @@ impl IResource for VoxelBlockyModelCubeGD {
                 match Vector2i::try_from_variant(&value) {
                     // Upstream clamps, rather than refuses, a tile outside the atlas.
                     Ok(position) => self.tiles[side] = nonnegative_tile(position),
-                    Err(_) => godot_error!("VoxelBlockyModelCube: {property} must be a Vector2i"),
+                    Err(_) => {
+                        godot_error!("VoxelBlockyModelCube: {property} must be a Vector2i");
+                    }
                 }
                 true
             }
@@ -1392,14 +1404,6 @@ pub(crate) const BLOCKY_MODEL_CLASSES: [&str; 5] = [
     "VoxelBlockyModelMesh",
     "VoxelBlockyModelFluid",
 ];
-/// The same for the attributes of a `VoxelBlockyType`.
-pub(crate) const BLOCKY_ATTRIBUTE_CLASSES: [&str; 5] = [
-    "VoxelBlockyAttribute",
-    "VoxelBlockyAttributeAxis",
-    "VoxelBlockyAttributeCustom",
-    "VoxelBlockyAttributeDirection",
-    "VoxelBlockyAttributeRotation",
-];
 
 /// Whether `resource` is of one of `classes`, or of a script extending one.
 fn is_one_of(resource: &Gd<Resource>, classes: &[&str]) -> bool {
@@ -1412,10 +1416,6 @@ fn is_one_of(resource: &Gd<Resource>, classes: &[&str]) -> bool {
 
 pub(crate) fn is_blocky_model(resource: &Gd<Resource>) -> bool {
     is_one_of(resource, &BLOCKY_MODEL_CLASSES)
-}
-
-pub(crate) fn is_blocky_attribute(resource: &Gd<Resource>) -> bool {
-    is_one_of(resource, &BLOCKY_ATTRIBUTE_CLASSES)
 }
 
 pub(crate) struct BakedBlockyLibrary {

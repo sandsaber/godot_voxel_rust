@@ -3221,10 +3221,12 @@ crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, commo
     fn set_mesh(&mut self, mesh: Option<Gd<Mesh>>, mesh_lod_index: i64) {
         match usize::try_from(mesh_lod_index) {
             Ok(index) if index < MAX_MESH_LODS => self.meshes[index] = mesh,
-            _ => godot_error!(
-                "VoxelInstanceLibraryMultiMeshItem.set_mesh: the level of detail must be in 0..{}",
-                MAX_MESH_LODS - 1
-            ),
+            _ => {
+                godot_error!(
+    "VoxelInstanceLibraryMultiMeshItem.set_mesh: the level of detail must be in 0..{}",
+    MAX_MESH_LODS - 1
+    );
+            }
         }
     }
 
@@ -3276,10 +3278,12 @@ crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, commo
             Ok(index) if index < MAX_MESH_LODS && ratio.is_finite() && ratio > 0.0 => {
                 self.distance_ratios[index] = ratio;
             }
-            _ => godot_error!(
-                "VoxelInstanceLibraryMultiMeshItem.set_mesh_lod_distance_ratio: the level must be in 0..{} and the ratio a positive number",
-                MAX_MESH_LODS - 1
-            ),
+            _ => {
+                godot_error!(
+    "VoxelInstanceLibraryMultiMeshItem.set_mesh_lod_distance_ratio: the level must be in 0..{} and the ratio a positive number",
+    MAX_MESH_LODS - 1
+    );
+            }
         }
     }
 

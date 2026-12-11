@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 24,
-  "partial": 39,
+  "partial": 27,
+  "complete": 36,
   "deferred": 10
  },
  "classes": [
@@ -36,15 +36,17 @@
   },
   {
    "name": "VoxelAStarGrid3D",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelAStarGrid3D",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: set_terrain, set_region and get_region, find_path, find_path_async with the async_search_completed signal, is_running_async and debug_get_visited_positions. A path is a run of neighboring voxels an agent two voxels tall can walk, climbing one voxel at a time; a goal out of reach gives an empty path. An asynchronous search reports when it is done and is dropped with the node that started it.",
    "source_paths": [
     "upstream:doc/classes/VoxelAStarGrid3D.xml",
     "rust/voxel-gdext/src/resources2.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_blocky_terrain"
+   ]
   },
   {
    "name": "VoxelBlockSerializer",
@@ -65,70 +67,83 @@
   },
   {
    "name": "VoxelBlockyAttribute",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyAttribute",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: get_attribute_name, get_default_value, get_value_count, is_rotation and MAX_VALUES, answering from the value tables ported from upstream into voxel-core (meshers/blocky/types.rs, unit-tested). Upstream's kinds inherit this base; classes of this port cannot inherit each other, so the kinds are its siblings and each registers the same four read-only accessors and MAX_VALUES itself. Upstream never instantiates the base; here a bare one is a usable one-valued attribute named `base`.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyAttribute.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/blocky_types.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/type_library.gd#attributes_answer_for_themselves"
+   ]
   },
   {
    "name": "VoxelBlockyAttributeAxis",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyAttributeAxis",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: from_vec3 is upstream's longest-axis rule (a tie goes to the later axis, Y is ignored when horizontal_only) and horizontal_only takes Y out of the values x, y, z. It is a rotation with Z by default: a type that has it gets one model per axis, baked by turning its base model, which the type library check follows on a bar.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyAttributeAxis.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/blocky_types.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/type_library.gd#attributes_answer_for_themselves",
+    "rust/voxel-gdext/smoke_test/type_library.gd#rotations_and_variants"
+   ]
   },
   {
    "name": "VoxelBlockyAttributeCustom",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyAttributeCustom",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: attribute_name, value_count (clamped to 2..256 as upstream), default_value, set_value_name, and one `values/<i>/name` property per value, listed and saved as upstream lists them. Not a rotation: its values make a variant each, which a library finds by number, by boolean or by the name of the value.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyAttributeCustom.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/blocky_types.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/type_library.gd#attributes_answer_for_themselves",
+    "rust/voxel-gdext/smoke_test/type_library.gd#ids_and_lookups"
+   ]
   },
   {
    "name": "VoxelBlockyAttributeDirection",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyAttributeDirection",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: from_vec3 (the side the longest component points at, Y ignored when horizontal_only), horizontal_only, which takes the two vertical sides out of -x, +x, -y, +y, -z, +z, the six DIR_* constants. It is a rotation with -z by default: a type that has it gets one model per side, and each is its base model turned to face that way.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyAttributeDirection.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/blocky_types.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/type_library.gd#attributes_answer_for_themselves",
+    "rust/voxel-gdext/smoke_test/type_library.gd#rotations_and_variants"
+   ]
   },
   {
    "name": "VoxelBlockyAttributeRotation",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyAttributeRotation",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: horizontal_only (the roll about the forward axis, through is_horizontal_roll_enabled and set_horizontal_roll_enabled). It is a rotation with 24 values, identity by default; 12 rotations that keep `up` up are used until the roll is enabled, which the type library check counts as the models of a type.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyAttributeRotation.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/blocky_types.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/type_library.gd#attributes_answer_for_themselves"
+   ]
   },
   {
    "name": "VoxelBlockyFluid",
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyFluid",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "The class is registered and the material and flow settings a model bakes from it are stored. Fluids are not meshed in this port yet, so no surface is drawn from them.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyFluid.xml",
     "rust/voxel-gdext/src/blocky_model.rs"
@@ -140,13 +155,18 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyLibrary",
-   "evidence": "add_solid_model builds a full-cube BakedModel, bake() runs bake_library, and the baked table is consumed by VoxelMesherBlocky on VoxelTerrain. Canonical model-resource peer is still a placeholder.",
+   "evidence": "Pinned surface complete: add_model, get_model, get_model_index_from_resource_name and models, plus what upstream's base gives it (bake, bake_tangents, get_materials, MAX_MODELS, MAX_MATERIALS). The models are VoxelBlockyModel resources baked into the model table on first use and after a change; a null entry keeps its slot, and a model is found by its resource name at its index. The materials of its surfaces are indexed and listed by get_materials. Deviations: models is an untyped Array whose entries are validated, where upstream has VoxelBlockyModel[]; add_solid_model, get_model_count, is_empty and clear are this port's own.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyLibrary.xml",
     "rust/voxel-gdext/src/resources.rs"
    ],
    "behavioral_tests": [
-    "rust/voxel-gdext/smoke_test/blocky_terrain.gd#_ready"
+    "rust/voxel-gdext/smoke_test/mesher_api.gd#blocky_build_mesh_with_library",
+    "rust/voxel-gdext/smoke_test/blocky_terrain.gd#_ready",
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#library_conventions",
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#model_round_trip",
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#surface_materials",
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#cube_tiles_through_the_terrain"
    ]
   },
   {
@@ -154,7 +174,7 @@
    "status": "deferred",
    "binding_state": "unregistered",
    "registered_name": null,
-   "evidence": "No canonical binding is registered for the pinned abstract library base.",
+   "evidence": "Abstract base of upstream's two libraries. It is no class of its own here, since custom classes cannot inherit each other: VoxelBlockyLibrary and VoxelBlockyTypeLibrary each register its whole surface (bake, bake_tangents, get_materials, MAX_MODELS, MAX_MATERIALS).",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyLibraryBase.xml"
    ],
@@ -162,27 +182,35 @@
   },
   {
    "name": "VoxelBlockyModel",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyModel",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: color, transparency_index, culls_neighbors, random_tickable, tags_mask, lod_skirts_enabled, collision_aabbs and collision_mask with their accessors, rotate_90 and the mesh rotation, and the dynamic material_override_i and collision_enabled_i per surface, listed once there is a surface and saved with the model. The kinds of models are siblings of this base here and each carries its whole surface; the values reach the baked models the mesher, the rays and the box mover read. (blocky_parity round-trips them through a .tres and draws them through a terrain.)",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModel.xml",
     "rust/voxel-gdext/src/resources2.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#model_round_trip",
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#cube_tiles_through_the_terrain",
+    "rust/voxel-gdext/smoke_test/api_test.gd#properties_reach_the_inspector_or_a_file"
+   ]
   },
   {
    "name": "VoxelBlockyModelCube",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyModelCube",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: the six tiles (also the dynamic tile_left, tile_right, tile_bottom, tile_top, tile_back and tile_front properties), height and square_style, with the whole VoxelBlockyModel surface. Its tiles reach the faces it shows through a terrain, a shorter cube is hit where the ray meets it, and it keeps its settings through a save and a load.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModelCube.xml",
     "rust/voxel-gdext/src/blocky_model.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#cube_tiles_through_the_terrain",
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#model_round_trip",
+    "rust/voxel-gdext/smoke_test/type_library.gd#rotations_and_variants"
+   ]
   },
   {
    "name": "VoxelBlockyModelEmpty",
@@ -203,7 +231,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyModelFluid",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "The class is registered with the whole VoxelBlockyModel surface, and its fluid and level are baked into the model table. Fluids are not meshed in this port yet: a voxel with a fluid model shows nothing.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModelFluid.xml",
     "rust/voxel-gdext/src/blocky_model.rs"
@@ -212,52 +240,67 @@
   },
   {
    "name": "VoxelBlockyModelMesh",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyModelMesh",
-   "evidence": "Mesh triangles bake into interior vs cube-side surfaces using side_vertex_tolerance. mesh_ortho_rotation_index rotates about the cube center (24 ortho bases). side_cutout_enabled is forwarded so bake_library can pre-cut neighbor faces.",
+   "evidence": "Pinned surface complete: mesh, mesh_ortho_rotation_index, side_vertex_tolerance and side_cutout_enabled, with the whole VoxelBlockyModel surface. Triangles on the faces of the voxel become faces that cull their neighbors, the rest is interior geometry, and a mesh with several surfaces keeps them. As upstream documents, the mesh must be built in the 0..1 box of its voxel (a mesh centered on the origin is drawn half a voxel off). A type turns it for each value of a rotation attribute.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyModelMesh.xml",
     "rust/voxel-gdext/src/blocky_model.rs",
     "rust/voxel-core/src/meshers/blocky/mesh_geometry.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#model_round_trip",
+    "rust/voxel-gdext/smoke_test/type_library.gd#rotations_and_variants"
+   ]
   },
   {
    "name": "VoxelBlockyType",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyType",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: unique_name, base_model, attributes, get_rotation_attribute, set_variant_model(key, model) with a flat `name, value` key, and _variant_models_data as `[key, model]` pairs, all saved with the resource. A type bakes one model per combination of the values its attributes use: the model assigned to the variant, else its base model, turned when the attribute is a rotation. Deviations: the kinds of models and attributes are siblings of their bases here, so base_model, the variant model and the attributes are typed Resource; an attribute without a name is refused; the assigned variants are all saved, where upstream lists only those at the default rotation.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyType.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/blocky_types.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/type_library.gd#ids_and_lookups",
+    "rust/voxel-gdext/smoke_test/type_library.gd#rotations_and_variants",
+    "rust/voxel-gdext/smoke_test/type_library.gd#save_and_load"
+   ]
   },
   {
    "name": "VoxelBlockyTypeLibrary",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBlockyTypeLibrary",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: the nine methods and two properties, plus what upstream's base gives it (bake, bake_tangents, get_materials, MAX_MODELS, MAX_MATERIALS). The types bake into the model table the blocky mesher reads, on first use and again after a type, a model or an attribute changes, and a terrain with the library draws its types. The id map is one line per model index, `type` or `type[attr=value,...]`, saved as _id_map_data; reading it gives new variants a slot first, as upstream, and it loads from a string array or from `{\"map\": [...]}` JSON only while the map is empty. Deviations: index 0 stays `air` until a type takes it, where upstream gives it to the first type, so a voxel nobody wrote into stays empty; a malformed line or trailing text is refused, where upstream accepts some; get_type_count, has_type and add_color_type are this port's own. A terrain reads its mesher and its library when it becomes ready: a model edited afterwards shows in terrains created later, not in meshes already built.",
    "source_paths": [
     "upstream:doc/classes/VoxelBlockyTypeLibrary.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/blocky_types.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/type_library.gd#ids_and_lookups",
+    "rust/voxel-gdext/smoke_test/type_library.gd#rotations_and_variants",
+    "rust/voxel-gdext/smoke_test/type_library.gd#save_and_load",
+    "rust/voxel-gdext/smoke_test/type_library.gd#id_map_text",
+    "rust/voxel-gdext/smoke_test/type_library.gd#terrain_meshed_with_types"
+   ]
   },
   {
    "name": "VoxelBoxMover",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelBoxMover",
-   "evidence": "The canonical class is registered, but its pinned methods, properties, signals or runtime semantics are only partially exposed.",
+   "evidence": "Pinned surface complete: get_motion, intersects, has_stepped_up, the collision mask (every bit by default), the maximum step height and whether climbing is on. The mover slides a box along Y, X and Z against the collision boxes of the blocky models around it, or the full cubes of a cubes terrain, climbs steps no taller than the setting when asked to, and keeps a small gap to what it rests on. A smooth terrain gives no boxes and is refused with an error. The core port of upstream's mover is unit-tested in voxel-core (edition/box_mover.rs).",
    "source_paths": [
     "upstream:doc/classes/VoxelBoxMover.xml",
     "rust/voxel-gdext/src/resources2.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#box_mover"
+   ]
   },
   {
    "name": "VoxelBuffer",
@@ -658,14 +701,15 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelMesherBlocky",
-   "evidence": "Full pinned surface exposed: both own methods, all ten members, eight constants, re-declared build_mesh and padding getters (1/1) running the configured core mesher; library and occlusion settings genuinely honored (previously build_mesh did not exist and the type channel was unclamped). Remains partial: tint_mode is inert (the color-channel TintSampler is a deferred core port) and the six shadow_occluder_* flags are stored-but-inert (the core shadow-occluder generator exists and is tested, but is not wired into the build/output pipeline).",
+   "evidence": "Full pinned surface exposed: both own methods, all members, the constants, build_mesh and the padding getters running the configured core mesher. The library is honored: a VoxelBlockyLibrary bakes its models and a VoxelBlockyTypeLibrary its types, with tiles per side, the materials of their surfaces and their collision boxes, which the rays and the box mover read as well. Remains partial: tint_mode is inert (the color-channel TintSampler is a deferred core port) and the six shadow_occluder_* flags are stored but inert (the core shadow-occluder generator exists and is tested, but is not wired into the build/output pipeline).",
    "source_paths": [
     "upstream:doc/classes/VoxelMesherBlocky.xml",
     "rust/voxel-gdext/src/resources.rs"
    ],
    "behavioral_tests": [
-    "rust/voxel-gdext/smoke_test/mesher_api.gd#blocky_build_mesh_with_library",
-    "rust/voxel-gdext/smoke_test/blocky_terrain.gd#_ready"
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#cube_tiles_through_the_terrain",
+    "rust/voxel-gdext/smoke_test/blocky_parity.gd#surface_materials",
+    "rust/voxel-gdext/smoke_test/type_library.gd#terrain_meshed_with_types"
    ]
   },
   {
@@ -766,7 +810,7 @@
    "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelRaycastResult",
-   "evidence": "Pinned surface complete: the four members (distance, normal, position, previous_position) are registered read-only under their pinned property names, over values written by `VoxelTool.raycast`; a scripted set leaves them unchanged. Real hits are checked on terrain tools (position, previous position, distance along the ray) and the default-constructed result reports `did_hit() == false`. `did_hit` is an extension: upstream has no such method.",
+   "evidence": "Pinned surface complete: the four members (distance, normal, position, previous_position) are registered read-only under their pinned property names, over values written by `VoxelTool.raycast`; a scripted set leaves them unchanged. Real hits are checked on terrain tools (position, previous position, distance along the ray) and the default-constructed result reports `did_hit() == false`. `did_hit` is an extension: upstream has no such method. The normal is that of the box face the ray entered.",
    "source_paths": [
     "upstream:doc/classes/VoxelRaycastResult.xml",
     "rust/voxel-gdext/src/voxel_buffer.rs"
@@ -859,7 +903,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelTerrain",
-   "evidence": "Fixed-LOD paging, rendering, editing, remeshing and persistence are exercised, and the four canonical signals are emitted on lifecycle events. Every pinned method and property is registered under the names upstream binds. `generate_collisions` is on by default, as upstream: a block gets its collider when it is meshed, with `collision_layer`, `collision_mask` and `collision_margin`, and colliders turn off when the setting does. The look upstream `VoxelNode` gives the terrain (`render_layers_mask`, `gi_mode`, `cast_shadow`), which it cannot inherit here, reaches every mesh block as it is created and again when changed. The debug draw (`debug_draw_enabled`, `debug_draw_volume_bounds`, `debug_draw_visual_and_collision_blocks`, `debug_draw_voxel_metadata`) is a line overlay over the blocks that have a mesh or a collider, the bounds of the volume and each voxel with metadata; off takes it away. Viewers: `get_viewer_network_peer_ids_in_area` tells which network peers watch an area; `_on_area_edited` reports edited areas when `area_edit_notification_enabled`; `_on_data_block_entered` reports each block the terrain loads when `block_enter_notification_enabled`, and otherwise only to viewers asking for `requires_data_block_notifications`, with their `network_peer_id`. Only blocks a stream loaded are edited: the output of a generator is not, as upstream. `set_mesh_block_size` keeps the data block size, 16. Stored only: `debug_draw_shadow_occluders`, since no shadow occluders are generated. Deferred and refused with an error: `use_gpu_generation` (GPU path).",
+   "evidence": "Fixed-LOD paging, rendering, editing, remeshing and persistence are exercised, and the four canonical signals are emitted on lifecycle events. Every pinned method and property is registered under the names upstream binds. `generate_collisions` is on by default, as upstream: a block gets its collider when it is meshed, with `collision_layer`, `collision_mask` and `collision_margin`, and colliders turn off when the setting does. The look upstream `VoxelNode` gives the terrain (`render_layers_mask`, `gi_mode`, `cast_shadow`), which it cannot inherit here, reaches every mesh block as it is created and again when changed. The debug draw (`debug_draw_enabled`, `debug_draw_volume_bounds`, `debug_draw_visual_and_collision_blocks`, `debug_draw_voxel_metadata`) is a line overlay over the blocks that have a mesh or a collider, the bounds of the volume and each voxel with metadata; off takes it away. Viewers: `get_viewer_network_peer_ids_in_area` tells which network peers watch an area; `_on_area_edited` reports edited areas when `area_edit_notification_enabled`; `_on_data_block_entered` reports each block the terrain loads when `block_enter_notification_enabled`, and otherwise only to viewers asking for `requires_data_block_notifications`, with their `network_peer_id`. Only blocks a stream loaded are edited: the output of a generator is not, as upstream. `set_mesh_block_size` keeps the data block size, 16. Stored only: `debug_draw_shadow_occluders`, since no shadow occluders are generated. Deferred and refused with an error: `use_gpu_generation` (GPU path). `raycast`, whose seven-float signature is this port's own, answers `[x, y, z, hit]` from the same collision boxes. Every stored property of the class is checked to survive a save and a load (persistence).",
    "source_paths": [
     "upstream:doc/classes/VoxelTerrain.xml",
     "rust/voxel-gdext/src/terrain.rs"
@@ -888,7 +932,7 @@
    "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelTool",
-   "evidence": "Pinned surface complete. Registered under its canonical name. gdext 0.5 cannot make one custom class inherit another, so VoxelTool registers as a RefCounted class whose Godot parent is RefCounted rather than upstream's chain root; the three concrete tools include its whole surface as siblings instead of inheriting it. The class itself edits nothing, like upstream: every brush reports an error when called on it. Its properties, brushes, paths, do_mesh with a baked VoxelMeshSDF, copy/paste, grow/smooth, voxel metadata, SDF raycast with binary search and the static encoding helpers are implemented over voxel-core (voxel-core/src/edition/voxel_tool.rs). do_mesh requires `channel` to be SDF, and reports a non-finite or non-invertible transform, a brush covering more than 67 million voxels, or an unbaked VoxelMeshSDF.",
+   "evidence": "Pinned surface complete. Registered under its canonical name. gdext 0.5 cannot make one custom class inherit another, so VoxelTool registers as a RefCounted class whose Godot parent is RefCounted rather than upstream's chain root; the three concrete tools include its whole surface as siblings instead of inheriting it. The class itself edits nothing, like upstream: every brush reports an error when called on it. Its properties, brushes, paths, do_mesh with a baked VoxelMeshSDF, copy/paste, grow/smooth, voxel metadata, SDF raycast with binary search and the static encoding helpers are implemented over voxel-core (voxel-core/src/edition/voxel_tool.rs). do_mesh requires `channel` to be SDF, and reports a non-finite or non-invertible transform, a brush covering more than 67 million voxels, or an unbaked VoxelMeshSDF. `raycast` takes a world-space ray and a `collision_mask`: on blocky terrain it hits the collision boxes of the models the mask selects, where the ray meets them; on a cubes terrain, the first voxel with a value. An invalid ray is refused.",
    "source_paths": [
     "upstream:doc/classes/VoxelTool.xml",
     "rust/voxel-gdext/src/voxel_tool.rs",
@@ -951,7 +995,7 @@
    "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelToolTerrain",
-   "evidence": "Registered under its canonical name and returned by `VoxelTerrain.get_voxel_tool()`. It edits the node's paged terrain core: every written voxel is one terrain edit that marks its data block modified and remeshes the affected block. Implements the VoxelTool surface plus `do_hemisphere`, `do_mesh` (a baked VoxelMeshSDF placed in terrain-local space) and `run_blocky_random_tick` (batched random picks filtered by model random_tickable/tags_mask). Deviation: Godot-side inheritance from VoxelTool (gdext 0.5 limitation).",
+   "evidence": "Registered under its canonical name and returned by `VoxelTerrain.get_voxel_tool()`. It edits the node's paged terrain core: every written voxel is one terrain edit that marks its data block modified and remeshes the affected block. Implements the VoxelTool surface plus `do_hemisphere`, `do_mesh` (a baked VoxelMeshSDF placed in terrain-local space) and `run_blocky_random_tick` (batched random picks filtered by model random_tickable/tags_mask). Deviation: Godot-side inheritance from VoxelTool (gdext 0.5 limitation). On blocky terrain `raycast` honors the collision boxes and masks of the models (blocky_parity).",
    "source_paths": [
     "upstream:doc/classes/VoxelToolTerrain.xml",
     "rust/voxel-gdext/src/voxel_tool.rs",

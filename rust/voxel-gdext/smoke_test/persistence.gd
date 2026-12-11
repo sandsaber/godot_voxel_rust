@@ -137,7 +137,9 @@ func _is_ours(type: StringName, p: Dictionary) -> bool:
 
 ## Give `p` a value of its own. Returns false when none is had for it.
 func _change(obj: Object, p: Dictionary) -> bool:
-	var current: Variant = obj.get(p.name)
+	# `_id_map_data` is not read before it is set: reading it gives every
+	# type of the library a slot, and a map with slots cannot be replaced.
+	var current: Variant = null if p.name == "_id_map_data" else obj.get(p.name)
 	var candidates: Array = []
 	match int(p.type):
 		TYPE_BOOL:
@@ -288,12 +290,10 @@ func _element_for(p: Dictionary) -> Variant:
 		match p.name:
 			"models":
 				return VoxelBlockyModelEmpty.new()
-			"types":
-				var type: Resource = VoxelBlockyType.new()
-				type.unique_name = &"stone"
-				return type
 			"attributes":
 				return VoxelBlockyAttributeDirection.new()
+			"_variant_models_data":
+				return [[&"axis", 1], VoxelBlockyModelCube.new()]
 			_:
 				return 1
 	var ids: String = spec.get_slice(":", 0)
@@ -313,6 +313,10 @@ func _element_for(p: Dictionary) -> Variant:
 				return Vector3(1.0, 2.0, 3.0)
 		return null
 	match spec.get_slice(":", spec.get_slice_count(":") - 1):
+		"VoxelBlockyType":
+			var type: Resource = VoxelBlockyType.new()
+			type.unique_name = &"stone"
+			return type
 		_:
 			return VoxelBlockyAttributeDirection.new()
 
