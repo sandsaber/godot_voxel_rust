@@ -14,7 +14,8 @@ upstream): every mesh block gets a trimesh collision shape when its mesh is
 uploaded, as a `StaticBody3D` child of the block's `MeshInstance3D`, with a
 concave polygon shape built from the same surface the block renders. A viewer
 only gets colliders around it when it asks for them with `requires_collisions`,
-which it does by default.
+which it does by default. A viewer that asks for neither meshes nor colliders
+only keeps the data of its box loaded, and no mesh is built for it.
 
 ```gdscript
 var terrain := VoxelTerrain.new()

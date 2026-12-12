@@ -1,13 +1,13 @@
 # Roadmap
 
-Big features after the C++ → Rust migration. Reference items as `R1`…`R8`
-in commits/PRs. Statuses: ⬜ not started · 🟡 in progress · ✅ done for the
+Big features after the C++ → Rust migration. Reference items as `R1`…`R9`
+in commits. Statuses: ⬜ not started · 🟡 in progress · ✅ done for the
 agreed product slice. Detail and the parity matrix live in
 [doc/source/status.md](doc/source/status.md).
 
 GPU / SQLite / multipass / Rapier / v2/v3 region migration / the R3
-network product (sockets, RPCs, edit deltas) are **not** next-PR work.
-They need an explicit go-ahead.
+network product (sockets, RPCs, edit deltas) are **not** next. They need an
+explicit go-ahead.
 
 ## R1 — Blocky terrain end-to-end ✅
 
@@ -58,8 +58,8 @@ design with the GPU path).
 The boundary, interest index, and a transport-agnostic snapshot protocol
 are live in `voxel-core::terrain::replication`. The `VoxelTerrainReplicator`
 node bridges byte frames to any Godot transport (scripts own sockets/RPCs
-by design). See [multiplayer.md](doc/source/multiplayer.md) for the
-decision record and frame contract.
+by design). See [multiplayer.md](doc/source/multiplayer.md) for what the
+node does, the frame, and its limits.
 
 - [x] Write the replication boundary: what is authoritative (edits vs whole
       blocks), how it meets `try_edit_*`, dirty flags, LOD, and stream save
@@ -74,6 +74,16 @@ decision record and frame contract.
       client install, `VoxelTerrainReplicator` node bridging frames to any
       Godot transport. Sockets, RPCs and reliability are game-owned by
       design.
+- [x] Audited end to end in Godot: a snapshot of a block the client does
+      not hold is kept by the client and served when the block loads (it
+      used to go into the storage ahead of the terrain, which then failed
+      paging that block); one that arrives while the block loads is written
+      after it; the server walks its terrain once per change, not once per
+      peer per poll, and gives at most 128 frames a poll; a peer's area is
+      loaded by a viewer that asks for no mesh, which the fixed-LOD terrain
+      now honours; a poll does not lose the first edit after an empty one; a
+      terrain without a viewer holds nothing, and a peer area needs its
+      terrain in the scene tree.
 - [ ] Network product: edit *deltas* (edits replicate as whole-block
       snapshots today), rejoin/reconciliation beyond revision drop, LOD>0,
       and actual socket/RPC wiring. Needs an explicit go-ahead.
@@ -108,10 +118,18 @@ Persistence of that metadata is R7, not a hole in the tool.
       of detail, the look of the item, `removal_behavior` and the
       `_on_instance_removed` callback; `VoxelInstanceLibrarySceneItem` with
       its scene. A stateless scatter and a per-block remesh check keep an
-      edit from moving the instances it does not touch. Leftover (deferred
-      with the C++ richness gap): collisions and bodies, fading, debug
-      drawing, per-instance persistence, instance generators,
-      `VoxelInstanceComponent` bookkeeping, async generation tasks.
+      edit from moving the instances it does not touch.
+- [x] Colliders, fading and debug drawing: an item with collision shapes
+      gives each of its instances a `VoxelInstancerRigidBody` with the item's
+      layers and groups, within `collision_distance` of the viewer or
+      everywhere, and freeing the body removes the instance; blocks fade in
+      and out (`fading_enabled`, `fading_duration`); `up_mode` stands
+      instances upright or away from the origin; the debug draw shows the
+      blocks and `debug_dump_as_scene` saves what it shows.
+
+Leftover (deferred with the C++ richness gap): per-instance persistence,
+instance generators, `VoxelInstanceComponent` bookkeeping, async generation
+tasks.
 
 ## R6 — Graph editor parity ✅
 
@@ -158,9 +176,9 @@ transforms) are skipped non-fatally, matching upstream's
 
 ## R8 — CI rework ✅
 
-- [x] Automatic Rust CI on PRs (`verify`: fmt + test + clippy). Godot
-      smoke and Android are `workflow_dispatch` until the extension load
-      path is stable.
+- [x] Automatic Rust CI on pushes and PRs (`verify`: fmt, tests, clippy in
+      both feature flavors, the release build, the manifest gate). The Godot
+      smoke tests and the Android build are `workflow_dispatch`.
 - [x] Scheduled TSan, bounded fuzz, and `cargo audit`
 - [x] Delete leftover C++ scons workflows
 - [x] Make `verify` a required status check on `master`
@@ -171,15 +189,17 @@ transforms) are skipped non-fatally, matching upstream's
 [`rust/voxel-gdext/api/port_status.json`](rust/voxel-gdext/api/port_status.json):
 raise every non-deferred upstream class from `partial` to `complete`, where
 `complete` = the pinned upstream API surface is exposed **and** its runtime
-behavior is proven by an executable behavioral test. Kickoff state (after PR
-#5): 3/73 `complete`, 56 `partial`, 14 `deferred` (deferred stays deferred —
-out of R9 without an explicit go-ahead).
+behavior is proven by an executable behavioral test. Kickoff state: 3/73
+`complete`, 56 `partial`, 14 `deferred` (deferred stays deferred — out of R9
+without an explicit go-ahead). State on 2026-12-12: 38 `complete`, 28
+`partial`, 7 `deferred`; the manifest is the source, not this line.
 
-**Process — every stage is one PR that must pass multi-role review before
-merge** (the Wave 3 protocol): at least upstream-parity (pinned XML surface
-vs binding), runtime correctness, test-quality/evidence, and a verification
-runner (fmt/clippy/tests/smoke executed); findings of REQUEST CHANGES block
-the merge until resolved. Roles rotate per stage.
+**Process — every stage passes multi-role review before it is pushed** to
+the working branch of `origin` (commits only; the project makes no pull
+requests): at least upstream-parity (pinned XML surface vs binding), runtime
+correctness, test-quality/evidence, and a verification runner
+(fmt/clippy/tests/smoke executed); findings of REQUEST CHANGES block the
+push until resolved. Roles rotate per stage.
 
 Stages are themed cohorts; the exact class list is resolved from
 `port_status.json` at stage kickoff (it is the source of truth, this list is
@@ -206,18 +226,32 @@ the plan):
       registered under suffixed names (`*_var`/`*_prop`) mask the pinned
       properties on VoxelTerrain (9 fields) and VoxelBlockyTypeLibrary
       (`_id_map_data`) — fix with those cohorts.)
-- [ ] **Stage 3 — Streams**: `VoxelStream` and stream implementations still
-      `partial`
-- [ ] **Stage 4 — Terrain nodes & engine**: `VoxelNode`, the terrain nodes,
-      `VoxelEngine`, block/data callbacks
-- [ ] **Stage 5 — Blocky library surface**: models, attributes, types,
-      the library classes
-- [ ] **Stage 6 — Tools**: remaining `VoxelTool*` variants
-- [x] **Stage 7 — Instancing**: `VoxelInstancer`, instance-library items,
-      `VoxelMeshSDF` (collisions and fading of the instancer stay deferred
-      with the physics and GPU paths)
-- [ ] **Stage 8 — Aux**: `VoxelBoxMover`, `VoxelAStarGrid3D`,
-      `VoxelVoxLoader`, `VoxelSaveCompletionTracker`, plugin hosts
+- [ ] **Stage 3 — Streams**: `VoxelStream`, `VoxelStreamMemory`,
+      `VoxelStreamRegionFiles` and `VoxelStreamScript` are `partial`: ZSTD
+      is refused in the pure-Rust build, and the script class cannot register
+      the methods it inherits.
+- [ ] **Stage 4 — Terrain nodes & engine**: `VoxelViewer` is `complete`.
+      `VoxelTerrain` and `VoxelLodTerrain` are `partial` over what needs the
+      GPU or the legacy streaming system, which they refuse or keep stored
+      only; `VoxelNode`, `VoxelEngine` and `VoxelDataBlockEnterInfo` are
+      `partial`.
+- [x] **Stage 5 — Blocky library surface** (complete: the models except the
+      fluid one, the five attributes, `VoxelBlockyType` and
+      `VoxelBlockyTypeLibrary`. Recorded: fluids are not meshed, and
+      `VoxelMesherBlocky` keeps `tint_mode` and its shadow occluders stored
+      only.)
+- [x] **Stage 6 — Tools** (`VoxelTool`, `VoxelToolBuffer`, `VoxelToolTerrain`
+      and `VoxelToolLodTerrain` complete)
+- [x] **Stage 7 — Instancing**: `VoxelInstancer`, `VoxelInstanceLibrary`,
+      `VoxelInstanceComponent`, `VoxelInstancerRigidBody` and `VoxelMeshSDF`
+      are `complete`, with colliders, fading and `up_mode`. The three library
+      items stay `partial`: `generator` and `persistent` are kept but not
+      acted on, as there are no instance generators and no instances in a
+      stream.
+- [ ] **Stage 8 — Aux**: `VoxelBoxMover`, `VoxelAStarGrid3D` and the two
+      modifiers are `complete`. `VoxelVoxLoader` is a placeholder, although
+      the editor plugin parses `.vox` for real; `VoxelSaveCompletionTracker`
+      is `partial`.
 
 Done for a stage = every cohort class is `complete` in `port_status.json`
 with cited tests, or `partial`/`deferred` with a recorded reason and a

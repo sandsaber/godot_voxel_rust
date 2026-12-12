@@ -24,6 +24,7 @@ nav:
   - Editing voxels: editing.md
   - Instancing: instancing.md
   - Physics & collision: physics_collision.md
+  - Multiplayer: multiplayer.md
   - API reference:
       - Class reference: api/class_reference.md
   - Project:

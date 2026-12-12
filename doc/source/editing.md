@@ -253,7 +253,9 @@ sphere.free()
 
 `VoxelMeshSDF` bakes a closed mesh into a signed distance field, stored in a
 `VoxelBuffer`. Assign a `mesh`, then call `bake()` (on the calling thread) or
-`bake_async(scene_tree)`, which emits `baked` when done. `is_baked()` and
+`bake_async(scene_tree)`, which bakes on another thread, is checked once a
+frame of that tree so the game keeps running, and emits `baked` when done.
+`is_baked()` and
 `is_baking()` tell the state, `get_aabb()` the baked area and
 `get_voxel_buffer()` the distances, in the SDF channel.
 

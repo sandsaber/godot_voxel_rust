@@ -3,94 +3,116 @@
 Meshers turn voxel data into triangle meshes. Three mesher resources exist:
 
 - **`VoxelMesherTransvoxel`** — smooth SDF terrain (transvoxel algorithm).
-- **`VoxelMesherBlocky`** — Minecraft-style cube models with baked AO.
-- **`VoxelMesherCubes`** — color-cube mesher with optional greedy merging.
+- **`VoxelMesherBlocky`** — cube models from a library, with baked ambient
+  occlusion.
+- **`VoxelMesherCubes`** — color cubes, optionally merged greedily.
 
-They share a common base `VoxelMesher` (exposed for parity: property `padding`,
-method `get_category()`).
+They share the surface of upstream's base `VoxelMesher`, which is registered
+too (gdext cannot make one class of the extension inherit another):
+`build_mesh(voxel_buffer, materials, additional_data)` builds a mesh from a
+`VoxelBuffer` on its own, `get_minimum_padding()` and `get_maximum_padding()`
+say how many voxels around a block the mesher reads, and `get_category()`
+names it. On the base itself `build_mesh` is an error that returns `null`,
+the paddings are 0, and `padding` is kept without being used: each mesher
+has the paddings of its own.
 
-Assign one to `VoxelTerrain` with `set_mesher()` **before `_ready`** to
-choose how the terrain renders (transvoxel is the default when unset):
-
-```gdscript
-var terrain := VoxelTerrain.new()
-terrain.set_mesher(VoxelMesherCubes.new())          # Minecraft-style
-terrain.set_generator(image_gen_with_type_channel)  # must feed the right channel
-add_child(terrain)
-```
-
-The mesher must match what the generator writes: transvoxel reads the SDF
-channel, cubes and blocky read the type/color channels (e.g. a
-`VoxelGeneratorImage` with `channel = 0`). The same resources also mesh a
-`VoxelBuffer` standalone via the `build_vertex_count` / `build_triangle_count`
-methods below.
-
-!!! note "Blocky on terrain"
-    `VoxelMesherBlocky` wires through to the terrain, but the binding cannot
-    attach a baked model library yet — with an empty library it produces no
-    geometry (same as upstream with an unconfigured library).
+Assign a mesher to `VoxelTerrain` or `VoxelLodTerrain` with `set_mesher`
+**before the terrain enters the tree**: a terrain reads its mesher once, when
+it becomes ready, and without one it meshes with the transvoxel mesher. The
+mesher must match what the generator writes: transvoxel reads the SDF
+channel, cubes the color channel and blocky the type channel. The examples
+below each mesh a `VoxelBuffer` on its own; the same mesher meshes a terrain.
 
 ## VoxelMesherTransvoxel
 
-| Property | Type | Default | Notes |
+Smooth triangles where the signed distance crosses zero, with transitions
+between two levels of detail.
+
+| Property | Default | Applied | Notes |
 |---|---|---|---|
-| `sdf_channel` | int | `1` | Channel read as SDF. Channel 1 matches the terrain's SDF channel. |
+| `sdf_channel` | `1` | yes | Channel read as signed distance. |
+| `edge_clamp_margin` | `0.02` | yes | How far a vertex may move towards a voxel corner. |
+| `transitions_enabled` | `true` | yes | Build the transition cells between levels. |
+| `texturing_mode`, `textures_ignore_air_voxels` | `0`, `false` | stored only | `TEXTURES_NONE`, `TEXTURES_BLEND_4_OVER_16` and `TEXTURES_SINGLE_S4` are the modes; the texturing is not ported. |
+| `mesh_optimization_enabled`, `mesh_optimization_error_threshold`, `mesh_optimization_target_ratio` | `false`, `0.005`, `0.0` | stored only | There is no mesh optimizer in the port. |
 
 | Method | Notes |
 |---|---|
-| `build_vertex_count(buffer, lod_hint)` | Runs transvoxel extraction over a `VoxelBuffer` and returns the vertex count. `lod_hint` toggles transition cells on the +X/+Z seam faces. Returns `-1` if `buffer` is not a `VoxelBuffer`. |
-| `build_triangle_count(buffer, lod_hint)` | Same build, returns the triangle count. |
+| `build_mesh(voxel_buffer, materials, additional_data)` | Meshes a `VoxelBuffer` on its own and returns an `ArrayMesh`, or `null` when nothing is triangulated. The buffer must include the mesher's padding for a seamless terrain: one voxel before the block and two after it. `materials` is an `Array` with a `Material` per surface, which wins over the mesher's own. `additional_data` may hold `origin_in_voxels`, the block's position in the terrain. |
+| `build_transition_mesh(voxel_buffer, direction)` | The transition mesh of one side of a block, or `null` when that face has no transition cell or `direction` is not 0 to 5. The buffer must include two voxels of padding on every side. The directions are the `SIDE_*` constants of `VoxelMesherBlocky`: -X, +X, -Y, +Y, -Z, +Z. |
+| `build_vertex_count(buffer, lod_hint)`, `build_triangle_count(buffer, lod_hint)` | Count what the mesher would build over a `VoxelBuffer`. `lod_hint` adds the transition cells of all six faces. |
+| `get_minimum_padding()`, `get_maximum_padding()` | 1 and 2: a block is meshed with one voxel before it and two after it. |
 
 ```gdscript
 var buffer := VoxelBuffer.new()
-buffer.create(16, 16, 16)
-
-# The SDF channel (1) starts as empty space. Stamp a sphere into it:
-var sphere := VoxelModifierSphere.new()
-sphere.radius = 6.0
-sphere.position = Vector3(8, 8, 8)
-sphere.apply_to_buffer(buffer, 0.0, 0.0, 0.0)
-sphere.free()
+buffer.create(18, 18, 18)
+var tool := buffer.get_voxel_tool()
+tool.channel = VoxelBuffer.CHANNEL_SDF
+tool.mode = VoxelToolBuffer.MODE_REMOVE
+tool.do_sphere(Vector3(9, 9, 9), 6.0)   # a cave: air inside
 
 var mesher := VoxelMesherTransvoxel.new()
 print(mesher.build_vertex_count(buffer, false))
-print(mesher.build_triangle_count(buffer, false))
+var mesh := mesher.build_mesh(buffer, [], {})
 ```
 
 ## VoxelMesherBlocky
 
-!!! note "Status: partially implemented"
-    Configuration is stored and the mesher runs, but `build_vertex_count`
-    builds against an **empty internal model library**, so it always returns 0
-    vertices. There is no way to attach a `VoxelBlockyLibrary` to it yet.
+One cube model per voxel value, from a
+[library](#blocky-models-and-types) assigned to `library`, which takes a
+`VoxelBlockyLibrary` or a `VoxelBlockyTypeLibrary`. Without one, or with an
+empty one, nothing is built.
 
-| Property | Type | Default | Notes |
+| Property | Default | Applied | Notes |
 |---|---|---|---|
-| `bake_occlusion` | bool | `true` | Whether ambient occlusion is baked. |
-| `occlusion_darkness` | float | `0.8` | AO darkness factor (0..1). |
-| `type_channel` | int | `0` | Channel read as voxel type ids. |
+| `library` | none | yes | The library of models or of types. It bakes on first use and again after it changes. |
+| `type_channel` | `0` | yes | Channel read as voxel ids in the library. |
+| `bake_occlusion`, `occlusion_enabled` | `true` | yes | Whether ambient occlusion is baked in the vertices. |
+| `occlusion_darkness` | `0.8` | yes | How dark the darkest corner is. |
+| `tint_mode` | `0` | stored only | `TINT_NONE` or `TINT_RAW_COLOR`; the color channel is not ported. |
+| `shadow_occluder_positive_x` and the five other sides | `false` | stored only | Which sides cast a shadow on the neighbour; `get_shadow_occluder_side(side)` and `set_shadow_occluder_side(side, enabled)` reach them by `SIDE_*`. Not used by a build. |
 
 | Method | Notes |
 |---|---|
-| `is_baking_occlusion()` | Reports `bake_occlusion`. |
-| `type_channel_index()` | Reports `type_channel`. |
-| `build_vertex_count(buffer)` | Runs the blocky mesher (see status note). |
+| `build_mesh(voxel_buffer, materials, additional_data)` | Meshes a `VoxelBuffer` with the library, as on a terrain: one surface per material of its models, which a `Material` at that index in `materials` overrides, or `null` when nothing is built. The buffer must include one voxel of padding on every side. |
+| `build_vertex_count(buffer)` | Vertices the mesher builds over a `VoxelBuffer`. |
+| `get_minimum_padding()`, `get_maximum_padding()` | Both 1: a block is meshed with one voxel around it. |
+| `is_baking_occlusion()`, `type_channel_index()` | Report `bake_occlusion` and `type_channel`. |
+
+```gdscript
+var library := VoxelBlockyLibrary.new()
+library.models = [VoxelBlockyModelEmpty.new(), VoxelBlockyModelCube.new()]
+var mesher := VoxelMesherBlocky.new()
+mesher.library = library
+terrain.set_mesher(mesher)
+```
 
 ## VoxelMesherCubes
 
-When assigned to a terrain, `greedy` and `color_channel` are applied. (The
-standalone `build_vertex_count` helper still builds with defaults.)
+One colored cube per voxel, or one box where neighbors share a color.
 
-| Property | Type | Default | Notes |
-|---|---|---|---|
-| `greedy` | bool | `true` | Greedy rectangle merging. |
-| `color_channel` | int | `4` | Channel read as palette colors. |
+| Property | Default | Notes |
+|---|---|---|
+| `color_channel` | `2` | Channel read as a color, 0xRRGGBBAA. |
+| `color_mode` | `COLOR_RAW` | `COLOR_RAW` uses the color as it is; `COLOR_MESHER_PALETTE` looks it up in `palette` while meshing; `COLOR_SHADER_PALETTE` writes the palette index for a shader to look up. Both palette modes need a `palette`. |
+| `palette` | none | The `VoxelColorPalette` the palette modes read. |
+| `greedy`, `greedy_meshing_enabled` | `true` | Two properties for one setting: merge neighboring cubes of one color into a box. |
+| `opaque_material`, `transparent_material` | none | The materials of the opaque and the transparent surface. |
 
 | Method | Notes |
 |---|---|
-| `is_greedy()` | Reports `greedy`. |
-| `color_channel_index()` | Reports `color_channel`. |
-| `build_vertex_count(buffer)` | Runs the cubes mesher over a `VoxelBuffer`. |
+| `build_mesh(voxel_buffer, materials, additional_data)` | Meshes a `VoxelBuffer` with the settings above into two surfaces, opaque and transparent, or `null` when nothing is built. A `Material` in `materials` wins for its surface; a surface without one uses `opaque_material` or `transparent_material`. A cube is drawn only where it borders an empty voxel, so the buffer must include one voxel of padding. |
+| `set_material_by_index(id, material)` | Sets the material of a surface: `MATERIAL_OPAQUE` (0) or `MATERIAL_TRANSPARENT` (1). |
+| `generate_mesh_from_image(image, voxel_size)` | Static: one cube per pixel of an uncompressed image of at most 65536 pixels, read as 0xRRGGBBAA, forming a slab centered on the X and Y axes, one voxel thick, each `voxel_size` wide (finite, above `0.001`). Another image or size gives `null`. |
+| `build_vertex_count(buffer)` | Vertices the mesher builds over a `VoxelBuffer`. |
+| `get_minimum_padding()`, `get_maximum_padding()` | Both 1: a block is meshed with one voxel around it. |
+| `is_greedy()`, `color_channel_index()` | Report `greedy` and `color_channel`. |
+
+```gdscript
+var image := Image.create(16, 1, false, Image.FORMAT_RGBA8)
+image.fill(Color8(200, 60, 40))
+var mesh := VoxelMesherCubes.generate_mesh_from_image(image, 1.0)
+```
 
 ## Supporting resources
 

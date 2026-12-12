@@ -5,8 +5,9 @@
 1. **Logic goes in `voxel-core`.** The binding crate (`voxel-gdext`) must stay
    thin: type conversion + delegation. If you catch yourself writing loops or
    math in a `#[func]`, move it into the core and forward to it.
-2. **No `unsafe` in production code.** The convention is enforced by review;
-   the only `unsafe` allowed is in test helpers.
+2. **No `unsafe` in production code.** `voxel-core` denies it
+   (`#![deny(unsafe_op_in_unsafe_fn)]`); the only `unsafe` is in test helpers
+   and in the `ExtensionLibrary` impl gdext requires of `voxel-gdext`.
 3. **Never panic across the FFI boundary.** The release profile uses
    `panic = "unwind"` so unit tests can `catch_unwind`, but unwinding through
    the Godot C ABI is undefined behaviour. Validate GDScript-supplied
@@ -20,7 +21,7 @@
 ```sh
 cd rust
 cargo build --workspace
-cargo test --workspace                  # 1494 tests — all must pass
+cargo test --workspace                  # all must pass
 cargo clippy --workspace --all-targets  # must be warning-clean
 cargo fmt --check                       # must pass (cargo fmt to fix)
 ```
@@ -29,12 +30,16 @@ The toolchain is pinned in `rust/rust-toolchain.toml`; `rustup` picks it up
 automatically.
 
 If you touch the Godot surface, also run the smoke tests (needs `godot` 4.7+
-on `PATH`):
+on `PATH`), in both flavors when the script classes are touched:
 
 ```sh
 cd rust
 ./voxel-gdext/smoke_test/run_smoke_test.sh
+./voxel-gdext/smoke_test/run_smoke_test.sh --script-callbacks
 ```
+
+A check that throws away code belongs in `/tmp`, not in the smoke project; a
+permanent one is a `.tscn` with its `.gd` there, listed in the driver.
 
 ## Adding a Godot class
 

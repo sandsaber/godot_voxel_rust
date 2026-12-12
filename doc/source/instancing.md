@@ -2,7 +2,7 @@
 
 The instancer scatters items (trees, rocks, grass) over voxel surfaces.
 
-!!! note "Status: implemented, without collisions and fading"
+!!! note "Status: implemented, with colliders, fading and planet-shaped terrain"
     A `VoxelInstancer` takes its items from a `VoxelInstanceLibrary`, a
     resource that survives scene save/reload: a
     `VoxelInstanceLibraryMultiMeshItem` draws one `MultiMeshInstance3D` per
@@ -10,11 +10,13 @@ The instancer scatters items (trees, rocks, grass) over voxel surfaces.
     As a child of `VoxelTerrain` or `VoxelLodTerrain` the node streams one
     instance block per paged LOD0 mesh block, with levels of detail for the
     meshes, and follows edits of the terrain. It works on smooth and on
-    blocky terrain. Its debug draw shows the blocks as boxes, and
-    `debug_dump_as_scene` saves what it shows as a scene. Still missing from
-    the upstream class: the collision properties and bodies (they need the
-    deferred physics path), fading and `up_mode` for planet-shaped terrain
-    (they need the deferred GPU path).
+    blocky terrain. An item with collision shapes gives each of its
+    instances a collider, everywhere or only near a viewer. Its debug draw
+    shows the blocks as boxes, and `debug_dump_as_scene` saves what it shows
+    as a scene. What the upstream class has and this port does not: instance
+    generators (the `VoxelInstanceGenerator` class is not registered, and an
+    item's `generator` is kept without being used) and the saving of
+    instances in the stream (`persistent`).
 
 ## VoxelInstancer
 
@@ -24,8 +26,11 @@ has none.
 | Member | Kind | Notes |
 |---|---|---|
 | `library` | property | The `VoxelInstanceLibrary` the items come from. With none, the items are those `add_item` made. A change in the library or in one of its items is picked up by the next update. |
+| `up_mode` | property | Where "up" is on the terrain: `UP_MODE_POSITIVE_Y` (default) towards +Y, as on a plane, or `UP_MODE_SPHERE` away from the origin, as on a planet. It turns the instances that do not snap to the normal of their surface. See [where up is](#where-up-is). |
 | `density_multiplier` | property | Multiplier of every item's density. Default `1.0`. A change scatters again. |
 | `mesh_lod_update_budget_microseconds` | property | How long one update of the mesh levels may take. Default `500`. |
+| `collision_update_budget_microseconds` | property | How long one update of the colliders limited to a distance may take. Default `500`. |
+| `fading_enabled`, `fading_duration` | property | Whether a MultiMesh fades in when its block loads and out when it unloads, and how long a fade takes. Default `false` and `0.3` seconds, from `0` to `5`. See [fading](#fading). |
 | `add_item(name, density, min_scale, max_scale)` | method | Makes an item of the node itself and returns its index. Refused, with an error, while the node has a library. |
 | `get_item_count()` | method | Number of items. |
 | `set_seed(seed)` | method | Seed of the scatter. A change scatters again. |
@@ -39,7 +44,7 @@ has none.
 | `get_streamed_instance_count()` | method | Instances over all the blocks. |
 | `debug_get_block_count()` | method | Same as `get_streamed_block_count`. |
 | `debug_get_instance_counts()` | method | `{item id: count}` over the blocks. The id is the item's index, or its id in the library. |
-| `debug_get_block_infos(world_position, item_id)` | method | What the node holds in the block under `world_position` for an item: `lod_index`, `aabb`, `grid_position` and `allocated`; then `mesh_lod`, `instances` as transforms, `bodies` and `scenes`. The transforms come from what the node generated, so they read the same with and without a renderer. |
+| `debug_get_block_infos(world_position, item_id)` | method | What the node holds in the block under `world_position` for an item: `lod_index`, `aabb`, `grid_position` and `allocated` when the block is not loaded; with it also `mesh_lod`, `instances` as transforms, `bodies` as the collider nodes and `scenes`. The transforms come from what the node generated, so they read the same with and without a renderer. |
 | `remove_instances_in_sphere(center, radius)` | method | Removes every instance whose origin is in the sphere. `center` is in the node's own coordinates. |
 | `debug_set_draw_enabled(enabled)` | method | Shows or hides the debug draw: a child `MeshInstance3D` of lines drawn through the terrain. Off by default. |
 | `debug_is_draw_enabled()` | method | Whether the debug draw shows. |
@@ -100,6 +105,61 @@ with `MeshInstance3D` children in it sets all of that at once: assigned to
 the names of its parts (what follows `LOD` is the level; a part without it
 is of the finest mesh) and the look of its last part.
 
+### Where up is
+
+An instance that does not `snap_to_normal` stands upright towards "up" on
+the terrain. With `UP_MODE_POSITIVE_Y` that is the +Y axis, as on a plane;
+with `UP_MODE_SPHERE` it is the direction away from the origin of the
+terrain, so a tree stands upright anywhere on a planet. Only instances that
+do not snap are turned; an instance that snaps follows the normal of its
+surface. A change of `up_mode` scatters the blocks again where their
+instances stand, and those removed on purpose stay removed. Upstream also
+reads `up_mode` in the slope and height filters of its instance generators,
+which this port does not have.
+
+### Colliders
+
+A `VoxelInstanceLibraryMultiMeshItem` gives its instances colliders with its
+`collision_shapes`: a list that alternates a `Shape3D` and the
+`Transform3D` of that shape on an instance. For each instance the instancer
+makes a `VoxelInstancerRigidBody`, a `RigidBody3D` held still (frozen, in
+the static mode) with a `CollisionShape3D` child per shape, standing where
+the instance does. The body is on the item's `collision_layer`, collides
+with its `collision_mask`, and joins the groups of
+`get_collider_group_names()`. A scene whose root is a physics body gives all
+of this to the item at once: assigned to `scene` or passed to
+`setup_from_template`, the root's layers, its `CollisionShape3D` children
+and its persistent groups become the item's colliders, along with its
+meshes.
+
+`collision_distance` (default `-1`) says where the colliders exist:
+
+| Value | Colliders |
+|---|---|
+| Negative | At every distance, made when the block loads. |
+| `0` | None. |
+| Positive | While the box of the instance's block is within that distance of a viewer, in the node's coordinates. A block keeps them until it is 5% further out, so one at the threshold does not flip them. |
+
+So a forest can be seen far away and collided with only near the player. The
+update that gives and takes these colliders goes a few blocks at a time,
+within `collision_update_budget_microseconds` per frame.
+
+Freeing a body removes its instance with it, for good while the block stays
+loaded: the instance does not come back when the block is scattered again
+after an edit. What the item's `removal_behavior` asks happens to it.
+`queue_free()` does that at the end of the frame, and
+`queue_free_and_notify_instancer()` tells the instancer at once.
+
+### Fading
+
+With `fading_enabled`, a `MultiMeshInstance3D` fades in over
+`fading_duration` when its block loads and out when it unloads, staying in
+the tree until it has. The material of the instances has to do the fading
+with what the instancer writes to the instance shader parameter
+`u_lod_fade`, an `instance uniform vec2`: X goes from 0 to 1 over the fade,
+and Y is 1 while the instances appear and 0 while they vanish. A block that
+was scattered again after an edit does not fade.
+
 ### Removed instances
 
 When an edit of the terrain takes the ground from under an instance, or
@@ -149,7 +209,7 @@ a MultiMesh of boxes.
 
 | Property | Default | Notes |
 |---|---|---|
-| `name` | `"Item"` | What `find_item_by_name` looks for. |
+| `name` | `""` | What `find_item_by_name` looks for. |
 | `density` | `0.1` | Probability that a surface point gets an instance, in `0..=1`. Upstream's is per square meter. |
 | `min_scale`, `max_scale` | `0.8`, `1.2` | Range of the random scale. |
 | `snap_to_normal` | `true` | Lean instances on the slope they stand on. |
@@ -176,11 +236,26 @@ An item drawn with `MultiMeshInstance3D` nodes. Everything of
 | `removal_behavior`, `removal_scene` | property | What takes the place of a removed instance. |
 | `scene` | property | A scene the item takes its meshes and look from when it is assigned. `setup_from_template(node)` does the same with a node. |
 | `_on_instance_removed(instancer, transform)` | method | Called for each removed instance while the behavior is `REMOVAL_BEHAVIOR_CALLBACK`. |
+| `collision_shapes` | property | A list alternating a `Shape3D` and its `Transform3D` on an instance; `get_collision_shapes()` and `set_collision_shapes(shape_infos)` reach it too. A list of odd length, or with an entry of another type, is refused as a whole. |
+| `collision_layer`, `collision_mask` | property | The physics layers of the colliders, both default `1`. |
+| `get_collider_group_names()`, `set_collider_group_names(names)` | method | The groups the collider nodes join. An empty name is left out. |
+| `collision_distance` | property | Where the colliders exist. Default `-1`: at every distance. See [colliders](#colliders). |
 
-The collision members of the upstream class (`collision_distance`,
-`collision_layer`, `collision_mask`, `collision_shapes`,
-`get_collider_group_names`, `set_collider_group_names`) are not here yet:
-they need the physics path.
+See [colliders](#colliders) for what these make.
+
+## VoxelInstancerRigidBody
+
+The collider a `VoxelInstancer` makes for an instance whose item has
+collision shapes: a `RigidBody3D` held still, a child of the instancer, with
+a `CollisionShape3D` per shape of the item.
+
+| Member | Kind | Notes |
+|---|---|---|
+| `get_library_item_id()` | method | The id in the library of the instancer of the item whose instance the body is for, or `-1` when no instancer owns the body. |
+| `queue_free_and_notify_instancer()` | method | Frees the body at the end of the frame and tells the instancer at once, so the instance goes with it. For a script that frees bodies from within a callback of the instancer. |
+
+Taking the body out of the tree in any other way, `queue_free()` included,
+also removes its instance.
 
 ## VoxelInstanceLibrarySceneItem
 

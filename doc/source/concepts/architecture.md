@@ -20,7 +20,8 @@
 All logic and every hot path live in `voxel-core`; the binding converts Godot
 types and forwards. New features belong in `voxel-core`, wrapped by a thin
 `#[func]` if they need a Godot surface. This boundary is what keeps the core
-unit-testable (≈800 tests run without Godot) and cross-compilable.
+unit-testable (`cargo test -p voxel-core` runs without Godot) and
+cross-compilable.
 
 ## The data pipeline
 
@@ -79,6 +80,10 @@ meshes as `ArrayMesh` resources into child `MeshInstance3D` nodes.
 
 Godot classes keep their **canonical upstream names** (`VoxelBuffer`,
 `VoxelTerrain`, …) via `#[class(rename = …)]`; the Rust structs carry a `GD`
-suffix internally (`VoxelBufferGD`). The three `ZN_`-prefixed classes
+suffix internally (`VoxelBufferGD`). The `ZN_`-prefixed classes
 (`ZN_FastNoiseLite`, `ZN_SpotNoise`, `ZN_Curve`) avoid collisions with Godot
-builtins, mirroring upstream.
+builtins, mirroring upstream. Fourteen classes are this port's own, among them
+`VoxelTerrainReplicator` (see [Multiplayer](../multiplayer.md)).
+
+The binding uses gdext, which talks to Godot through its C interface: the
+workspace has no C++ to compile, and links with the platform's usual toolchain.

@@ -39,9 +39,10 @@ The editor scans for `.gdextension` files at startup and loads the library.
 Look for this in the **Output** panel:
 
 ```
-Initialize godot-rust (API v4.7.stable.official, ...)
-voxel-gdext: Scene stage initialized (voxel-core v0.1.0)
+Initialize godot-rust (API v4.7.stable.official, runtime v4.7.2.stable...)
 ```
+
+The extension itself prints nothing when it loads, only errors.
 
 All classes are now available in GDScript and the inspector under their
 **canonical upstream names**: `VoxelTerrain`, `VoxelBuffer`,

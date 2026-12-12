@@ -79,7 +79,8 @@ Status
 
 The original C++ runtime module has been removed and `voxel-core` is the Rust
 source of truth. The fixed-LOD and Variable-LOD GDExtension runtimes are
-verified in Godot 4.7.1; the complete canonical upstream API is still partial:
+verified headless in Godot 4.7.2 on Linux; the canonical upstream API is still
+partial (38 of its 73 classes complete, 28 partial):
 
 - Workspace tests, C++ golden parity suites and focused GDExtension tests cover
   the implemented paths; Clippy and formatting are enforced.
@@ -88,10 +89,10 @@ verified in Godot 4.7.1; the complete canonical upstream API is still partial:
 - Full paging + generation + meshing runs end-to-end in the headless Godot
   smoke suite, including a 3-LOD Variable-LOD scene.
 
-What is still open (narrow metadata-on-disk, scene-item instancer,
-multiplayer/areas) is tracked in **[ROADMAP.md](ROADMAP.md)**. GPU, SQLite,
-multipass, Rapier, a full Variant codec, and a network protocol are deferred
-until explicitly designed.
+What is still open (the rest of the canonical API, edit deltas for
+multiplayer, the graph editor) is tracked in **[ROADMAP.md](ROADMAP.md)** and
+in the status page. GPU, SQLite, multipass and Rapier are deferred until
+explicitly designed; the port has no transport of its own for multiplayer.
 
 Class names follow upstream godot_voxel (`#[class(rename=…)]`); see
 [`AGENTS.md`](AGENTS.md) for the naming scheme.

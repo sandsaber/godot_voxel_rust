@@ -120,6 +120,12 @@ A stream written in GDScript: extend the class and override what it calls.
 The engine calls the three callbacks on its paging threads, several at once,
 so data they share is guarded with a `Mutex`.
 
+!!! note
+    Only in a build with the cargo feature `script-callbacks`:
+    `cargo build -p voxel-gdext --features script-callbacks`. Calling a script
+    from the paging threads guards every call into the extension, so a plain
+    build leaves the class out.
+
 ```gdscript
 extends VoxelStreamScript
 

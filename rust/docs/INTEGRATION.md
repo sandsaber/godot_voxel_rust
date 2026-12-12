@@ -5,9 +5,10 @@ GDScript. So yes — you must **compile** the library for your platform, then po
 a `.gdextension` file at it. This guide covers desktop (Linux/Windows/macOS),
 mobile (Android), and iOS.
 
-> Godot **4.7+** is required (`compatibility_minimum = 4.7`). Verified on
-> **Godot 4.7.1**. The binding uses the `godot` crate (godot-rust 0.5.x,
-> `api-4-7`).
+> Godot **4.7+** is required (`compatibility_minimum = 4.7`). The checks run
+> on **Godot 4.7.2** on Linux. The binding uses the `godot` crate (godot-rust
+> 0.5.4, `api-4-7`), which talks to Godot through its C interface: there is no
+> C++ in the library, and no `godot-cpp`.
 
 ---
 
@@ -30,15 +31,14 @@ Then open the Godot project — the editor loads the library on startup, and the
 - **Rust toolchain** matching `rust/rust-toolchain.toml` (Rust 1.96.1). `rustup`
   auto-installs it on first `cargo` invocation in `rust/`.
 - **Godot 4.7+** to run the project.
-- For non-Linux desktop/mobile targets: the platform's C/C++ toolchain (see
-  below). This is because `voxel-gdext` depends on **`godot-cpp`** (a C++ library
-  the `godot` crate builds from source), and that C++ must be cross-compiled for
-  the target.
+- A **linker** for each target: the platform's usual toolchain (GCC or Clang
+  on Linux, the MSVC build tools on Windows, Xcode's command-line tools on
+  macOS and iOS, the NDK on Android). The workspace has no C++ to compile: the
+  `godot` crate is gdext, which declares Godot's C interface itself when it
+  builds, and `voxel-core` is pure Rust in its default build.
 
-> **Why a C++ toolchain?** `voxel-core` (the engine) is pure Rust and
-> cross-compiles to every target with only `rustc`. But `voxel-gdext` (the
-> binding) links `godot-cpp`, which needs a C++ compiler for the target.
-> Desktop-native builds use your host compiler; Android/iOS need the NDK/Xcode.
+> **What needs the toolchain?** Only the last step, linking the `.so`, `.dll`
+> or `.dylib`. Everything else is `rustc`.
 
 ---
 
@@ -48,8 +48,8 @@ Then open the Godot project — the editor loads the library on startup, and the
 
 | Profile | Command | Size (Linux x86_64) | When to use |
 |---|---|---|---|
-| debug | `cargo build -p voxel-gdext` | ~225 MB | Development (fast compile, has debug symbols, asserts on) |
-| **release** | `cargo build -p voxel-gdext --release` | ~5.5 MB | **Production / actual use** (LTO=fat, opt-level 3, panic=unwind) |
+| debug | `cargo build -p voxel-gdext` | ~370 MB | Development (fast compile, has debug symbols, asserts on) |
+| **release** | `cargo build -p voxel-gdext --release` | ~14 MB | **Production / actual use** (LTO=fat, opt-level 3, panic=unwind) |
 
 For distribution or real gameplay, **always use `--release`** — debug builds are
 huge and slow.
@@ -62,7 +62,7 @@ cargo build -p voxel-gdext --release
 # → rust/target/release/libvoxel_gdext.so
 ```
 
-No extra setup — uses the host GCC/Clang for `godot-cpp`.
+No extra setup: the usual linker of the distribution links the library.
 
 ### Windows (x86_64)
 
@@ -74,8 +74,8 @@ cargo build -p voxel-gdext --release
 # → rust\target\release\voxel_gdext.dll
 ```
 
-Requires the **MSVC build tools** (Visual Studio Build Tools / `cl.exe`) for
-`godot-cpp`. Cross-compiling *from* Linux is possible by installing the
+Requires the **MSVC build tools** (Visual Studio Build Tools), which give the
+linker. Cross-compiling *from* Linux is possible by installing the
 `x86_64-pc-windows-gnu` target and a mingw-w64 toolchain, but building natively
 on Windows is simplest.
 
@@ -89,8 +89,8 @@ cargo build -p voxel-gdext --release
 
 For an Intel (x86_64) build, add the `x86_64-apple-darwin` target. For a
 universal binary, build both slices and `lipo` them together, then point the
-`macos` key (below) at the result. Requires Xcode command-line tools for
-`godot-cpp`.
+`macos` key (below) at the result. Requires Xcode's command-line tools, for
+the linker.
 
 ### Android (arm64 device / x86_64 emulator)
 
@@ -99,20 +99,24 @@ a known rustc/NDK LLVM-version skew:
 
 ```sh
 cd rust
-# NDK r29+ required; set ANDROID_NDK_HOME before running.
-export ANDROID_NDK_HOME="$ANDROID_SDK/ndk/29.0.14206865"
+# Set ANDROID_NDK_HOME before running. Verified with NDK r30 (30.0.16248370).
+export ANDROID_NDK_HOME="$ANDROID_SDK/ndk/30.0.16248370"
 ./scripts/android-build.sh                       # aarch64 .so (device)
 ./scripts/android-build.sh --target x86_64-linux-android   # x86_64 .so (emulator)
 # → rust/target/aarch64-linux-android/release/libvoxel_gdext.so
-./scripts/android-build.sh --strip               # strip debug symbols (~3.2 MB)
+./scripts/android-build.sh --strip               # drop the symbol table
 ```
 
-The script forces rust's bundled `lld` (NDK r29's linker can't parse rustc/LLVM-22
-objects) and exports `CC`/`CXX` at the NDK clang so `godot-cpp` cross-compiles.
+The script forces rust's bundled `lld` (the NDK's own is LLVM 21, r29 as r30,
+and cannot parse the LLVM-22 objects of `rustc` 1.96.1) and exports `CC`/`CXX`
+at the NDK clang, so that any C the build needs and the link step use the NDK.
+The release libraries are 14.0 MB for arm64 and 14.7 MB for x86_64, symbols
+included, and 11.4 MB and 13.1 MB stripped.
 
-> Loading the `.so` **on a device** still requires a custom Godot Android export
-> template compiled with `platform=android` (the stock template does not load
-> GDExtensions at runtime). That packaging step is the remaining mobile item.
+> **Not verified on a device.** The cross-build is checked; loading the `.so`
+> in a Godot Android export is not part of the checks, and the `[libraries]`
+> keys the export needs are Godot's to tell (its page on the `.gdextension`
+> file and on Android plugins).
 
 ### iOS (arm64)
 
@@ -125,10 +129,9 @@ cargo build -p voxel-gdext --target aarch64-apple-ios --release
 # → rust/target/aarch64-apple-ios/release/libvoxel_gdext.a (static) or .dylib
 ```
 
-Packaging into an iOS app needs Xcode + a Godot iOS export template that loads
-the extension. `voxel-core` itself is verified to cross-compile to
-`aarch64-apple-ios` (pure-Rust, no SDK needed); the `godot-cpp` link step needs
-Xcode.
+Packaging into an iOS app needs Xcode and a Godot iOS export template that
+loads the extension. Neither the iOS build nor the packaging is part of the
+checks here, which run on Linux.
 
 ---
 
@@ -171,11 +174,12 @@ development).
 ## Step 3 — use it in Godot
 
 1. (Re)open the Godot project. The editor scans for `.gdextension` files on
-   startup and loads the library. Watch the **Output** log for:
+   startup and loads the library. Watch the **Output** log for the line gdext
+   prints when it initializes:
    ```
-   Initialize godot-rust (API v4.7.stable.official, runtime v4.7.1.stable...)
-   voxel-gdext: Scene stage initialized (voxel-core v0.1.0)
+   Initialize godot-rust (API v4.7.stable.official, runtime v4.7.2.stable...)
    ```
+   The extension itself prints nothing when it loads: only errors.
 2. The classes are now available. Add a `VoxelTerrain` node, give it a
    `VoxelGeneratorWaves` (or other generator) resource, and add a `VoxelViewer`
    child:
@@ -203,17 +207,20 @@ The repo includes a runnable Godot project that verifies the binding:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 16 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 18 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh --script-callbacks   # with the two script classes
 ```
 
 It builds the library, copies it next to the `.gdextension`, and runs the
-sixteen checks: `api_test.gd` (class registration, the `#[func]` surface,
+eighteen checks: `api_test.gd` (class registration, the `#[func]` surface,
 and that every declared property is shown in the inspector or saved),
 `runtime_scene.tscn` (paging, generation and editing), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
 persistence), 3-LOD variable LOD, blocky terrain, the voxel tools (with the
 baked mesh SDF and A*), instancer streaming, the instancer library (items,
-mesh levels of detail, removals, edits, debug draw and scene dump), the
+mesh levels of detail, removals, edits, debug draw and scene dump), instancer
+collision (a body node per instance with the shapes, layers and groups of its
+item, colliders limited to a distance, `up_mode`, fading), the
 mesher API (canonical mesher surface: paddings, build paths, palette modes,
 generate_mesh_from_image, raycast-result members), the modifier nodes, the
 LOD terrain's own members (look, collision by level, region extent, debug
@@ -222,18 +229,27 @@ blocky library, a model's save and load, rays against collision boxes,
 surface materials, the box mover), the type library (blocky types, their
 attributes and rotations, ids, lookups, a save and a load, a terrain meshed
 with it), the script classes (a generator and a stream written in GDScript,
-called on the paging threads, and the surface every stream answers) and
-persistence (every stored property of every registered class survives a save
-and a load). Requires `godot` (4.7+) on `PATH`.
+called on the paging threads, and the surface every stream answers; only in a
+build with the `script-callbacks` feature), replication (the edited blocks of
+a server's terrain reaching a client as byte frames, from a server with no
+player of its own too, and kept by a client for blocks it does not hold yet)
+and persistence (every stored
+property of every registered class survives a save and a load). Requires
+`godot` (4.7+) on `PATH`. A check fails, too, when a terrain of its scene
+could not shut down.
 
 `VoxelGeneratorScript` and `VoxelStreamScript` call GDScript from the paging
-threads, which needs the `godot` crate's `experimental-threads`: the default
-cargo feature `script-callbacks` of `voxel-gdext` turns it on. That feature
-makes every call from a script take about 0.1 µs more, so a script that sets
-voxels one by one is 2 to 5 times slower, while the brushes and the array
-APIs are not affected. A build that does not need the two classes leaves them
-out with `cargo build -p voxel-gdext --no-default-features`; the smoke driver
-then skips their check.
+threads, which needs the `godot` crate's `experimental-threads`. That guards
+every call into the extension, so a script that sets voxels one by one takes
+2 to 5 times longer, while the brushes and the array APIs are not affected.
+The two classes are therefore opt-in, a cargo feature of `voxel-gdext`:
+
+```sh
+cargo build -p voxel-gdext --features script-callbacks
+```
+
+A build without it has no script classes; the smoke driver skips their check
+there and runs all eighteen with `--script-callbacks`.
 
 Run cargo from `rust/`: from anywhere else it does not find
 `rust-toolchain.toml` and builds with another compiler than the pinned one.
@@ -255,7 +271,7 @@ If Godot fails to load the extension, common causes:
 - **`entry_symbol` typo** — must be `gdext_rust_init`.
 - **Wrong architecture/profile** — e.g. a debug `.so` where release was expected,
   or an arm64 binary on x86_64. Rebuild for your platform.
-- **Missing C++ runtime** (Windows) — ensure the MSVC redistributable matches the
+- **Missing C runtime** (Windows) — ensure the MSVC redistributable matches the
   build.
 
 ---

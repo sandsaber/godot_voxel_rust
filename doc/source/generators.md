@@ -208,6 +208,12 @@ A generator written in GDScript: extend the class and override what the
 engine calls. It calls `_generate_block` on its paging threads, several at
 once, so anything two calls share is guarded with a `Mutex`.
 
+!!! note
+    Only in a build with the cargo feature `script-callbacks`:
+    `cargo build -p voxel-gdext --features script-callbacks`. Calling a script
+    from the paging threads guards every call into the extension, so a plain
+    build leaves the class out.
+
 ```gdscript
 extends VoxelGeneratorScript
 
