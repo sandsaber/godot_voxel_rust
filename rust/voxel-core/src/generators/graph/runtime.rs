@@ -732,7 +732,7 @@ impl Graph {
                 }
                 NodeKind::Mix { a, b, t } => {
                     let r = ternary(scratch, a, b, t, slice_size, |a, b, t| {
-                        a * (1.0 - t) + b * t
+                        crate::math::funcs::lerp_f32(a, b, t)
                     });
                     scratch.put(id, r);
                 }
@@ -2107,7 +2107,7 @@ impl CompiledGraph {
                 // Hard / non-monotone — conservative full range.
                 NodeKind::Pow { .. } => inf,
                 NodeKind::Sin { a } => iv::sin(resolve(&ranges, a)),
-                NodeKind::Cos { .. } => inf,
+                NodeKind::Cos { a } => iv::cos(resolve(&ranges, a)),
                 NodeKind::Abs { a } => iv::abs(resolve(&ranges, a)),
                 NodeKind::Sqrt { a } => iv::sqrt(resolve(&ranges, a)),
                 NodeKind::Floor { a } => iv::floor(resolve(&ranges, a)),
@@ -2119,11 +2119,16 @@ impl CompiledGraph {
                     to_start,
                     to_end,
                 } => {
-                    let fs = iv::Interval::single(*from_start);
-                    let fe = iv::Interval::single(*from_end);
-                    let ts = iv::Interval::single(*to_start);
-                    let te = iv::Interval::single(*to_end);
-                    iv::lerp(ts, te, (resolve(&ranges, a) - fs) / (fe - fs))
+                    // A span that is zero to within epsilon gives zero.
+                    if (from_end - from_start).abs() <= f32::EPSILON {
+                        iv::Interval::single(0.0)
+                    } else {
+                        let fs = iv::Interval::single(*from_start);
+                        let fe = iv::Interval::single(*from_end);
+                        let ts = iv::Interval::single(*to_start);
+                        let te = iv::Interval::single(*to_end);
+                        iv::lerp(ts, te, (resolve(&ranges, a) - fs) / (fe - fs))
+                    }
                 }
                 NodeKind::Distance2D { x0, y0, x1, y1, .. } => iv::get_length2(
                     resolve(&ranges, x1) - resolve(&ranges, x0),
@@ -2152,8 +2157,12 @@ impl CompiledGraph {
                     resolve(&ranges, min_v),
                     resolve(&ranges, max_v),
                 ),
-                // Curve — non-monotone; conservative.
-                NodeKind::Curve { .. } => inf,
+                // What the curve gives over the span of its input.
+                NodeKind::Curve { a, curve } => {
+                    let span = resolve(&ranges, a);
+                    let (least, greatest) = curve.range(span.min, span.max);
+                    iv::Interval::new(least, greatest)
+                }
                 // What the noise gives over the box, its warp and fractal
                 // included (whole for 3D OpenSimplex2, which has seams).
                 NodeKind::Noise2D { x, y, noise } => {
@@ -2215,7 +2224,28 @@ impl CompiledGraph {
                 NodeKind::Image2D { .. } | NodeKind::Expression { .. } => inf,
                 // SDF nodes: easy ones compose from interval primitives.
                 NodeKind::SdfPlane { y, height } => resolve(&ranges, y) - resolve(&ranges, height),
-                NodeKind::SdfBox { .. } | NodeKind::SdfTorus { .. } => inf,
+                NodeKind::SdfBox {
+                    x,
+                    y,
+                    z,
+                    size_x,
+                    size_y,
+                    size_z,
+                } => crate::math::sdf::sdf_box_interval(
+                    resolve(&ranges, x),
+                    resolve(&ranges, y),
+                    resolve(&ranges, z),
+                    iv::Interval::single(*size_x),
+                    iv::Interval::single(*size_y),
+                    iv::Interval::single(*size_z),
+                ),
+                NodeKind::SdfTorus { x, y, z, r1, r2 } => crate::math::sdf::sdf_torus_interval(
+                    resolve(&ranges, x),
+                    resolve(&ranges, y),
+                    resolve(&ranges, z),
+                    iv::Interval::single(*r1),
+                    iv::Interval::single(*r2),
+                ),
                 NodeKind::SdfSphere { x, y, z, radius } => {
                     let radius = if radius.is_some() {
                         resolve(&ranges, radius)
@@ -2234,14 +2264,43 @@ impl CompiledGraph {
                 NodeKind::SdfSubtract { a, b } => {
                     iv::max_interval(resolve(&ranges, a), -resolve(&ranges, b))
                 }
-                NodeKind::SdfSmoothUnion { .. } | NodeKind::SdfSmoothSubtract { .. } => inf,
+                // The blends are the hard operation less (union) or more
+                // (subtract) than `s * h * (1 - h)`, a quarter of the
+                // smoothness at the most. Upstream takes four corners and the
+                // diagonal instead, which it marks untested; this holds always.
+                NodeKind::SdfSmoothUnion { a, b, smoothness } => {
+                    let (a, b) = (resolve(&ranges, a), resolve(&ranges, b));
+                    if *smoothness > 1e-4 {
+                        iv::Interval::new(a.min.min(b.min) - *smoothness * 0.25, a.max.max(b.max))
+                    } else {
+                        iv::min_interval(a, b)
+                    }
+                }
+                NodeKind::SdfSmoothSubtract { a, b, smoothness } => {
+                    let (a, b) = (resolve(&ranges, a), resolve(&ranges, b));
+                    if *smoothness > 1e-4 {
+                        iv::Interval::new(a.min.min(-b.max), a.max.max(-b.min) + *smoothness * 0.25)
+                    } else {
+                        iv::max_interval(a, -b)
+                    }
+                }
                 NodeKind::Stepify { x, step } => {
                     iv::snapped(resolve(&ranges, x), resolve(&ranges, step))
                 }
                 NodeKind::Wrap { x, length } => {
                     iv::wrapf(resolve(&ranges, x), resolve(&ranges, length))
                 }
-                NodeKind::Select { .. } => inf,
+                NodeKind::Select { a, b, t, threshold } => {
+                    let (a, b) = (resolve(&ranges, a), resolve(&ranges, b));
+                    let tested = resolve(&ranges, t);
+                    if tested.min >= *threshold {
+                        b
+                    } else if tested.max < *threshold {
+                        a
+                    } else {
+                        iv::Interval::union(a, b)
+                    }
+                }
                 NodeKind::Powi { x, power } => iv::powi(resolve(&ranges, x), *power as i32),
                 NodeKind::Smoothstep { x, edge0, edge1 } => {
                     iv::smoothstep(*edge0, *edge1, resolve(&ranges, x))
@@ -2452,7 +2511,7 @@ impl CompiledGraph {
             NodeKind::Fract { a } => scratch.set(
                 node_index,
                 (0..slice_size)
-                    .map(|i| self.val(scratch, a, i).fract())
+                    .map(|i| crate::math::funcs::fract_f32(self.val(scratch, a, i)))
                     .collect(),
             ),
             NodeKind::Remap {
@@ -2531,7 +2590,7 @@ impl CompiledGraph {
                         let av = self.val(scratch, a, i);
                         let bv = self.val(scratch, b, i);
                         let tv = self.val(scratch, t, i);
-                        av * (1.0 - tv) + bv * tv
+                        crate::math::funcs::lerp_f32(av, bv, tv)
                     })
                     .collect(),
             ),
@@ -2672,12 +2731,14 @@ impl CompiledGraph {
                 node_index,
                 (0..slice_size)
                     .map(|i| {
-                        let dx = self.val(scratch, x, i).abs() - size_x;
-                        let dy = self.val(scratch, y, i).abs() - size_y;
-                        let dz = self.val(scratch, z, i).abs() - size_z;
-                        let outside = dx.max(dy).max(dz).max(0.0);
-                        let inside = dx.max(dy).max(dz).min(0.0);
-                        outside + inside
+                        crate::math::sdf::sdf_box(
+                            crate::math::Vector3f::new(
+                                self.val(scratch, x, i),
+                                self.val(scratch, y, i),
+                                self.val(scratch, z, i),
+                            ),
+                            crate::math::Vector3f::new(*size_x, *size_y, *size_z),
+                        )
                     })
                     .collect(),
             ),
@@ -2693,8 +2754,7 @@ impl CompiledGraph {
                             self.val(scratch, radius, i)
                         } else {
                             1.0
-                        }
-                        .max(1e-12);
+                        };
                         (dx * dx + dy * dy + dz * dz).sqrt() - r
                     })
                     .collect(),
@@ -2731,11 +2791,11 @@ impl CompiledGraph {
                         let av = self.val(scratch, a, i);
                         let bv = self.val(scratch, b, i);
                         let s = *smoothness;
-                        if s.abs() < 1e-6 {
-                            return av.min(bv);
+                        if s > 1e-4 {
+                            crate::math::sdf::sdf_smooth_union(av, bv, s)
+                        } else {
+                            crate::math::sdf::sdf_union(av, bv)
                         }
-                        let h = (s - (bv - av).abs() * 0.5).clamp(0.0, s);
-                        bv - h + h * h / s
                     })
                     .collect(),
             ),
@@ -2989,11 +3049,7 @@ fn binop(
 
 /// `x` to a positive integer power, by multiplication: `1` when it is `0`.
 fn power_of(x: f32, power: u32) -> f32 {
-    let mut value = 1.0;
-    for _ in 0..power {
-        value *= x;
-    }
-    value
+    crate::math::funcs::powi_multiplied(x, power)
 }
 
 /// One component of the normalized `(x, y, z)`, or the length: `0.0` for the
@@ -4935,5 +4991,827 @@ mod typed_kind_tests {
             json,
             "{\"nodes\":[{\"id\":0,\"kind\":\"Smoothstep\",\"a\":3,\"value\":1.5,\"value2\":4.25}]}"
         );
+    }
+}
+
+/// Every kind of node on its own, for the tests that read it in both forms
+/// and that hold its range to what it gives.
+#[cfg(test)]
+mod kind_cases {
+    use super::*;
+    use crate::generators::graph::expression_node::ExpressionNode;
+    use crate::generators::graph::image::Image2D;
+    use crate::generators::noise::WarpConfig;
+    use crate::generators::simple::{Curve, NoiseConfig};
+    use crate::generators::spot_noise::SpotNoise;
+
+    /// A graph of one node of `build`, whose ports may read X, Y, Z and
+    /// three constants (0.75, -2.5 and 0.5), answering what the node gives.
+    pub(super) fn one(build: impl FnOnce(&[GraphNodeId; 6]) -> NodeKind) -> Graph {
+        let mut g = Graph::new();
+        let sources = [
+            g.push(NodeKind::InputX),
+            g.push(NodeKind::InputY),
+            g.push(NodeKind::InputZ),
+            g.push(NodeKind::Constant(0.75)),
+            g.push(NodeKind::Constant(-2.5)),
+            g.push(NodeKind::Constant(0.5)),
+        ];
+        let node = g.push(build(&sources));
+        g.push(NodeKind::OutputSdf {
+            a: Some(GraphPort::new(node)),
+        });
+        g
+    }
+
+    /// Every kind of node on its own, by name.
+    pub(super) fn cases() -> Vec<(&'static str, Graph)> {
+        let port = |node: &GraphNodeId| Some(GraphPort::new(*node));
+        let noise = |frequency: f32| NoiseConfig {
+            seed: Some(3),
+            frequency: Some(frequency),
+            ..NoiseConfig::default()
+        };
+        let warp = || Box::new(WarpConfig::default());
+        let picture = || {
+            std::sync::Arc::new(Image2D::from_data(
+                4,
+                3,
+                (0..12).map(|i| i as f32 * 0.1).collect(),
+            ))
+        };
+        vec![
+            (
+                "Add",
+                one(|s| NodeKind::Add {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            (
+                "Subtract",
+                one(|s| NodeKind::Subtract {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            (
+                "Multiply",
+                one(|s| NodeKind::Multiply {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            (
+                "Divide",
+                one(|s| NodeKind::Divide {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            ("Sin", one(|s| NodeKind::Sin { a: port(&s[0]) })),
+            ("Cos", one(|s| NodeKind::Cos { a: port(&s[0]) })),
+            ("Abs", one(|s| NodeKind::Abs { a: port(&s[0]) })),
+            ("Sqrt", one(|s| NodeKind::Sqrt { a: port(&s[0]) })),
+            ("Floor", one(|s| NodeKind::Floor { a: port(&s[0]) })),
+            ("Fract", one(|s| NodeKind::Fract { a: port(&s[0]) })),
+            (
+                "Min",
+                one(|s| NodeKind::Min {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            (
+                "Max",
+                one(|s| NodeKind::Max {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            (
+                "Remap",
+                one(|s| NodeKind::Remap {
+                    a: port(&s[0]),
+                    from_start: -1.0,
+                    from_end: 1.0,
+                    to_start: 0.0,
+                    to_end: 10.0,
+                }),
+            ),
+            (
+                "Distance2D",
+                one(|s| NodeKind::Distance2D {
+                    x0: port(&s[0]),
+                    y0: port(&s[1]),
+                    x1: port(&s[3]),
+                    y1: port(&s[4]),
+                }),
+            ),
+            (
+                "Distance3D",
+                one(|s| NodeKind::Distance3D {
+                    x0: port(&s[0]),
+                    y0: port(&s[1]),
+                    z0: port(&s[2]),
+                    x1: port(&s[3]),
+                    y1: port(&s[4]),
+                    z1: port(&s[5]),
+                }),
+            ),
+            (
+                "Normalize3D",
+                one(|s| NodeKind::Normalize3D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                }),
+            ),
+            (
+                "Pow",
+                one(|s| NodeKind::Pow {
+                    a: port(&s[0]),
+                    b: port(&s[3]),
+                }),
+            ),
+            (
+                "Mix",
+                one(|s| NodeKind::Mix {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    t: port(&s[5]),
+                }),
+            ),
+            (
+                "Clamp",
+                one(|s| NodeKind::Clamp {
+                    a: port(&s[0]),
+                    min_v: port(&s[4]),
+                    max_v: port(&s[3]),
+                }),
+            ),
+            (
+                "Curve",
+                one(|s| NodeKind::Curve {
+                    a: port(&s[0]),
+                    curve: std::sync::Arc::new(Curve::from_points(vec![0.0, 10.0, 5.0])),
+                }),
+            ),
+            (
+                "Noise2D",
+                one(|s| NodeKind::Noise2D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    noise: noise(0.05),
+                }),
+            ),
+            (
+                "Noise3D",
+                one(|s| NodeKind::Noise3D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    noise: noise(0.05),
+                }),
+            ),
+            (
+                "Noise2DFast",
+                one(|s| NodeKind::Noise2D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    noise: noise(0.7),
+                }),
+            ),
+            (
+                "Noise3DFast",
+                one(|s| NodeKind::Noise3D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    noise: noise(0.7),
+                }),
+            ),
+            (
+                "NoiseGradient2D",
+                one(|s| NodeKind::NoiseGradient2D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    axis: WarpAxis::X,
+                    warp: warp(),
+                }),
+            ),
+            (
+                "NoiseGradient3D",
+                one(|s| NodeKind::NoiseGradient3D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    axis: WarpAxis::Z,
+                    warp: warp(),
+                }),
+            ),
+            (
+                "Spot2D",
+                one(|s| NodeKind::Spot2D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    radius: port(&s[3]),
+                    spot: SpotNoise::new(7, 8.0, 0.9).unwrap(),
+                }),
+            ),
+            (
+                "Spot3D",
+                one(|s| NodeKind::Spot3D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    radius: None,
+                    spot: SpotNoise::new(7, 8.0, 0.9).unwrap(),
+                }),
+            ),
+            (
+                "SdfPlane",
+                one(|s| NodeKind::SdfPlane {
+                    y: port(&s[1]),
+                    height: port(&s[5]),
+                }),
+            ),
+            (
+                "SdfBox",
+                one(|s| NodeKind::SdfBox {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    size_x: 3.0,
+                    size_y: 1.5,
+                    size_z: 2.0,
+                }),
+            ),
+            (
+                "SdfSphere",
+                one(|s| NodeKind::SdfSphere {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    radius: Some(GraphPort::new(s[4])),
+                }),
+            ),
+            (
+                "SdfTorus",
+                one(|s| NodeKind::SdfTorus {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    r1: 4.0,
+                    r2: 1.0,
+                }),
+            ),
+            (
+                "SdfUnion",
+                one(|s| NodeKind::SdfUnion {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            (
+                "SdfSubtract",
+                one(|s| NodeKind::SdfSubtract {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                }),
+            ),
+            (
+                "SdfSmoothUnion",
+                one(|s| NodeKind::SdfSmoothUnion {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    smoothness: 2.0,
+                }),
+            ),
+            (
+                "SdfSmoothSubtract",
+                one(|s| NodeKind::SdfSmoothSubtract {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    smoothness: 2.0,
+                }),
+            ),
+            (
+                "Image2D",
+                one(|s| NodeKind::Image2D {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    image: picture(),
+                }),
+            ),
+            (
+                "Expression",
+                one(|s| NodeKind::Expression {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    expr: std::sync::Arc::new(
+                        ExpressionNode::new("x + y * z", &[("x", 0), ("y", 1), ("z", 2)]).unwrap(),
+                    ),
+                }),
+            ),
+            (
+                "Stepify",
+                one(|s| NodeKind::Stepify {
+                    x: port(&s[0]),
+                    step: port(&s[3]),
+                }),
+            ),
+            (
+                "Wrap",
+                one(|s| NodeKind::Wrap {
+                    x: port(&s[0]),
+                    length: port(&s[3]),
+                }),
+            ),
+            (
+                "Select",
+                one(|s| NodeKind::Select {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    t: port(&s[2]),
+                    threshold: 0.5,
+                }),
+            ),
+            (
+                "Powi",
+                one(|s| NodeKind::Powi {
+                    x: port(&s[0]),
+                    power: 3,
+                }),
+            ),
+            (
+                "Smoothstep",
+                one(|s| NodeKind::Smoothstep {
+                    x: port(&s[0]),
+                    edge0: -1.0,
+                    edge1: 2.0,
+                }),
+            ),
+            (
+                "VectorComponent",
+                one(|s| NodeKind::VectorComponent {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    component: VectorComponent::X,
+                }),
+            ),
+            (
+                "ImageRepeat",
+                one(|s| NodeKind::ImageRepeat {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    image: picture(),
+                    filter: ImageFilter::Bilinear,
+                }),
+            ),
+            // A span that is zero to within epsilon gives zero, as does a step
+            // or a length that is zero.
+            (
+                "RemapNoSpan",
+                one(|s| NodeKind::Remap {
+                    a: port(&s[0]),
+                    from_start: 0.0,
+                    from_end: 1e-7,
+                    to_start: -3.0,
+                    to_end: 30.0,
+                }),
+            ),
+            (
+                "StepifyNoStep",
+                one(|s| NodeKind::Stepify {
+                    x: port(&s[0]),
+                    step: None,
+                }),
+            ),
+            (
+                "StepifyBackwards",
+                one(|s| NodeKind::Stepify {
+                    x: port(&s[0]),
+                    step: port(&s[4]),
+                }),
+            ),
+            (
+                "WrapNoLength",
+                one(|s| NodeKind::Wrap {
+                    x: port(&s[0]),
+                    length: None,
+                }),
+            ),
+            (
+                "PowiEven",
+                one(|s| NodeKind::Powi {
+                    x: port(&s[0]),
+                    power: 4,
+                }),
+            ),
+            (
+                "PowiNone",
+                one(|s| NodeKind::Powi {
+                    x: port(&s[0]),
+                    power: 0,
+                }),
+            ),
+            (
+                "SdfSmoothUnionNone",
+                one(|s| NodeKind::SdfSmoothUnion {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    smoothness: 0.0,
+                }),
+            ),
+            (
+                "SdfSmoothSubtractNone",
+                one(|s| NodeKind::SdfSmoothSubtract {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    smoothness: 0.0,
+                }),
+            ),
+            // Select of a tested value that is one number, below and above the threshold.
+            (
+                "SelectBelow",
+                one(|s| NodeKind::Select {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    t: port(&s[5]),
+                    threshold: 0.75,
+                }),
+            ),
+            (
+                "SelectAbove",
+                one(|s| NodeKind::Select {
+                    a: port(&s[0]),
+                    b: port(&s[1]),
+                    t: port(&s[3]),
+                    threshold: 0.75,
+                }),
+            ),
+            (
+                "ExpressionInputs",
+                one(|s| NodeKind::ExpressionInputs {
+                    inputs: vec![port(&s[0]), port(&s[1])],
+                    expr: std::sync::Arc::new(
+                        ExpressionNode::new("a - b", &[("a", 0), ("b", 1)]).unwrap(),
+                    ),
+                }),
+            ),
+        ]
+    }
+
+    /// What the compiled form gives at one point.
+    pub(super) fn compiled_at(graph: &Graph, x: f32, y: f32, z: f32) -> f32 {
+        let compiled = CompiledGraph::compile(graph).expect("compile");
+        compiled_point(&compiled, x, y, z)
+    }
+
+    /// What a compiled graph gives at one point.
+    pub(super) fn compiled_point(compiled: &CompiledGraph, x: f32, y: f32, z: f32) -> f32 {
+        let xs = [x];
+        let zs = [z];
+        let inputs = GraphInputs { x: &xs, y, z: &zs };
+        let mut scratch = CompiledScratch::new();
+        let mut outputs = Vec::new();
+        compiled.generate_slice(&inputs, 1, &mut scratch, &mut outputs, false);
+        outputs[0].1[0]
+    }
+}
+
+/// Every kind of node on its own, read by the interpreter and by the compiled
+/// form at the same points.
+#[cfg(test)]
+mod kind_parity_tests {
+    use super::kind_cases::{cases, compiled_at, one};
+    use super::*;
+
+    /// The SDF each form gives over the points: all their X and Z at each of
+    /// their Y.
+    fn both(graph: &Graph, points: &[(f32, f32, f32)]) -> (Vec<f32>, Vec<f32>) {
+        let xs: Vec<f32> = points.iter().map(|point| point.0).collect();
+        let zs: Vec<f32> = points.iter().map(|point| point.2).collect();
+        let compiled = CompiledGraph::compile(graph).expect("compile");
+        let (mut lazy, mut fast) = (Vec::new(), Vec::new());
+        for &(_, y, _) in points {
+            let inputs = GraphInputs { x: &xs, y, z: &zs };
+            let mut scratch = GraphScratch::new();
+            let mut outputs = Vec::new();
+            graph
+                .generate(&inputs, points.len(), &mut scratch, &mut outputs)
+                .expect("generate");
+            lazy.extend(outputs[0].1.iter().copied());
+            let mut scratch = CompiledScratch::new();
+            compiled.generate_slice(&inputs, points.len(), &mut scratch, &mut outputs, false);
+            fast.extend(outputs[0].1.iter().copied());
+        }
+        (lazy, fast)
+    }
+
+    /// A terrain runs the compiled form. For four kinds it gave something else
+    /// than the interpreter, which matches upstream: Fract of a negative
+    /// value, SdfBox past an edge, SdfSphere of a radius that is not
+    /// positive, and SdfSmoothUnion wherever its blend reaches.
+    #[test]
+    fn every_kind_reads_the_same_interpreted_and_compiled() {
+        let mut points = Vec::new();
+        for x in [-9.25f32, -3.5, -0.75, 0.0, 0.125, 2.5, 7.0] {
+            for y in [-4.5f32, -0.5, 0.0, 1.25, 6.0] {
+                for z in [-2.25f32, -0.5, 0.5, 3.75] {
+                    points.push((x, y, z));
+                }
+            }
+        }
+        let mut differing = Vec::new();
+        let cases = cases();
+        for (name, graph) in &cases {
+            let (lazy, fast) = both(graph, &points);
+            let worst = lazy
+                .iter()
+                .zip(&fast)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if worst > 0.0 {
+                differing.push((name, worst));
+            }
+        }
+        assert!(differing.is_empty(), "{differing:?}");
+    }
+
+    /// The same four, at the values upstream gives.
+    #[test]
+    fn four_kinds_give_upstream_values_in_the_compiled_form() {
+        // Fract is the part after the floor: 0.75 of -3.25, where Rust's
+        // `fract` gives the part cut off by the truncation, -0.25.
+        let fract = one(|s| NodeKind::Fract {
+            a: Some(GraphPort::new(s[0])),
+        });
+        assert_eq!(compiled_at(&fract, -3.25, 0.0, 0.0), 0.75);
+        assert_eq!(compiled_at(&fract, -0.25, 0.0, 0.0), 0.75);
+
+        // SdfBox is the Euclidean distance to the box. It was the greatest
+        // gap along one axis: 1 past the edge at (4, 2.5, 0) of a box of
+        // half-extents (3, 1.5, 2), where the edge is sqrt(2) away.
+        let the_box = one(|s| NodeKind::SdfBox {
+            x: Some(GraphPort::new(s[0])),
+            y: Some(GraphPort::new(s[1])),
+            z: Some(GraphPort::new(s[2])),
+            size_x: 3.0,
+            size_y: 1.5,
+            size_z: 2.0,
+        });
+        assert_eq!(compiled_at(&the_box, 0.0, 0.0, 0.0), -1.5);
+        assert_eq!(compiled_at(&the_box, 4.0, 0.0, 0.0), 1.0);
+        assert!((compiled_at(&the_box, 4.0, 2.5, 0.0) - 2.0f32.sqrt()).abs() < 1e-6);
+        assert!((compiled_at(&the_box, 4.0, 2.5, 3.0) - 3.0f32.sqrt()).abs() < 1e-6);
+
+        // SdfSphere takes its radius as it is: a negative one is a sphere
+        // every point is outside of. It was clamped to a hair above zero.
+        let inside_out = one(|s| NodeKind::SdfSphere {
+            x: Some(GraphPort::new(s[0])),
+            y: Some(GraphPort::new(s[1])),
+            z: Some(GraphPort::new(s[2])),
+            radius: Some(GraphPort::new(s[4])),
+        });
+        assert_eq!(compiled_at(&inside_out, 0.0, 0.0, 0.0), 2.5);
+        assert!((compiled_at(&inside_out, 3.0, 4.0, 0.0) - 7.5).abs() < 1e-5);
+
+        // SdfSmoothUnion is upstream's polynomial blend: `lerp(b, a, h)` less
+        // `s * h * (1 - h)`. Of 1 and 0 with a smoothness of 1 that is 0,
+        // where another blend gave -0.25. A smoothness that is not above 1e-4
+        // is the hard union, a negative one too.
+        let union_of = |smoothness: f32| {
+            one(move |s| NodeKind::SdfSmoothUnion {
+                a: Some(GraphPort::new(s[0])),
+                b: Some(GraphPort::new(s[1])),
+                smoothness,
+            })
+        };
+        assert_eq!(compiled_at(&union_of(1.0), 1.0, 0.0, 0.0), 0.0);
+        for smoothness in [-1.0f32, 0.0, 1e-5] {
+            assert_eq!(compiled_at(&union_of(smoothness), 1.0, 0.0, 0.0), 0.0);
+        }
+        // Where the blend reaches, it is less than both: `h` is 0.375 of 1
+        // and 0.75 with a smoothness of 1.
+        assert!((compiled_at(&union_of(1.0), 1.0, 0.75, 0.0) - 0.609_375).abs() < 1e-6);
+    }
+}
+
+/// The range the analysis gives over a box of positions has to hold every
+/// value the graph gives in that box: a block is filled without sampling where
+/// the range lies on one side of the iso-surface, so a range too narrow opens
+/// a hole.
+#[cfg(test)]
+mod range_soundness_tests {
+    use super::kind_cases::{cases, compiled_point, one};
+    use super::*;
+    use crate::math::Interval;
+
+    /// A small random generator, so a failure repeats.
+    struct Random(u64);
+
+    impl Random {
+        fn unit(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        }
+
+        /// Within `[-reach, reach]`.
+        fn signed(&mut self, reach: f32) -> f32 {
+            (self.unit() * 2.0 - 1.0) * reach
+        }
+
+        /// How far a box reaches from its middle: a hair, a voxel, a block, or
+        /// more than the world; nothing at all one time in ten.
+        fn reach(&mut self) -> f32 {
+            if self.unit() < 0.1 {
+                return 0.0;
+            }
+            let magnitude = (self.unit() * 7.5).floor() - 4.0;
+            10.0f32.powf(magnitude) * (1.0 + self.unit())
+        }
+    }
+
+    /// Holds what `graph` gives, and says how many of its ranges were finite.
+    fn holds(name: &str, graph: &Graph, seed: u64, failures: &mut Vec<String>) -> usize {
+        let compiled = CompiledGraph::compile(graph).expect("compile");
+        let mut random = Random(seed);
+        let (mut finite, mut samples) = (0, 0);
+        for _ in 0..120 {
+            let (cx, cy, cz) = (
+                random.signed(300.0),
+                random.signed(300.0),
+                random.signed(300.0),
+            );
+            let (rx, ry, rz) = (random.reach(), random.reach(), random.reach());
+            let box_x = Interval::new(cx - rx, cx + rx);
+            let box_y = Interval::new(cy - ry, cy + ry);
+            let box_z = Interval::new(cz - rz, cz + rz);
+            let range = compiled.analyze_range(box_x, box_y, box_z);
+            if !range.min.is_finite() && !range.max.is_finite() {
+                continue;
+            }
+            finite += 1;
+            for _ in 0..24 {
+                let x = cx + random.signed(rx);
+                let y = cy + random.signed(ry);
+                let z = cz + random.signed(rz);
+                let value = compiled_point(&compiled, x, y, z);
+                if value.is_nan() {
+                    continue;
+                }
+                samples += 1;
+                // The analysis and the evaluation may sum the same terms in
+                // another order: a few last bits are not a hole.
+                let slack = 1e-5
+                    * range
+                        .min
+                        .abs()
+                        .max(range.max.abs())
+                        .max(value.abs())
+                        .max(1.0);
+                if value < range.min - slack || value > range.max + slack {
+                    failures.push(format!(
+                        "{name}: {value} at ({x}, {y}, {z}) in ({box_x:?}, {box_y:?}, {box_z:?}), range {range:?}"
+                    ));
+                }
+            }
+        }
+        let _ = samples;
+        finite
+    }
+
+    #[test]
+    fn the_range_of_every_kind_holds_what_it_gives() {
+        let mut failures = Vec::new();
+        let mut whole = Vec::new();
+        let cases = cases();
+        for (name, graph) in &cases {
+            for seed in [1u64, 0x1234_5678_9abc_def0] {
+                let finite = holds(name, graph, seed, &mut failures);
+                if finite == 0 {
+                    whole.push(*name);
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // The kinds whose range is always the whole one: they have no analysis,
+        // and say so.
+        whole.sort_unstable();
+        whole.dedup();
+        assert_eq!(
+            whole,
+            [
+                "Expression",
+                "ExpressionInputs",
+                "Image2D",
+                "ImageRepeat",
+                "Normalize3D",
+                "Pow",
+            ]
+        );
+    }
+
+    /// A block has a range on one side of the iso-surface when it lies
+    /// entirely inside or outside a box, or in the hole of a torus: the
+    /// generator can then fill it without sampling.
+    #[test]
+    fn a_box_and_a_torus_have_a_range_over_a_block() {
+        let the_box = CompiledGraph::compile(&one(|s| NodeKind::SdfBox {
+            x: Some(GraphPort::new(s[0])),
+            y: Some(GraphPort::new(s[1])),
+            z: Some(GraphPort::new(s[2])),
+            size_x: 3.0,
+            size_y: 1.5,
+            size_z: 2.0,
+        }))
+        .unwrap();
+        let block = Interval::new(-1.0, 1.0);
+        let inside = the_box.analyze_range(block, block, block);
+        assert!(inside.max < 0.0, "{inside:?}");
+        let outside = the_box.analyze_range(Interval::new(10.0, 12.0), block, block);
+        assert!(outside.min > 0.0, "{outside:?}");
+        assert!(outside.contains_value(compiled_point(&the_box, 11.0, 0.5, 0.0)));
+
+        let torus = CompiledGraph::compile(&one(|s| NodeKind::SdfTorus {
+            x: Some(GraphPort::new(s[0])),
+            y: Some(GraphPort::new(s[1])),
+            z: Some(GraphPort::new(s[2])),
+            r1: 4.0,
+            r2: 1.0,
+        }))
+        .unwrap();
+        let hole = Interval::new(-0.5, 0.5);
+        let in_the_hole = torus.analyze_range(hole, hole, hole);
+        assert!(in_the_hole.min > 2.0, "{in_the_hole:?}");
+    }
+
+    /// Select gives the range of the input its tested value picks, when the
+    /// value lies on one side of the threshold over the whole block.
+    #[test]
+    fn select_takes_the_range_of_the_input_the_tested_value_picks() {
+        // What is tested: a constant of 0.5, a constant of 0.75, or Z. The
+        // node takes `a` where the value is below the threshold.
+        let (x, y, z) = (
+            Interval::new(2.0, 3.0),
+            Interval::new(-8.0, -6.0),
+            Interval::new(-3.0, -2.0),
+        );
+        for (tested, expected) in [(5usize, x), (3, y), (2, x)] {
+            let select = CompiledGraph::compile(&one(move |s| NodeKind::Select {
+                a: Some(GraphPort::new(s[0])),
+                b: Some(GraphPort::new(s[1])),
+                t: Some(GraphPort::new(s[tested])),
+                threshold: 0.75,
+            }))
+            .unwrap();
+            assert_eq!(select.analyze_range(x, y, z), expected, "tested {tested}");
+        }
+    }
+
+    /// A box that reaches past every number has a range that does too: it is
+    /// never one side of the iso-surface alone.
+    #[test]
+    fn an_endless_box_never_lies_on_one_side_alone() {
+        let graph = one(|s| NodeKind::SdfSphere {
+            x: Some(GraphPort::new(s[0])),
+            y: Some(GraphPort::new(s[1])),
+            z: Some(GraphPort::new(s[2])),
+            radius: None,
+        });
+        let compiled = CompiledGraph::compile(&graph).unwrap();
+        let whole = Interval::infinity();
+        // The sphere has a radius of 1, so its distance is at least -1; a
+        // half-line that keeps one away from it makes it 0.
+        for (x, y, z, least) in [
+            (whole, Interval::single(0.0), Interval::single(0.0), -1.0),
+            (Interval::single(0.0), whole, Interval::single(0.0), -1.0),
+            (Interval::single(0.0), Interval::single(0.0), whole, -1.0),
+            (
+                Interval::new(0.0, f32::INFINITY),
+                Interval::single(1.0),
+                Interval::single(0.0),
+                0.0,
+            ),
+            (
+                Interval::single(0.0),
+                Interval::new(f32::NEG_INFINITY, 0.0),
+                Interval::single(0.0),
+                -1.0,
+            ),
+        ] {
+            let range = compiled.analyze_range(x, y, z);
+            assert!(
+                (range.min - least).abs() < 1e-6 && range.max == f32::INFINITY,
+                "{range:?}, least {least}"
+            );
+        }
     }
 }

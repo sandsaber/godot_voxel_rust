@@ -7595,13 +7595,15 @@ mod graph_modifier_depth_parity {
         );
     }
 
-    /// A graph with SdfSmoothUnion at non-zero smoothness differs from hard union.
+    /// A graph with SdfSmoothUnion blends where its operands are within the
+    /// smoothness of each other, and is the hard union elsewhere: upstream's
+    /// `lerp(b, a, h) - s * h * (1 - h)` with `h = 0.5 + 0.5 * (b - a) / s`.
     #[test]
     fn smooth_union_nonzero_differs_from_hard() {
-        fn run_graph(smoothness: f32) -> f32 {
+        fn run_graph(a: f32, b: f32, smoothness: f32) -> f32 {
             let mut g = Graph::new();
-            let na = g.push(NodeKind::Constant(-1.0));
-            let nb = g.push(NodeKind::Constant(1.0));
+            let na = g.push(NodeKind::Constant(a));
+            let nb = g.push(NodeKind::Constant(b));
             let u = g.push(NodeKind::SdfSmoothUnion {
                 a: Some(GraphPort {
                     node: na,
@@ -7632,12 +7634,14 @@ mod graph_modifier_depth_parity {
                 .and_then(|(_, v)| v.into_iter().next())
                 .unwrap()
         }
-        let hard = run_graph(0.0);
-        let smooth = run_graph(1.0);
-        assert!(
-            (hard - smooth).abs() > 1e-6,
-            "smooth(1) should differ from hard: {hard} vs {smooth}"
-        );
+        // Within the smoothness: less than both. `h` is 0.75, so
+        // `0.25 - 0.5 * 0.75 - 0.75 * 0.25`.
+        let blended = run_graph(-0.25, 0.25, 1.0);
+        assert!((blended - -0.3125).abs() < 1e-6, "{blended}");
+        assert_eq!(run_graph(-0.25, 0.25, 0.0), -0.25);
+        // Further apart than the smoothness, or with none: the hard union.
+        assert_eq!(run_graph(-1.0, 1.0, 1.0), -1.0);
+        assert_eq!(run_graph(-1.0, 1.0, 0.0), -1.0);
     }
 }
 

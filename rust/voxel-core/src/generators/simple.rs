@@ -413,6 +413,23 @@ impl Curve {
         Self::from_points((0..n).map(|i| i as f32 / (n - 1) as f32).collect())
     }
 
+    /// What the curve gives for an argument within `[from, to]`: every sample
+    /// of it lies in the range. `sample` clamps its argument and interpolates
+    /// between two neighbouring points, so the least and the greatest of the
+    /// points the span reaches hold everything in between.
+    pub fn range(&self, from: f32, to: f32) -> (f32, f32) {
+        let count = self.points.len();
+        let index = |t: f32| funcs::clamp(t, 0.0, 1.0) * (count - 1) as f32;
+        let first = (index(from) as usize).min(count - 1);
+        let last = ((index(to) as usize) + 1).min(count - 1);
+        let (mut least, mut greatest) = (self.points[first], self.points[first]);
+        for point in &self.points[first..=last] {
+            least = least.min(*point);
+            greatest = greatest.max(*point);
+        }
+        (least, greatest)
+    }
+
     /// `sample_baked(t)` — linear interpolation of the baked points. `t` is
     /// clamped to `[0, 1]`. Matches Godot `Curve::sample_baked`.
     pub fn sample(&self, t: f32) -> f32 {

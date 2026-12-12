@@ -8,6 +8,7 @@
 //! Sign convention matches the engine: negative = inside the solid.
 
 use super::funcs;
+use super::interval::{self as iv, Interval};
 use super::vector2::{math as v2, Vector2f};
 use super::vector3::{math as v3, Vector3f};
 
@@ -29,10 +30,46 @@ pub fn sdf_box(pos: Vector3f, extents: Vector3f) -> f32 {
     outside + inside
 }
 
+/// `sdf_box` over intervals: every `sdf_box` of a position within `(x, y, z)`
+/// of a box of half-extents `(sx, sy, sz)` lies in it. Matches the interval
+/// `sdf_box`.
+pub fn sdf_box_interval(
+    x: Interval,
+    y: Interval,
+    z: Interval,
+    sx: Interval,
+    sy: Interval,
+    sz: Interval,
+) -> Interval {
+    let dx = iv::abs(x) - sx;
+    let dy = iv::abs(y) - sy;
+    let dz = iv::abs(z) - sz;
+    let nothing = Interval::single(0.0);
+    iv::min_interval(iv::max_interval(dx, iv::max_interval(dy, dz)), nothing)
+        + iv::get_length3(
+            iv::max_interval(dx, nothing),
+            iv::max_interval(dy, nothing),
+            iv::max_interval(dz, nothing),
+        )
+}
+
 /// SDF of a sphere: `distance(pos, center) - radius`. Matches `sdf_sphere`.
 #[inline]
 pub fn sdf_sphere(pos: Vector3f, center: Vector3f, radius: f32) -> f32 {
     v3::distance(pos, center) - radius
+}
+
+/// `sdf_torus` over intervals: every `sdf_torus` of a position within
+/// `(x, y, z)` of a torus lies in it. Matches the interval `sdf_torus`.
+pub fn sdf_torus_interval(
+    x: Interval,
+    y: Interval,
+    z: Interval,
+    r0: Interval,
+    r1: Interval,
+) -> Interval {
+    let qx = iv::get_length2(x, z) - r0;
+    iv::get_length2(qx, y) - r1
 }
 
 /// SDF of an infinite plane. `plane_d = dot(plane_normal, point_in_plane)`.

@@ -347,6 +347,16 @@ pub fn sin(i: Interval) -> Interval {
     }
 }
 
+/// `cos` over an interval. Matches `cos` (the whole of `[-1, 1]` for a range).
+#[inline]
+pub fn cos(i: Interval) -> Interval {
+    if i.is_single_value() {
+        Interval::single(funcs::cos_f32(i.min))
+    } else {
+        Interval::new(-1.0, 1.0)
+    }
+}
+
 /// `atan` over an interval (monotonic). Matches `atan`.
 #[inline]
 pub fn atan(t: Interval) -> Interval {
@@ -369,15 +379,23 @@ pub fn round(i: Interval) -> Interval {
     Interval::new(funcs::floor_f32(i.min + 0.5), funcs::floor_f32(i.max + 0.5))
 }
 
-/// `snapped` to a step. Matches `snapped`.
+/// `snapped` to a step. Matches `snapped`: a step of zero leaves the value as
+/// it is, as `snapped` does.
 #[inline]
 pub fn snapped(value: Interval, step: Interval) -> Interval {
+    if step.is_single_value() && step.min == 0.0 {
+        return value;
+    }
     floor(value / step + Interval::single(0.5)) * step
 }
 
-/// `wrapf`. Matches `wrapf`.
+/// `wrapf`. Matches `wrapf`: a length that is zero to within epsilon gives
+/// zero, as `wrapf` does.
 #[inline]
 pub fn wrapf(x: Interval, d: Interval) -> Interval {
+    if d.is_single_value() && funcs::is_zero_approx(d.min) {
+        return Interval::single(0.0);
+    }
     x - d * floor(x / d)
 }
 
@@ -447,22 +465,21 @@ pub fn get_length3(x: Interval, y: Interval, z: Interval) -> Interval {
     sqrt(squared(x) + squared(y) + squared(z))
 }
 
-/// Integer power of an interval. Matches `powi`.
+/// Integer power of an interval. Matches `powi`. The ends are multiplied out
+/// as [`crate::generators::graph`] takes a power, so a value lies in the range
+/// to the bit.
 pub fn powi(x: Interval, pi: i32) -> Interval {
-    if pi >= 0 {
-        let pf = pi as f32;
-        if pi % 2 == 1 {
+    if let Ok(power) = u32::try_from(pi) {
+        let power_of = |value: f32| funcs::powi_multiplied(value, power);
+        if power % 2 == 1 {
             // Odd: ascending.
-            Interval::new(funcs::pow_f32(x.min, pf), funcs::pow_f32(x.max, pf))
+            Interval::new(power_of(x.min), power_of(x.max))
         } else if x.min < 0.0 && x.max > 0.0 {
-            Interval::new(
-                0.0,
-                funcs::max(funcs::pow_f32(x.min, pf), funcs::pow_f32(x.max, pf)),
-            )
+            Interval::new(0.0, funcs::max(power_of(x.min), power_of(x.max)))
         } else if x.max <= 0.0 {
-            Interval::new(funcs::pow_f32(x.max, pf), funcs::pow_f32(x.min, pf))
+            Interval::new(power_of(x.max), power_of(x.min))
         } else {
-            Interval::new(funcs::pow_f32(x.min, pf), funcs::pow_f32(x.max, pf))
+            Interval::new(power_of(x.min), power_of(x.max))
         }
     } else {
         // Negative integer powers not implemented.

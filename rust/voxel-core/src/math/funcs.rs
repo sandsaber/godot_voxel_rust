@@ -406,6 +406,18 @@ pub fn atan2_f32(y: f32, x: f32) -> f32 {
 pub fn pow_f32(x: f32, y: f32) -> f32 {
     f32::powf(x, y)
 }
+
+/// `x` to a non-negative integer power, multiplied out: `1` for a power of
+/// zero. The graph's Powi node takes a power this way, and the range it gives
+/// over an interval takes its ends the same way, so the two agree to the bit.
+#[inline]
+pub fn powi_multiplied(x: f32, power: u32) -> f32 {
+    let mut value = 1.0;
+    for _ in 0..power {
+        value *= x;
+    }
+    value
+}
 #[inline]
 pub fn exp_f32(x: f32) -> f32 {
     f32::exp(x)
