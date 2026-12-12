@@ -13,6 +13,7 @@
 //! parameter defaults, and every one of them lowers to what the runtime
 //! computes.
 
+use crate::generators::graph::generator_graph::MAX_WEIGHT_OUTPUTS;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -2342,6 +2343,12 @@ fn legacy_draft(kind: &NodeKind) -> Result<LegacyDraft, String> {
             ..single(NODE_SDF_SMOOTH_SUBTRACT, vec![*a, *b])
         },
         NodeKind::OutputSdf { a } => single(NODE_OUTPUT_SDF, vec![*a]),
+        NodeKind::OutputType { a } => single(NODE_OUTPUT_TYPE, vec![*a]),
+        NodeKind::OutputSingleTexture { a } => single(NODE_OUTPUT_SINGLE_TEXTURE, vec![*a]),
+        NodeKind::OutputWeight { a, layer } => LegacyDraft {
+            params: vec![int_param(i64::from(*layer))],
+            ..single(NODE_OUTPUT_WEIGHT, vec![*a])
+        },
         // The first model clamps its samples at the edges; only images it
         // fills with one value come from it, which read the same either way.
         NodeKind::Image2D { x, y, image } => LegacyDraft {
@@ -3082,28 +3089,124 @@ impl<'a> Lowering<'a> {
         Ok(outputs)
     }
 
-    /// Lower the top graph: what feeds each of its SDF outputs. With
-    /// `eager`, every other node too, and a node that cannot be lowered and
-    /// feeds nothing is left out without a word.
+    /// Lower the top graph: what feeds each of its outputs. With `eager`,
+    /// every other node too, and a node that cannot be lowered and feeds
+    /// nothing is left out without a word.
+    ///
+    /// Upstream's rules on the outputs: one SDF output, one type output, and
+    /// either weight outputs, each on its own layer of the sixteen, or one
+    /// single texture. One of the first two is required. The weight outputs
+    /// are lowered by layer, for determinism.
     fn lower_top(&mut self, function: &GraphFunction, eager: bool) -> Result<(), FunctionError> {
         let mut frame = Frame::new(function, Vec::new());
         frame.top = true;
-        let mut sdf_outputs = 0usize;
+        let (mut sdf, mut type_output, mut single_texture) = (None, None, None);
+        let mut weights: Vec<(u8, u32)> = Vec::new();
         for index in 0..function.nodes().len() {
             let node = &function.nodes()[index];
-            if node.type_id != NODE_OUTPUT_SDF {
-                continue;
+            match node.type_id {
+                NODE_OUTPUT_SDF => {
+                    if sdf.is_some() {
+                        return Err(FunctionError::new(
+                            Some(node.id),
+                            "Multiple SDF outputs are not supported",
+                        ));
+                    }
+                    sdf = Some(node.id);
+                }
+                NODE_OUTPUT_TYPE => {
+                    if type_output.is_some() {
+                        return Err(FunctionError::new(
+                            Some(node.id),
+                            "Multiple TYPE outputs are not supported",
+                        ));
+                    }
+                    type_output = Some(node.id);
+                }
+                NODE_OUTPUT_SINGLE_TEXTURE => {
+                    if single_texture.is_some() {
+                        return Err(FunctionError::new(
+                            Some(node.id),
+                            "Multiple SINGLE_TEXTURE outputs are not supported",
+                        ));
+                    }
+                    single_texture = Some(node.id);
+                }
+                NODE_OUTPUT_WEIGHT => {
+                    if weights.len() >= MAX_WEIGHT_OUTPUTS {
+                        return Err(FunctionError::new(
+                            Some(node.id),
+                            format!("Cannot use more than {MAX_WEIGHT_OUTPUTS} weight outputs"),
+                        ));
+                    }
+                    let layer = param_int(node, 0, 0);
+                    if layer < 0 {
+                        return Err(FunctionError::new(
+                            Some(node.id),
+                            "Cannot use negative layer index in weight output",
+                        ));
+                    }
+                    if layer >= MAX_WEIGHT_OUTPUTS as i64 {
+                        return Err(FunctionError::new(
+                            Some(node.id),
+                            format!("Weight layers cannot exceed {MAX_WEIGHT_OUTPUTS}"),
+                        ));
+                    }
+                    if weights.iter().any(|(used, _)| i64::from(*used) == layer) {
+                        return Err(FunctionError::new(
+                            Some(node.id),
+                            format!(
+                                "Only one weight output node can use layer index {layer}, found duplicate"
+                            ),
+                        ));
+                    }
+                    weights.push((layer as u8, node.id));
+                }
+                _ => {}
             }
-            sdf_outputs += 1;
-            if sdf_outputs > 1 {
+        }
+        if let (Some(node), true) = (single_texture, !weights.is_empty()) {
+            return Err(FunctionError::new(
+                Some(node),
+                "Using both OutputWeight nodes and an OutputSingleTexture node is not allowed",
+            ));
+        }
+        if sdf.is_none() && type_output.is_none() {
+            if single_texture.is_some() || !weights.is_empty() {
                 return Err(FunctionError::new(
-                    Some(node.id),
-                    "Multiple SDF outputs are not supported",
+                    None,
+                    "An SDF or TYPE output is required for the graph to be valid.",
                 ));
             }
+            // No output at all: an empty graph, which the host decides on.
+            if eager {
+                for node in function.nodes() {
+                    let _ = self.resolve(&mut frame, node.id, 0);
+                }
+            }
+            return Ok(());
+        }
+        for (node_id, kind) in [(sdf, 0u8), (type_output, 1), (single_texture, 2)]
+            .into_iter()
+            .filter_map(|(node_id, kind)| node_id.map(|node_id| (node_id, kind)))
+        {
+            let node = function.node(node_id).expect("an output of the function");
             let source = self.input(&mut frame, node, 0)?;
             let a = self.port(source, 0.0);
-            self.graph.push(NodeKind::OutputSdf { a });
+            let output = match kind {
+                0 => NodeKind::OutputSdf { a },
+                1 => NodeKind::OutputType { a },
+                _ => NodeKind::OutputSingleTexture { a },
+            };
+            self.graph.push(output);
+        }
+        weights.sort_unstable();
+        for (_, node_id) in weights {
+            let node = function.node(node_id).expect("an output of the function");
+            let source = self.input(&mut frame, node, 0)?;
+            let a = self.port(source, 0.0);
+            let layer = param_int(node, 0, 0) as u8;
+            self.graph.push(NodeKind::OutputWeight { a, layer });
         }
         if eager {
             for node in function.nodes() {
@@ -4136,14 +4239,235 @@ mod tests {
             lower(&function, &NoFunctions).unwrap_err(),
             FunctionError::new(Some(second), "Multiple SDF outputs are not supported")
         );
-        // An output of another kind changes nothing here.
+        // An output of another kind is lowered beside the SDF one: here a
+        // weight of layer 0, which nothing feeds. A comment and a preview
+        // are not outputs.
         function.remove_node(second).unwrap();
         function
             .create_node(NODE_OUTPUT_WEIGHT, [0.0; 2], 0)
             .unwrap();
         function.create_node(NODE_COMMENT, [0.0; 2], 0).unwrap();
         function.create_node(NODE_SDF_PREVIEW, [0.0; 2], 0).unwrap();
-        assert_eq!(lower(&function, &NoFunctions).unwrap().nodes().len(), 1);
+        let lowered = lower(&function, &NoFunctions).unwrap();
+        assert_eq!(lowered.nodes().len(), 2);
+        assert_eq!(
+            lowered
+                .nodes()
+                .iter()
+                .filter_map(|node| node.kind.output_kind())
+                .collect::<Vec<_>>(),
+            [GraphOutput::Sdf, GraphOutput::Weight(0)]
+        );
+    }
+
+    #[test]
+    fn outputs_follow_upstreams_rules() {
+        let single = |function: &mut GraphFunction, type_id: u32| {
+            function.create_node(type_id, [0.0; 2], 0).unwrap()
+        };
+        let weight = |function: &mut GraphFunction, layer: i64| {
+            let id = function
+                .create_node(NODE_OUTPUT_WEIGHT, [0.0; 2], 0)
+                .unwrap();
+            function
+                .set_node_param(id, 0, ParamValue::Int(layer), &NoFunctions)
+                .unwrap();
+            id
+        };
+
+        // One type output, and one single texture. Upstream reports the
+        // second single texture with the type's message; the port says which.
+        let mut function = GraphFunction::new();
+        single(&mut function, NODE_OUTPUT_SDF);
+        let first_type = single(&mut function, NODE_OUTPUT_TYPE);
+        let second_type = single(&mut function, NODE_OUTPUT_TYPE);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(Some(second_type), "Multiple TYPE outputs are not supported")
+        );
+        function.remove_node(first_type).unwrap();
+        function.remove_node(second_type).unwrap();
+        let first_single = single(&mut function, NODE_OUTPUT_SINGLE_TEXTURE);
+        let second_single = single(&mut function, NODE_OUTPUT_SINGLE_TEXTURE);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(
+                Some(second_single),
+                "Multiple SINGLE_TEXTURE outputs are not supported"
+            )
+        );
+        function.remove_node(second_single).unwrap();
+
+        // A single texture and weight outputs cannot both be.
+        let weight_three = weight(&mut function, 3);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(
+                Some(first_single),
+                "Using both OutputWeight nodes and an OutputSingleTexture node is not allowed"
+            )
+        );
+        function.remove_node(first_single).unwrap();
+
+        // Each weight on its own layer, among sixteen.
+        function.remove_node(weight_three).unwrap();
+        let negative = weight(&mut function, -1);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(
+                Some(negative),
+                "Cannot use negative layer index in weight output"
+            )
+        );
+        function.remove_node(negative).unwrap();
+        let past = weight(&mut function, 16);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(Some(past), "Weight layers cannot exceed 16")
+        );
+        function.remove_node(past).unwrap();
+        let first = weight(&mut function, 3);
+        let second = weight(&mut function, 3);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(
+                Some(second),
+                "Only one weight output node can use layer index 3, found duplicate"
+            )
+        );
+        function.remove_node(first).unwrap();
+        function.remove_node(second).unwrap();
+        for layer in 0..16 {
+            weight(&mut function, layer);
+        }
+        let too_many = weight(&mut function, 7);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(Some(too_many), "Cannot use more than 16 weight outputs")
+        );
+    }
+
+    #[test]
+    fn the_other_outputs_lower_by_what_feeds_them() {
+        use crate::generators::graph::GraphOutput;
+        // Weights by layer, whatever order they come in; a type output and a
+        // single texture read what feeds them.
+        let mut function = GraphFunction::new();
+        let x = function.create_node(NODE_INPUT_X, [0.0; 2], 0).unwrap();
+        let y = function.create_node(NODE_INPUT_Y, [0.0; 2], 0).unwrap();
+        let constant = constant(&mut function, 4.5);
+        let mut weight_ids = Vec::new();
+        for (layer, source) in [(9, x), (2, y), (5, constant)] {
+            let id = function
+                .create_node(NODE_OUTPUT_WEIGHT, [0.0; 2], 0)
+                .unwrap();
+            function
+                .set_node_param(id, 0, ParamValue::Int(layer), &NoFunctions)
+                .unwrap();
+            function.add_connection(source, 0, id, 0).unwrap();
+            weight_ids.push((layer, id));
+        }
+        let kind = function.create_node(NODE_OUTPUT_TYPE, [0.0; 2], 0).unwrap();
+        function.add_connection(y, 0, kind, 0).unwrap();
+        let sdf = function.create_node(NODE_OUTPUT_SDF, [0.0; 2], 0).unwrap();
+        function.add_connection(x, 0, sdf, 0).unwrap();
+        let lowered = lower(&function, &NoFunctions).unwrap();
+        let outputs = lowered
+            .nodes()
+            .iter()
+            .filter_map(|node| node.kind.output_kind())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outputs,
+            [
+                GraphOutput::Sdf,
+                GraphOutput::Type,
+                GraphOutput::Weight(2),
+                GraphOutput::Weight(5),
+                GraphOutput::Weight(9)
+            ]
+        );
+        for (_, id) in weight_ids {
+            function.remove_node(id).unwrap();
+        }
+        let texture = function
+            .create_node(NODE_OUTPUT_SINGLE_TEXTURE, [0.0; 2], 0)
+            .unwrap();
+        function.add_connection(constant, 0, texture, 0).unwrap();
+        assert_eq!(
+            lower(&function, &NoFunctions)
+                .unwrap()
+                .nodes()
+                .iter()
+                .filter_map(|node| node.kind.output_kind())
+                .collect::<Vec<_>>(),
+            [
+                GraphOutput::Sdf,
+                GraphOutput::Type,
+                GraphOutput::SingleTexture
+            ]
+        );
+
+        // An SDF or a type output is required.
+        function.remove_node(sdf).unwrap();
+        function.remove_node(kind).unwrap();
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(
+                None,
+                "An SDF or TYPE output is required for the graph to be valid."
+            )
+        );
+        function.remove_node(texture).unwrap();
+        let id = function
+            .create_node(NODE_OUTPUT_WEIGHT, [0.0; 2], 0)
+            .unwrap();
+        function.add_connection(constant, 0, id, 0).unwrap();
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(
+                None,
+                "An SDF or TYPE output is required for the graph to be valid."
+            )
+        );
+        // A type output alone is a graph.
+        let kind = function.create_node(NODE_OUTPUT_TYPE, [0.0; 2], 0).unwrap();
+        function.add_connection(x, 0, kind, 0).unwrap();
+        let lowered = lower(&function, &NoFunctions).unwrap();
+        assert_eq!(
+            lowered
+                .nodes()
+                .iter()
+                .filter_map(|node| node.kind.output_kind())
+                .collect::<Vec<_>>(),
+            [GraphOutput::Type, GraphOutput::Weight(0)]
+        );
+        // What it gives: the type is x, the weight is the constant.
+        let compiled = CompiledGraph::compile(&lowered).unwrap();
+        let (xs, zs) = ([7.0], [0.0]);
+        let mut out = Vec::new();
+        compiled.generate_slice(
+            &GraphInputs {
+                x: &xs,
+                y: 0.0,
+                z: &zs,
+            },
+            1,
+            &mut CompiledScratch::new(),
+            &mut out,
+            false,
+        );
+        assert_eq!(
+            out,
+            [
+                (GraphOutput::Type, vec![7.0]),
+                (GraphOutput::Weight(0), vec![4.5])
+            ]
+        );
+        // With no output at all, the graph lowers to nothing.
+        function.remove_node(kind).unwrap();
+        function.remove_node(id).unwrap();
+        assert!(lower(&function, &NoFunctions).unwrap().nodes().is_empty());
     }
 
     #[test]

@@ -4661,14 +4661,12 @@ pub struct VoxelGeneratorGraphGD {
     // Pinned VoxelGeneratorGraph members (upstream VoxelGeneratorGraph.xml).
     // -----------------------------------------------------------------
     /// How the generator fills a block: `sdf_clip_threshold`, `use_subdivision`,
-    /// `subdivision_size`, `use_xz_caching` and `debug_block_clipping`, with
-    /// upstream's defaults. Shared with every generator a terrain builds from
-    /// this resource (see `create_core_generator`), which reads them at each
-    /// block: one changed while the terrain runs holds from the next block on.
+    /// `subdivision_size`, `use_xz_caching`, `debug_block_clipping` and
+    /// `texture_mode`, with upstream's defaults. Shared with every generator a
+    /// terrain builds from this resource (see `create_core_generator`), which
+    /// reads them at each block: one changed while the terrain runs holds from
+    /// the next block on.
     settings: Arc<GraphGeneratorSettings>,
-    /// Pinned `texture_mode` (stored; the graph produces no texture outputs
-    /// yet, so either mode gives the same voxels).
-    texture_mode_value: i64,
     /// Pinned `use_optimized_execution_map` (stored; the compiled graph
     /// already leaves out the nodes no output reads, and skips none per area).
     use_optimized_execution_map_value: bool,
@@ -4712,7 +4710,6 @@ impl IResource for VoxelGeneratorGraphGD {
             graph_data: PhantomVar::default(),
             // Pinned upstream defaults (VoxelGeneratorGraph.xml).
             settings: Arc::new(GraphGeneratorSettings::new()),
-            texture_mode_value: 0,
             use_optimized_execution_map_value: true,
             debug_block_clipping: PhantomVar::default(),
             sdf_clip_threshold: PhantomVar::default(),
@@ -5075,21 +5072,22 @@ impl VoxelGeneratorGraphGD {
         self.settings.set_subdivision_size(size);
     }
 
-    /// Pinned `texture_mode` getter (enum `TextureMode`).
+    /// Pinned `texture_mode` getter (enum `TextureMode`): how the texture
+    /// outputs of the graph are stored.
     #[func]
     fn get_texture_mode(&self) -> i64 {
-        self.texture_mode_value
+        self.settings.texture_mode().value()
     }
 
     #[func]
     fn set_texture_mode(&mut self, mode: i64) {
-        if validate_graph_texture_mode(mode).is_err() {
+        let Some(mode) = voxel_core::generators::graph::TextureMode::from_value(mode) else {
             godot_error!(
                 "VoxelGeneratorGraph.set_texture_mode: value must be TEXTURE_MODE_MIXEL4 (0) or TEXTURE_MODE_SINGLE (1)"
             );
             return;
-        }
-        self.texture_mode_value = mode;
+        };
+        self.settings.set_texture_mode(mode);
     }
 
     /// Pinned `use_optimized_execution_map` getter. Stored faithfully; the
@@ -5708,17 +5706,7 @@ fn validate_graph_finite_float(value: f32) -> Result<f32, &'static str> {
     Ok(value)
 }
 
-/// `texture_mode` accepts exactly the two pinned `TextureMode` values.
-fn validate_graph_texture_mode(mode: i64) -> Result<i64, &'static str> {
-    if mode == VoxelGeneratorGraphGD::TEXTURE_MODE_MIXEL4
-        || mode == VoxelGeneratorGraphGD::TEXTURE_MODE_SINGLE
-    {
-        return Ok(mode);
-    }
-    Err("value must be TEXTURE_MODE_MIXEL4 (0) or TEXTURE_MODE_SINGLE (1)")
-}
-
-/// Parse the compact interchange produced / accepted by `set_graph_json`.
+// Parse the compact interchange produced / accepted by `set_graph_json`.
 /// Format: `{"nodes":[{"kind":"InputX"},{"kind":"Constant","value":10},
 /// {"kind":"SdfSphere","a":0,"b":1,"c":2,"d":3},{"kind":"OutputSdf","a":4}]}`.
 fn parse_graph_json(text: &str) -> Result<voxel_core::generators::graph::Graph, String> {
@@ -6078,8 +6066,7 @@ mod graph_generator_tests {
     use super::{
         graph_compile_error_report, graph_debug_analyze_range,
         graph_measure_microseconds_per_voxel, graph_raycast_sdf_approx, sample_compiled_sdf,
-        validate_graph_finite_float, validate_graph_texture_mode, waves_preset_graph,
-        VoxelGeneratorGraphGD,
+        validate_graph_finite_float, waves_preset_graph, VoxelGeneratorGraphGD,
     };
     use voxel_core::generators::graph::function::{GraphFunction, NoFunctions};
     use voxel_core::generators::graph::{
@@ -6281,13 +6268,14 @@ mod graph_generator_tests {
 
     #[test]
     fn generator_graph_texture_mode_constants_match_pinned_values() {
+        use voxel_core::generators::graph::TextureMode;
         assert_eq!(VoxelGeneratorGraphGD::TEXTURE_MODE_MIXEL4, 0);
         assert_eq!(VoxelGeneratorGraphGD::TEXTURE_MODE_SINGLE, 1);
-        // The texture-mode validator accepts exactly those two values.
-        assert_eq!(validate_graph_texture_mode(0), Ok(0));
-        assert_eq!(validate_graph_texture_mode(1), Ok(1));
-        assert!(validate_graph_texture_mode(2).is_err());
-        assert!(validate_graph_texture_mode(-1).is_err());
+        // The texture mode is one of exactly those two values.
+        assert_eq!(TextureMode::from_value(0), Some(TextureMode::Mixel4));
+        assert_eq!(TextureMode::from_value(1), Some(TextureMode::Single));
+        assert_eq!(TextureMode::from_value(2), None);
+        assert_eq!(TextureMode::from_value(-1), None);
     }
 
     #[test]

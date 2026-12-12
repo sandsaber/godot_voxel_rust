@@ -41,12 +41,14 @@ func _ready() -> void:
 	parameters()
 	resources()
 	sphere_heightmap()
+	other_outputs()
 	noise_nodes()
 	function_nodes()
 	graph_data_round_trips()
 	block_clipping()
 	await terrain_generates_from_the_graph()
 	await tuning_holds_for_the_terrain()
+	await blocky_terrain_from_a_graph()
 	first_model()
 	var left := DirAccess.get_files_at(DIRECTORY)
 	for file in left:
@@ -491,6 +493,238 @@ func sphere_heightmap() -> void:
 		and _near(areas.compile_and_sample(44.0, 0.0, 5.0), 9.0),
 		"which is what it reads there"
 	)
+
+
+## The node that gives a source: a constant, or the world x.
+func _source(function: VoxelGraphFunction, what: String) -> int:
+	if what == "x":
+		return function.create_node(function.NODE_INPUT_X, Vector2.ZERO, 0)
+	var constant: int = function.create_node(function.NODE_CONSTANT, Vector2.ZERO, 0)
+	function.set_node_param(constant, 0, what.to_float())
+	return constant
+
+
+## A generator over ground at `y = 10`, with an SDF output unless the last
+## argument is false, a type output reading `kind`, a single texture reading
+## `texture`, and weight outputs reading each `layer, source` of `weights`.
+## An empty string leaves that output out.
+func _ground_generator(kind: String, texture: String, weights: Array, with_sdf: bool = true) -> VoxelGeneratorGraph:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var y: int = function.create_node(function.NODE_INPUT_Y, Vector2.ZERO, 0)
+	var ground: int = function.create_node(function.NODE_SDF_PLANE, Vector2.ZERO, 0)
+	function.set_node_default_input(ground, 1, 10.0)
+	function.add_connection(y, 0, ground, 0)
+	if with_sdf:
+		var sdf: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+		function.add_connection(ground, 0, sdf, 0)
+	if kind != "":
+		var type_node: int = function.create_node(function.NODE_OUTPUT_TYPE, Vector2.ZERO, 0)
+		function.add_connection(_source(function, kind), 0, type_node, 0)
+	if texture != "":
+		var texture_node: int = function.create_node(function.NODE_OUTPUT_SINGLE_TEXTURE, Vector2.ZERO, 0)
+		function.add_connection(_source(function, texture), 0, texture_node, 0)
+	for entry in weights:
+		var weight_node: int = function.create_node(function.NODE_OUTPUT_WEIGHT, Vector2.ZERO, 0)
+		function.set_node_param_by_name(weight_node, "layer", int(entry[0]))
+		function.add_connection(_source(function, entry[1]), 0, weight_node, 0)
+	return generator
+
+
+## A 16³ block with every channel a graph can write: the SDF in 32 bits, the
+## rest in 16. Generated at `origin`.
+func _every_channel_block(generator: VoxelGeneratorGraph, origin: Vector3i) -> VoxelBuffer:
+	var buffer := VoxelBuffer.new()
+	buffer.create(16, 16, 16)
+	buffer.set_channel_depth(VoxelBuffer.CHANNEL_SDF, VoxelBuffer.DEPTH_32_BIT)
+	for channel in [VoxelBuffer.CHANNEL_TYPE, VoxelBuffer.CHANNEL_INDICES, VoxelBuffer.CHANNEL_WEIGHTS]:
+		buffer.set_channel_depth(channel, VoxelBuffer.DEPTH_16_BIT)
+	generator.generate_block(buffer, origin, 0)
+	return buffer
+
+
+## The outputs of a graph other than its SDF: the type of each voxel, its
+## single texture, or the weights of its textures. Upstream's rules on them,
+## and what they write into a block.
+func other_outputs() -> void:
+	var types := VoxelGraphFunction.new()
+	var info: Dictionary = types.get_node_type_info(types.NODE_OUTPUT_TYPE)
+	_ok(
+		info.get("name") == "OutputType" and _names(info.get("inputs")) == PackedStringArray(["type"]),
+		"an OutputType node takes a type"
+	)
+	info = types.get_node_type_info(types.NODE_OUTPUT_SINGLE_TEXTURE)
+	_ok(
+		info.get("name") == "OutputSingleTexture" and _names(info.get("inputs")) == PackedStringArray(["index"]),
+		"an OutputSingleTexture node takes an index"
+	)
+	info = types.get_node_type_info(types.NODE_OUTPUT_WEIGHT)
+	var params: Array = info.get("params")
+	_ok(
+		info.get("name") == "OutputWeight"
+		and _names(info.get("inputs")) == PackedStringArray(["weight"])
+		and _names(params) == PackedStringArray(["layer"])
+		and params[0].get("default_value") == 0,
+		"and an OutputWeight node takes a weight and starts on layer 0"
+	)
+
+	# Upstream's rules on the outputs of a graph.
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var first: int = function.create_node(function.NODE_OUTPUT_TYPE, Vector2.ZERO, 0)
+	var second: int = function.create_node(function.NODE_OUTPUT_TYPE, Vector2.ZERO, 0)
+	var report: Dictionary = generator.compile()
+	_ok(
+		report.get("success") == false
+		and int(report.get("node_id")) == second
+		and str(report.get("message")) == "Multiple TYPE outputs are not supported",
+		"two type outputs do not lower, and the second is named (%s)" % str(report)
+	)
+	function.remove_node(second)
+	var weight: int = function.create_node(function.NODE_OUTPUT_WEIGHT, Vector2.ZERO, 0)
+	function.set_node_param_by_name(weight, "layer", 16)
+	report = generator.compile()
+	_ok(
+		report.get("success") == false
+		and int(report.get("node_id")) == weight
+		and str(report.get("message")) == "Weight layers cannot exceed 16",
+		"nor a weight on a layer past the last (%s)" % str(report)
+	)
+	function.set_node_param_by_name(weight, "layer", 2)
+	_ok(generator.compile().get("success") == true, "a type output with a weight on layer 2 is a graph")
+	var texture: int = function.create_node(function.NODE_OUTPUT_SINGLE_TEXTURE, Vector2.ZERO, 0)
+	report = generator.compile()
+	_ok(
+		report.get("success") == false
+		and int(report.get("node_id")) == texture
+		and str(report.get("message")) == "Using both OutputWeight nodes and an OutputSingleTexture node is not allowed",
+		"a single texture and weights cannot both be (%s)" % str(report)
+	)
+	function.remove_node(weight)
+	_ok(generator.compile().get("success") == true, "a single texture with a type output is a graph")
+	function.remove_node(first)
+	report = generator.compile()
+	_ok(
+		report.get("success") == false
+		and str(report.get("message")) == "An SDF or TYPE output is required for the graph to be valid.",
+		"and a graph needs an SDF or a type output (%s)" % str(report)
+	)
+
+	var indices := VoxelBuffer.CHANNEL_INDICES
+	var weights_channel := VoxelBuffer.CHANNEL_WEIGHTS
+	var type_channel := VoxelBuffer.CHANNEL_TYPE
+	# The type: one value fills the block, cut off. A varying one is sampled,
+	# in a block the SDF fills as air too.
+	var buffer := _every_channel_block(_ground_generator("2.7", "", []), Vector3i.ZERO)
+	_ok(
+		buffer.get_voxel(3, 3, 3, type_channel) == 2 and buffer.get_voxel(15, 0, 7, type_channel) == 2,
+		"a type of one value fills the block, cut off (%d)" % buffer.get_voxel(3, 3, 3, type_channel)
+	)
+	buffer = _every_channel_block(_ground_generator("x", "", []), Vector3i(10, 32, 0))
+	var rising := true
+	for x in 16:
+		if buffer.get_voxel(x, 3, 3, type_channel) != 10 + x:
+			rising = false
+	_ok(
+		rising and is_equal_approx(buffer.get_voxel_f(3, 3, 3, VoxelBuffer.CHANNEL_SDF), 100.0),
+		"a type that varies is sampled where the SDF is air alone"
+	)
+
+	# A single texture: the index in the first slot in Mixel4, with the whole
+	# weight on it; alone in Single mode.
+	buffer = _every_channel_block(_ground_generator("", "3", []), Vector3i.ZERO)
+	_ok(
+		buffer.get_voxel(0, 0, 0, indices) == 0x6543 and buffer.get_voxel(0, 0, 0, weights_channel) == 0x000f,
+		"a single texture of 3 fills Mixel4 with it, then 4, 5 and 6, and the whole weight on the first (%d, %d)"
+		% [buffer.get_voxel(0, 0, 0, indices), buffer.get_voxel(0, 0, 0, weights_channel)]
+	)
+	var single := _ground_generator("", "3", [])
+	single.set_texture_mode(1)
+	buffer = _every_channel_block(single, Vector3i.ZERO)
+	_ok(buffer.get_voxel(0, 0, 0, indices) == 3, "and the index alone in Single mode (%d)" % buffer.get_voxel(0, 0, 0, indices))
+	single.set_texture_mode(2)
+	_ok(single.get_texture_mode() == 1, "a mode that is not one of the two is refused")
+	# Where the SDF is air there is nothing to give a texture to.
+	buffer = _every_channel_block(_ground_generator("", "x", []), Vector3i(10, 32, 0))
+	_ok(
+		buffer.get_voxel(0, 0, 0, indices) == buffer.get_voxel(9, 9, 9, indices),
+		"and none is written where the SDF is air alone"
+	)
+
+	# Weights: two layers in two slots, the rest left to layers nothing
+	# writes. In Single mode, the layer of the highest weight.
+	buffer = _every_channel_block(_ground_generator("", "", [[3, "1.0"], [7, "0.5"]]), Vector3i.ZERO)
+	_ok(
+		buffer.get_voxel(0, 0, 0, indices) == 0x4273 and buffer.get_voxel(0, 0, 0, weights_channel) == 0x007f,
+		"weights on layers 3 and 7 fill two slots: 3, 7, then 2 and 4, at 15 and 7 (%d, %d)"
+		% [buffer.get_voxel(0, 0, 0, indices), buffer.get_voxel(0, 0, 0, weights_channel)]
+	)
+	single = _ground_generator("", "", [[3, "1.0"], [7, "0.5"]])
+	single.set_texture_mode(1)
+	buffer = _every_channel_block(single, Vector3i.ZERO)
+	_ok(buffer.get_voxel(0, 0, 0, indices) == 3, "in Single mode the layer of the highest weight (%d)" % buffer.get_voxel(0, 0, 0, indices))
+
+
+## A blocky terrain generated by a graph: the type of each voxel is what its
+## OutputType node gives.
+func blocky_terrain_from_a_graph() -> void:
+	var library = ClassDB.instantiate("VoxelBlockyLibrary")
+	var outer: int = int(library.add_solid_model(0.6, 0.4, 0.2))
+	var inner: int = int(library.add_solid_model(0.2, 0.8, 0.3))
+	library.bake()
+	var mesher = ClassDB.instantiate("VoxelMesherBlocky")
+	mesher.set_library(library)
+
+	# Within 6 of the origin the inner type, within 16 the outer one, and
+	# nothing around: a select gives its first input where the value tested
+	# is below its threshold, and its second elsewhere.
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var small: int = function.create_node(function.NODE_SDF_SPHERE, Vector2.ZERO, 0)
+	function.set_node_default_input_by_name(small, "radius", 6.0)
+	var big: int = function.create_node(function.NODE_SDF_SPHERE, Vector2.ZERO, 0)
+	function.set_node_default_input_by_name(big, "radius", 16.0)
+	var shell: int = function.create_node(function.NODE_SELECT, Vector2.ZERO, 0)
+	function.set_node_default_input(shell, 0, float(outer))
+	function.set_node_default_input(shell, 1, 0.0)
+	function.add_connection(big, 0, shell, 2)
+	var core: int = function.create_node(function.NODE_SELECT, Vector2.ZERO, 0)
+	function.set_node_default_input(core, 0, float(inner))
+	function.add_connection(small, 0, core, 2)
+	function.add_connection(shell, 0, core, 1)
+	var output: int = function.create_node(function.NODE_OUTPUT_TYPE, Vector2.ZERO, 0)
+	function.add_connection(core, 0, output, 0)
+	_ok(
+		generator.compile().get("success") == true,
+		"a graph with a type output and no SDF output compiles"
+	)
+
+	var terrain: Node3D = ClassDB.instantiate("VoxelTerrain")
+	terrain.set_mesher(mesher)
+	terrain.set_generator(generator)
+	var viewer: Node3D = ClassDB.instantiate("VoxelViewer")
+	viewer.set("view_distance", 32)
+	terrain.add_child(viewer)
+	add_child(terrain)
+	var tool: VoxelToolTerrain = terrain.get_voxel_tool()
+	tool.channel = VoxelBuffer.CHANNEL_TYPE
+	var loaded: bool = await _area_loaded(tool, Vector3i(3, 0, 0))
+	loaded = loaded and await _area_loaded(tool, Vector3i(12, 0, 0))
+	loaded = loaded and await _area_loaded(tool, Vector3i(20, 0, 0))
+	if loaded:
+		var center: int = tool.get_voxel(Vector3i(3, 0, 0))
+		var crust: int = tool.get_voxel(Vector3i(12, 0, 0))
+		var space: int = tool.get_voxel(Vector3i(20, 0, 0))
+		_ok(
+			center == inner and crust == outer and space == 0,
+			"a blocky terrain takes the type of each voxel from the graph (%d, %d, %d of %d, %d)"
+			% [center, crust, space, inner, outer]
+		)
+		_ok(int(terrain.get_mesh_block_count()) > 0, "and meshes it")
+	else:
+		_ok(false, "the blocky terrain loads around its viewer")
+	terrain.queue_free()
+	await get_tree().process_frame
 
 
 ## Function nodes: a call takes the inputs and outputs of the function.

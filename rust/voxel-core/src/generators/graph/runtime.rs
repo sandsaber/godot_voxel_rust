@@ -275,6 +275,15 @@ pub enum NodeKind {
     /// Output sink: writes its single input into the SDF channel of the
     /// destination `VoxelBuffer`. Treated as a leaf in topological order.
     OutputSdf { a: Option<GraphPort> },
+    /// Writes its single input, rounded, into the Type channel. Upstream
+    /// `NODE_OUTPUT_TYPE`.
+    OutputType { a: Option<GraphPort> },
+    /// Writes its single input into the Indices channel as the voxel's only
+    /// texture. Upstream `NODE_OUTPUT_SINGLE_TEXTURE`.
+    OutputSingleTexture { a: Option<GraphPort> },
+    /// Writes its single input as the weight of texture `layer`. Upstream
+    /// `NODE_OUTPUT_WEIGHT`.
+    OutputWeight { a: Option<GraphPort>, layer: u8 },
     /// Sample a 2D image at `(x, y)` with bilinear interpolation.
     Image2D {
         x: Option<GraphPort>,
@@ -419,7 +428,10 @@ impl NodeKind {
             | NodeKind::SdfSubtract { a, b }
             | NodeKind::SdfSmoothUnion { a, b, .. }
             | NodeKind::SdfSmoothSubtract { a, b, .. } => vec![*a, *b],
-            NodeKind::OutputSdf { a } => vec![*a],
+            NodeKind::OutputSdf { a }
+            | NodeKind::OutputType { a }
+            | NodeKind::OutputSingleTexture { a }
+            | NodeKind::OutputWeight { a, .. } => vec![*a],
             NodeKind::Image2D { x, y, .. } => vec![*x, *y],
             NodeKind::Expression { x, y, z, .. } => vec![*x, *y, *z],
             NodeKind::Stepify { x, step } => vec![*x, *step],
@@ -434,10 +446,22 @@ impl NodeKind {
         }
     }
 
-    /// `true` if this node is an output sink (no downstream consumer in the
-    /// graph itself; the runtime materialises its result into a channel).
+    /// Which output this node is, if it is one: an output sink has no
+    /// downstream consumer in the graph itself; the runtime materialises its
+    /// result into a channel.
+    pub fn output_kind(&self) -> Option<GraphOutput> {
+        match self {
+            NodeKind::OutputSdf { .. } => Some(GraphOutput::Sdf),
+            NodeKind::OutputType { .. } => Some(GraphOutput::Type),
+            NodeKind::OutputSingleTexture { .. } => Some(GraphOutput::SingleTexture),
+            NodeKind::OutputWeight { layer, .. } => Some(GraphOutput::Weight(*layer)),
+            _ => None,
+        }
+    }
+
+    /// `true` if this node is an output sink.
     pub fn is_output(&self) -> bool {
-        matches!(self, NodeKind::OutputSdf { .. })
+        self.output_kind().is_some()
     }
 }
 
@@ -465,13 +489,19 @@ impl GraphNode {
     }
 }
 
-/// Where the runtime writes the result of an output node. Mirrors the C++
-/// `OutputInfo` mapping from a node to a destination channel — the current
-/// minimal port supports only the SDF channel.
+/// Where the runtime writes the result of an output node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphOutput {
-    /// Write the output node's result to the SDF channel.
+    /// The output node's result goes to the SDF channel.
     Sdf,
+    /// It goes, rounded, to the Type channel. Upstream `NODE_OUTPUT_TYPE`.
+    Type,
+    /// It goes to the Indices channel as the voxel's only texture. Upstream
+    /// `NODE_OUTPUT_SINGLE_TEXTURE`.
+    SingleTexture,
+    /// It is the weight of texture `layer`, one of the four a voxel blends.
+    /// Upstream `NODE_OUTPUT_WEIGHT`.
+    Weight(u8),
 }
 
 /// A procedural voxel graph. Built incrementally via [`Graph::add_node`].
@@ -1057,9 +1087,12 @@ impl Graph {
                     let refs: Vec<&[f32]> = slices.iter().map(|s| s.as_slice()).collect();
                     scratch.put(id, expr.evaluate_slice(&refs));
                 }
-                NodeKind::OutputSdf { a } => {
+                NodeKind::OutputSdf { a }
+                | NodeKind::OutputType { a }
+                | NodeKind::OutputSingleTexture { a }
+                | NodeKind::OutputWeight { a, .. } => {
                     let r = monop(scratch, a, slice_size, |v| v);
-                    outputs.push((GraphOutput::Sdf, r));
+                    outputs.push((node.kind.output_kind().expect("an output"), r));
                 }
             }
         }
@@ -1237,6 +1270,19 @@ pub fn node_kind_from_spec_full(
             spot: spot_from_spec(ints, value, value2)?,
         },
         "OutputSdf" => NodeKind::OutputSdf { a: pa },
+        "OutputType" => NodeKind::OutputType { a: pa },
+        "OutputSingleTexture" => NodeKind::OutputSingleTexture { a: pa },
+        // `value` is the layer. One a voxel has no slot for is not a node.
+        "OutputWeight" => {
+            let layer = value as i64;
+            if !(0..16).contains(&layer) {
+                return None;
+            }
+            NodeKind::OutputWeight {
+                a: pa,
+                layer: layer as u8,
+            }
+        }
         // Image2D round-trip: the pixel data is lost (only ports and a 1×1
         // fill survive the compact spec) — same limitation as Expression's
         // text field being carried separately via `expr`.
@@ -1736,6 +1782,22 @@ pub fn node_kind_to_spec(kind: &NodeKind) -> NodeSpec {
             a: port_id(*a),
             ..unset
         },
+        NodeKind::OutputType { a } => NodeSpec {
+            kind: "OutputType".into(),
+            a: port_id(*a),
+            ..unset
+        },
+        NodeKind::OutputSingleTexture { a } => NodeSpec {
+            kind: "OutputSingleTexture".into(),
+            a: port_id(*a),
+            ..unset
+        },
+        NodeKind::OutputWeight { a, layer } => NodeSpec {
+            kind: "OutputWeight".into(),
+            a: port_id(*a),
+            value: f32::from(*layer),
+            ..unset
+        },
         NodeKind::Image2D { x, y, .. } => NodeSpec {
             kind: "Image2D".into(),
             a: port_id(*x),
@@ -2025,6 +2087,9 @@ pub struct CompiledGraph {
     /// node reads: what the image gives over an area of it, found without a
     /// sample per pixel.
     image_ranges: Vec<Option<std::sync::Arc<ImageRangeGrid>>>,
+    /// The output nodes, in the order of `nodes`: which output each is, and
+    /// its index there.
+    outputs: Vec<(GraphOutput, usize)>,
 }
 
 impl CompiledGraph {
@@ -2072,12 +2137,24 @@ impl CompiledGraph {
                 _ => None,
             })
             .collect();
+        let outputs = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| node.kind.output_kind().map(|kind| (kind, i)))
+            .collect();
         Ok(Self {
             nodes,
             id_to_index,
             xz_prefix_len,
             image_ranges,
+            outputs,
         })
+    }
+
+    /// The output nodes of the graph, in topological order: which output
+    /// each is, and its index in `nodes`.
+    pub fn outputs(&self) -> &[(GraphOutput, usize)] {
+        &self.outputs
     }
 
     /// Number of leading nodes that are Y-independent (the XZ-only prefix).
@@ -2129,6 +2206,36 @@ impl CompiledGraph {
         y: crate::math::Interval,
         z: crate::math::Interval,
     ) -> crate::math::Interval {
+        let ranges = self.propagate(x, y, z);
+        self.outputs
+            .iter()
+            .find(|(kind, _)| *kind == GraphOutput::Sdf)
+            .map(|(_, i)| ranges[*i])
+            .unwrap_or(crate::math::Interval::infinity())
+    }
+
+    /// The range of every output over the box, in the order of
+    /// [`Self::outputs`].
+    pub fn analyze_outputs(
+        &self,
+        x: crate::math::Interval,
+        y: crate::math::Interval,
+        z: crate::math::Interval,
+    ) -> Vec<(GraphOutput, crate::math::Interval)> {
+        let ranges = self.propagate(x, y, z);
+        self.outputs
+            .iter()
+            .map(|(kind, i)| (*kind, ranges[*i]))
+            .collect()
+    }
+
+    /// The range of every node over the box, in the order of `nodes`.
+    fn propagate(
+        &self,
+        x: crate::math::Interval,
+        y: crate::math::Interval,
+        z: crate::math::Interval,
+    ) -> Vec<crate::math::Interval> {
         use crate::math::interval as iv;
         let mut ranges: Vec<crate::math::Interval> =
             vec![iv::Interval::infinity(); self.nodes.len()];
@@ -2394,18 +2501,14 @@ impl CompiledGraph {
                 }
                 NodeKind::ExpressionInputs { .. } => inf,
                 // Output passes through its input interval.
-                NodeKind::OutputSdf { a } => resolve(&ranges, a),
+                NodeKind::OutputSdf { a }
+                | NodeKind::OutputType { a }
+                | NodeKind::OutputSingleTexture { a }
+                | NodeKind::OutputWeight { a, .. } => resolve(&ranges, a),
             };
             ranges[i] = r;
         }
-        // The OutputSdf node (last in topo order) holds the SDF range.
-        self.nodes
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, n)| n.kind.is_output())
-            .map(|(i, _)| ranges[i])
-            .unwrap_or(inf)
+        ranges
     }
 
     ///
@@ -2479,13 +2582,11 @@ impl CompiledGraph {
         // Collect outputs from any OutputSdf node — its buffer persists in
         // scratch (across the XZ-prefix cache boundary too), so this works
         // whether or not the node was re-evaluated this slice.
-        for (i, node) in self.nodes.iter().enumerate() {
-            if let NodeKind::OutputSdf { .. } = node.kind {
-                if let Some(buf) = scratch.buffers.get(i) {
-                    if !buf.is_empty() {
-                        // Clone to detach from scratch (caller owns the output).
-                        outputs.push((GraphOutput::Sdf, buf.clone()));
-                    }
+        for (kind, i) in &self.outputs {
+            if let Some(buf) = scratch.buffers.get(*i) {
+                if !buf.is_empty() {
+                    // Clone to detach from scratch (caller owns the output).
+                    outputs.push((*kind, buf.clone()));
                 }
             }
         }
@@ -3015,7 +3116,10 @@ impl CompiledGraph {
                 let refs: Vec<&[f32]> = slices.iter().map(|s| s.as_slice()).collect();
                 scratch.set(node_index, expr.evaluate_slice(&refs));
             }
-            NodeKind::OutputSdf { a } => {
+            NodeKind::OutputSdf { a }
+            | NodeKind::OutputType { a }
+            | NodeKind::OutputSingleTexture { a }
+            | NodeKind::OutputWeight { a, .. } => {
                 let data: Vec<f32> = (0..slice_size).map(|i| self.val(scratch, a, i)).collect();
                 scratch.set(node_index, data);
             }
@@ -5472,6 +5576,21 @@ mod kind_cases {
                 }),
             ),
             (
+                "OutputType",
+                one(|s| NodeKind::OutputType { a: port(&s[1]) }),
+            ),
+            (
+                "OutputSingleTexture",
+                one(|s| NodeKind::OutputSingleTexture { a: port(&s[5]) }),
+            ),
+            (
+                "OutputWeight",
+                one(|s| NodeKind::OutputWeight {
+                    a: port(&s[2]),
+                    layer: 3,
+                }),
+            ),
+            (
                 "ImageRepeatNearest",
                 one(|s| NodeKind::ImageRepeat {
                     x: port(&s[0]),
@@ -5834,6 +5953,110 @@ mod range_soundness_tests {
                 "Pow"
             ]
         );
+    }
+
+    /// Every output of a graph is written in both forms, in the order of
+    /// the graph, and each has the range of what feeds it.
+    #[test]
+    fn every_output_is_written_in_both_forms() {
+        let mut g = Graph::new();
+        let x = g.push(NodeKind::InputX);
+        let y = g.push(NodeKind::InputY);
+        let z = g.push(NodeKind::InputZ);
+        let c = g.push(NodeKind::Constant(0.5));
+        g.push(NodeKind::OutputSdf {
+            a: Some(GraphPort::new(x)),
+        });
+        g.push(NodeKind::OutputType {
+            a: Some(GraphPort::new(y)),
+        });
+        g.push(NodeKind::OutputSingleTexture {
+            a: Some(GraphPort::new(c)),
+        });
+        g.push(NodeKind::OutputWeight {
+            a: Some(GraphPort::new(z)),
+            layer: 2,
+        });
+        let compiled = CompiledGraph::compile(&g).unwrap();
+        let kinds = |outputs: &Vec<(GraphOutput, Vec<f32>)>| {
+            outputs.iter().map(|(kind, _)| *kind).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(
+                &compiled
+                    .outputs()
+                    .iter()
+                    .map(|(kind, _)| (*kind, Vec::new()))
+                    .collect()
+            ),
+            [
+                GraphOutput::Sdf,
+                GraphOutput::Type,
+                GraphOutput::SingleTexture,
+                GraphOutput::Weight(2)
+            ]
+        );
+        let (xs, zs) = (vec![1.0, 2.0], vec![3.0, 4.0]);
+        let inputs = GraphInputs {
+            x: &xs,
+            y: 5.0,
+            z: &zs,
+        };
+        let mut outputs = Vec::new();
+        g.generate(&inputs, 2, &mut GraphScratch::new(), &mut outputs)
+            .unwrap();
+        let mut compiled_outputs = Vec::new();
+        compiled.generate_slice(
+            &inputs,
+            2,
+            &mut CompiledScratch::new(),
+            &mut compiled_outputs,
+            false,
+        );
+        let expected = [
+            (GraphOutput::Sdf, vec![1.0, 2.0]),
+            (GraphOutput::Type, vec![5.0, 5.0]),
+            (GraphOutput::SingleTexture, vec![0.5, 0.5]),
+            (GraphOutput::Weight(2), vec![3.0, 4.0]),
+        ];
+        assert_eq!(outputs, expected);
+        assert_eq!(compiled_outputs, expected);
+        let (rx, ry, rz) = (
+            Interval::new(1.0, 2.0),
+            Interval::single(5.0),
+            Interval::new(3.0, 4.0),
+        );
+        assert_eq!(
+            compiled.analyze_outputs(rx, ry, rz),
+            [
+                (GraphOutput::Sdf, rx),
+                (GraphOutput::Type, ry),
+                (GraphOutput::SingleTexture, Interval::single(0.5)),
+                (GraphOutput::Weight(2), rz),
+            ]
+        );
+        assert_eq!(compiled.analyze_range(rx, ry, rz), rx);
+        // The compact spec carries an output's layer, and refuses a layer a
+        // voxel has no slot for.
+        let (a, b) = (GraphPort::new(1), GraphPort::new(2));
+        let spec = node_kind_to_spec(&NodeKind::OutputWeight {
+            a: Some(a),
+            layer: 13,
+        });
+        assert_eq!((spec.kind.as_str(), spec.value), ("OutputWeight", 13.0));
+        assert!(matches!(
+            node_kind_from_spec(&spec.kind, 1, -1, -1, -1, spec.value, 0.0),
+            Some(NodeKind::OutputWeight {
+                a: Some(port),
+                layer: 13
+            }) if port == a
+        ));
+        assert!(node_kind_from_spec("OutputWeight", 1, -1, -1, -1, 16.0, 0.0).is_none());
+        let spec = node_kind_to_spec(&NodeKind::OutputSingleTexture { a: Some(b) });
+        assert!(matches!(
+            node_kind_from_spec(&spec.kind, 2, -1, -1, -1, 0.0, 0.0),
+            Some(NodeKind::OutputSingleTexture { a: Some(port) }) if port == b
+        ));
     }
 
     /// An image node gives over an area what its pixels hold there, and no

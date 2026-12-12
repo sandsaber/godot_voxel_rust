@@ -412,6 +412,10 @@ impl VoxelGraphFunctionGD {
     const NODE_DISTANCE_3D: i64 = core::NODE_DISTANCE_3D as i64;
     #[constant]
     const NODE_CLAMP: i64 = core::NODE_CLAMP as i64;
+    /// In upstream's enum of node types, which its binding leaves out. Bound
+    /// here, so that a script can name every type the generator computes.
+    #[constant]
+    const NODE_CLAMP_C: i64 = core::NODE_CLAMP_C as i64;
     #[constant]
     const NODE_MIX: i64 = core::NODE_MIX as i64;
     #[constant]
@@ -456,6 +460,11 @@ impl VoxelGraphFunctionGD {
     const NODE_FAST_NOISE_GRADIENT_3D: i64 = core::NODE_FAST_NOISE_GRADIENT_3D as i64;
     #[constant]
     const NODE_OUTPUT_WEIGHT: i64 = core::NODE_OUTPUT_WEIGHT as i64;
+    /// In upstream's enum of node types, which its binding leaves out: the
+    /// output that sets the type of each voxel. Bound here, so that a script
+    /// can name every type the generator computes.
+    #[constant]
+    const NODE_OUTPUT_TYPE: i64 = core::NODE_OUTPUT_TYPE as i64;
     #[constant]
     const NODE_OUTPUT_SINGLE_TEXTURE: i64 = core::NODE_OUTPUT_SINGLE_TEXTURE as i64;
     #[constant]

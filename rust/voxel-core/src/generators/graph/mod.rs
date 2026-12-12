@@ -38,7 +38,9 @@ pub use function::{
     FunctionResolver, GraphFunction, IoPort, NodeTypeSpec, ParamDefault, ParamSpec, ParamType,
     ParamValue, PortSpec, NODE_TYPE_COUNT, NULL_NODE_ID,
 };
-pub use generator_graph::{GraphGenerator, GraphGeneratorSettings};
+pub use generator_graph::{
+    GraphGenerator, GraphGeneratorSettings, TextureMode, MAX_WEIGHT_OUTPUTS,
+};
 pub use runtime::{
     expression_inputs_from_spec, graph_to_json, node_kind_from_spec, node_kind_from_spec_full,
     node_kind_from_spec_with_ints, node_kind_to_spec, optional_graph_port, CompiledGraph,
