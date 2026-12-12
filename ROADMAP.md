@@ -140,14 +140,25 @@ tasks.
 - [x] Visual GraphEdit addon: apply/compile against `add_node` / `compile_and_sample`
 - [x] `VoxelGraphFunction` with upstream's 32 methods, 3 properties, 2 signals and 58 constants, and `get_main_function()`: the graph is the generator's main function, in upstream's `graph_data` format
 
-Leftover: seven node types are listed but not computed (`SdfSphereHeightmap`,
-`FastNoiseGradient2D`/`3D`, `Spots2D`/`3D`, `FastNoise2_2D`/`3D`); the
+Leftover: one node type is listed but not computed (`SdfSphereHeightmap`); the
 generator's six performance properties are stored but steer nothing; the
 generator lowers its graph again on every call of `generate_block`,
 `compile_and_sample`, `raycast_sdf_approx`, `generate_image_from_sdf` and
 the bakes (about 25 µs a block and 3 µs a sample in a debug build, for a
 four-node graph; a terrain lowers it once), where a cache keyed on every
 function involved would lower once per change; editor polish.
+
+The noise nodes came: the spots, the gradients (where a warp moves a
+position, an axis at a time) and `FastNoise2_2D`/`3D`, each giving what its
+resource gives. The range a noise node has over a box is what the noise can
+give there (upstream's analysis, with numbers taken from the engine, several
+of upstream's being below what the library does). And the engine under every
+noise of the port is the FastNoiseLite C++ of upstream in the same bits:
+`voxel-core/tests/fastnoise_parity.rs` checks 15 872 values against what the
+pinned header prints, which found three sums of the published Rust crate
+rounded another way, in a kernel whose seams turn a last bit into a jump. The
+workspace carries the crate with them as the C++ has them
+(`rust/vendor/fastnoise-lite`).
 
 ## R7 — Streams & metadata ✅
 
@@ -204,7 +215,7 @@ raise every non-deferred upstream class from `partial` to `complete`, where
 `complete` = the pinned upstream API surface is exposed **and** its runtime
 behavior is proven by an executable behavioral test. Kickoff state: 3/73
 `complete`, 56 `partial`, 14 `deferred` (deferred stays deferred — out of R9
-without an explicit go-ahead). State on 2026-12-12: 38 `complete`, 28
+without an explicit go-ahead). State on 2026-12-12: 41 `complete`, 25
 `partial`, 7 `deferred`; the manifest is the source, not this line.
 
 **Process — every stage passes multi-role review before it is pushed** to
@@ -221,13 +232,15 @@ the plan):
 - [x] **Stage 1 — Generators & noise** ✅ (7 of 11 flipped `complete`:
       VoxelGenerator, Flat, Noise, Heightmap, Image, Waves, ZN_SpotNoise —
       the latter with upstream-identical spot math. The 4 remaining
-      `partial` carry recorded structural blockers: VoxelGeneratorGraph (six
+      `partial` carried recorded structural blockers: VoxelGeneratorGraph (six
       performance properties that steer nothing; its panorama bakes and
-      `get_main_function` came since), VoxelGraphFunction (seven node types
-      not computed; its typed node model came since), FastNoise2 (pure-Rust
-      engine substitution + encoded node trees), ZN_FastNoiseLite (warp_noise
-      needs the deferred ZN_FastNoiseLiteGradient). Two multi-role review
-      rounds preceded the merge.)
+      `get_main_function` came since), VoxelGraphFunction (node types not
+      computed; its typed node model and its noise nodes came since, one is
+      left), FastNoise2 (the FastNoiseLite engine stands in for the C++
+      FastNoise2, and encoded node trees are stored), ZN_FastNoiseLite
+      (`warp_noise` needed ZN_FastNoiseLiteGradient; both came `complete`
+      since, with VoxelGeneratorNoise2D, their engine giving the bits of the
+      C++). Two multi-role review rounds preceded the merge.)
 - [x] **Stage 2 — Meshers & serialization** ✅ (5 of 7 flipped `complete`:
       VoxelMesher, VoxelMesherCubes, VoxelColorPalette, VoxelRaycastResult,
       VoxelBlockSerializer — ZSTD round-trips behind the optional feature,

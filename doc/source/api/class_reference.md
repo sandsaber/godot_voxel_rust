@@ -2,8 +2,8 @@
 
 Every class the extension registers (81), with the members Godot
 sees. This page is rendered from the registered API, so it cannot drift from the
-code. Against upstream `44ef4bf1`: 38 classes are complete,
-28 partial, 1 deferred, and 14 exist
+code. Against upstream `44ef4bf1`: 41 classes are complete,
+25 partial, 1 deferred, and 14 exist
 only in this port.
 
 Classes have the names upstream gives them. Classes of the port cannot inherit
@@ -897,7 +897,7 @@ A ground of waves, by `pattern_size` and `pattern_offset`.
 
 ### VoxelGeneratorNoise2D
 
-Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
 A heightmap terrain from a 2D noise, shaped by a curve.
 
@@ -1237,7 +1237,7 @@ The noise of FastNoise2, sampled in 2D and 3D and as an image.
 - `get_terrace_smoothness() -> float`
 - `is_remap_enabled() -> bool`
 - `is_terrace_enabled() -> bool`
-- `sample_2d(x: float, z: float) -> float`
+- `sample_2d(x: float, y: float) -> float`
 - `sample_3d(x: float, y: float, z: float) -> float`
 - `set_cellular_distance_function(value: int)`
 - `set_cellular_index0(value: int)`
@@ -1294,12 +1294,12 @@ The noise of FastNoise2, sampled in 2D and 3D and as an image.
 
 `CELLULAR_DISTANCE_EUCLIDEAN = 0`, `CELLULAR_DISTANCE_EUCLIDEAN_SQ = 1`, `CELLULAR_DISTANCE_HYBRID = 3`, `CELLULAR_DISTANCE_MANHATTAN = 2`, `CELLULAR_DISTANCE_MAX_AXIS = 4`, `CELLULAR_RETURN_INDEX_0 = 0`, `CELLULAR_RETURN_INDEX_0_ADD_1 = 1`, `CELLULAR_RETURN_INDEX_0_DIV_1 = 4`, `CELLULAR_RETURN_INDEX_0_MUL_1 = 3`, `CELLULAR_RETURN_INDEX_0_SUB_1 = 2`, `FRACTAL_FBM = 1`, `FRACTAL_NONE = 0`, `FRACTAL_PING_PONG = 3`, `FRACTAL_RIDGED = 2`, `SIMD_AVX = 128`, `SIMD_AVX2 = 256`, `SIMD_AVX512 = 512`, `SIMD_NEON = 65536`, `SIMD_NULL = 0`, `SIMD_SCALAR = 1`, `SIMD_SSE = 2`, `SIMD_SSE2 = 4`, `SIMD_SSE3 = 8`, `SIMD_SSE41 = 32`, `SIMD_SSE42 = 64`, `SIMD_SSSE3 = 16`, `TYPE_CELLULAR = 4`, `TYPE_CELLULAR_VALUE = 6`, `TYPE_ENCODED_NODE_TREE = 5`, `TYPE_OPEN_SIMPLEX_2 = 0`, `TYPE_PERLIN = 2`, `TYPE_SIMPLEX = 1`, `TYPE_VALUE = 3`
 
-**This port's own:** `get_frequency() -> float`, `sample_2d(x: float, z: float) -> float`, `sample_3d(x: float, y: float, z: float) -> float`, `set_frequency(value: float)`, `frequency`
+**This port's own:** `get_frequency() -> float`, `sample_2d(x: float, y: float) -> float`, `sample_3d(x: float, y: float, z: float) -> float`, `set_frequency(value: float)`, `frequency`
 
 
 ### ZN_FastNoiseLite
 
-Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
 The noise of FastNoiseLite, with the settings of upstream's own copy of it.
 
@@ -1369,7 +1369,7 @@ The noise of FastNoiseLite, with the settings of upstream's own copy of it.
 
 ### ZN_FastNoiseLiteGradient
 
-Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
 The gradient of a `ZN_FastNoiseLite`, for domain warp.
 

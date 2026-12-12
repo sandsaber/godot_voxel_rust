@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 38,
-  "partial": 28,
+  "complete": 41,
+  "partial": 25,
   "deferred": 7
  },
  "classes": [
@@ -22,7 +22,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "FastNoise2",
-   "evidence": "Full pinned surface present: all 6 methods and 22 properties with pinned defaults, all 33 constants, remap applied with the upstream Remap formula and terrace with the upstream Terrace construction (smoothness normalized to [0,1]), generate_image implemented (compressed images rejected, pixels normalized by the observed sample range, non-tileable; tiling logs a one-time warning) and covered by the api smoke test. Honest partial: this port substitutes the pure-Rust fastnoise-lite engine for the C++ FastNoise2 library (no numeric parity, get_simd_level always scalar), encoded_node_tree is stored but not decoded, and cellular index-based lookups approximate via distance variants.",
+   "evidence": "Full pinned surface present: all 6 methods and 22 properties with pinned defaults, all 33 constants, remap applied with the upstream Remap formula and terrace with the upstream Terrace construction (smoothness normalized to [0,1]), generate_image implemented (compressed images rejected, pixels normalized by the observed sample range, non-tileable; tiling logs a one-time warning) and covered by the api smoke test. sample_2d samples in true 2D and sample_3d in 3D, and every setting of the resource is read into the engine, the domain warp included; the FastNoise2_2D and FastNoise2_3D nodes of a graph give what the resource gives, the terrace and the remap included. Honest partial: this port substitutes the FastNoiseLite engine for the C++ FastNoise2 library (no numeric parity with FastNoise2, get_simd_level always scalar), encoded_node_tree is stored but not decoded, and cellular index-based lookups approximate via distance variants.",
    "source_paths": [
     "upstream:doc/classes/FastNoise2.xml",
     "rust/voxel-gdext/src/resources3.rs"
@@ -31,7 +31,9 @@
     "rust/voxel-gdext/src/resources3.rs#fastnoise2_constants_match_pinned_enum_values",
     "rust/voxel-gdext/src/resources3.rs#fastnoise2_remap_transforms_output_range",
     "rust/voxel-gdext/src/resources3.rs#fastnoise2_terrace_smoothness_extremes",
-    "rust/voxel-gdext/smoke_test/api_test.gd#fastnoise2_generate_image_writes_pixels"
+    "rust/voxel-gdext/smoke_test/api_test.gd#fastnoise2_generate_image_writes_pixels",
+    "rust/voxel-gdext/src/resources3.rs#fastnoise2_config_carries_every_setting_to_the_engine",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes"
    ]
   },
   {
@@ -404,7 +406,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelGeneratorGraph",
-   "evidence": "Pinned surface registered: get_main_function, clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range via core interval analysis, raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, the two sphere bakes (bake_sphere_bumpmap and bake_sphere_normalmap sample the SDF on a sphere in panorama projection, one row of the image as one graph slice, in voxel-core), the node_name_changed signal and the stored graph_data. The graph is the generator's main VoxelGraphFunction: what a script builds through get_main_function(), and what the port's first model builds (add_node, add_expression_node, add_image2d_node, get_graph_json, set_graph_json), are the same nodes. An empty graph generates a sphere of radius 32 at the origin; one that does not lower generates nothing and says which node. use_xz_caching is wired to the core XZ-prefix cache flag with output-equivalence tested. Honest partial: debug_block_clipping, sdf_clip_threshold, subdivision_size, texture_mode, use_optimized_execution_map and use_subdivision are stored with their pinned defaults but steer nothing, pending core block clipping, subdivision range analysis, texture outputs and the execution map.",
+   "evidence": "Pinned surface registered: get_main_function, clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range through the core's interval analysis (which bounds a noise node over a box by what the noise can give there, not by its whole range), raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, the two sphere bakes (bake_sphere_bumpmap and bake_sphere_normalmap sample the SDF on a sphere in panorama projection, one row of the image as one graph slice, in voxel-core), the node_name_changed signal and the stored graph_data. The graph is the generator's main VoxelGraphFunction: what a script builds through get_main_function(), and what the port's first model builds (add_node, add_expression_node, add_image2d_node, get_graph_json, set_graph_json), are the same nodes. An empty graph generates a sphere of radius 32 at the origin; one that does not lower generates nothing and says which node. use_xz_caching is wired to the core XZ-prefix cache flag with output-equivalence tested. Honest partial: debug_block_clipping, sdf_clip_threshold, subdivision_size, texture_mode, use_optimized_execution_map and use_subdivision are stored with their pinned defaults but steer nothing, pending core block clipping, subdivision range analysis, texture outputs and the execution map.",
    "source_paths": [
     "upstream:doc/classes/VoxelGeneratorGraph.xml",
     "rust/voxel-gdext/src/voxel_buffer.rs",
@@ -422,7 +424,8 @@
     "rust/voxel-gdext/smoke_test/graph_function.gd#graph_data_round_trips",
     "rust/voxel-gdext/smoke_test/graph_function.gd#terrain_generates_from_the_graph",
     "rust/voxel-gdext/smoke_test/graph_function.gd#first_model",
-    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_graph_sphere_bakes"
+    "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_graph_sphere_bakes",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes"
    ]
   },
   {
@@ -469,22 +472,23 @@
    "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelGeneratorNoise",
-   "evidence": "Pinned surface complete: channel, height_start, height_range and the required noise resource plus generate_block. The assigned noise resource drives generation through its ClassDB getters with per-class enum decoding (ZN_FastNoiseLite and FastNoise2 encodings differ and are mapped separately); unknown resource classes log and fall back to the sampler default. Own seed/frequency remain the documented fallback when no resource is assigned. Core NoiseConfig honors fractal passthrough. Behavioral tests pin determinism per configuration, seed divergence, channel wiring and the per-class noise-type decode.",
+   "evidence": "Pinned surface complete: channel, height_start, height_range and the required noise resource plus generate_block. The assigned noise resource (ZN_FastNoiseLite, Godot's FastNoiseLite or a FastNoise2) drives generation from its settings, read setting for setting into the FastNoiseLite C++ of upstream, which gives every value in the same bits (rust/voxel-core/tests/fastnoise_parity.rs); the domain warp a noise carries is followed. In Godot the generator is checked against its resource's 3D noise with a fractal domain warp on it: (noise + bias) / frequency, the bias a ramp across the height range, within 3e-6 over a block. A resource of another class is reported. Behavioral tests pin determinism per configuration, seed divergence, channel wiring and the per-class noise-type decode.",
    "source_paths": [
     "upstream:doc/classes/VoxelGeneratorNoise.xml",
     "rust/voxel-gdext/src/generators.rs"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/generators.rs#noise_generator_honors_noise_resource_params",
-    "rust/voxel-gdext/src/generators.rs#noise_generator_from_params_wires_the_channel"
+    "rust/voxel-gdext/src/generators.rs#noise_generator_from_params_wires_the_channel",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_generator_checks"
    ]
   },
   {
    "name": "VoxelGeneratorNoise2D",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelGeneratorNoise2D",
-   "evidence": "Registered under its canonical name and resolved by the terrains. Upstream inherits VoxelGeneratorHeightmap; gdext 0.5 cannot inherit user classes, so the inherited members (channel, height_start, iso_scale, offset, generate_block) are re-declared on a flat Resource subclass. The required `noise` resource owns the sampler settings (read through its get_seed/get_frequency/get_noise_type/get_fractal_* getters); `curve` accepts Godot's `Curve` (sampled like upstream over [0,1]) or `ZN_Curve`. Honest partial: the noise is sampled by the portable noise engine rather than by the `Noise` resource itself, so values match only for settings that engine reproduces, and the Godot parent class is Resource. `height_range` defaults to 200, upstream's own default for this class.",
+   "evidence": "Pinned surface complete: channel, height_start, height_range, iso_scale, offset, the required noise resource, curve and generate_block. Upstream inherits VoxelGeneratorHeightmap; gdext 0.5 cannot inherit user classes, so the inherited members are re-declared on a flat Resource subclass, a difference kept on purpose as for every generator. A column is y - (height_start + height_range * h) for h = 0.5 + 0.5 * noise over (x, z), or for what a Curve gives of h, sampled baked, as upstream; iso_scale and offset apply as upstream's heightmap generator applies them. The noise is ZN_FastNoiseLite, Godot's FastNoiseLite or a FastNoise2, read into the FastNoiseLite C++ of upstream, which gives every value in the same bits (rust/voxel-core/tests/fastnoise_parity.rs), the domain warp a noise carries included. In Godot the generator is checked against its resource's 2D noise with and without a fractal domain warp, within 1e-4 of the column formula over a block, and the port's resource gives the same block as Godot's. A resource of another class is reported. height_range defaults to 200, upstream's own default for this class.",
    "source_paths": [
     "upstream:doc/classes/VoxelGeneratorNoise2D.xml",
     "rust/voxel-gdext/src/generators.rs"
@@ -530,7 +534,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelGraphFunction",
-   "evidence": "The pinned surface is registered and checked in Godot: 32 methods, the stored graph_data, input_definitions and output_definitions, the node_name_changed and compiled signals, and 58 node type constants. The graph is the core's typed node model (rust/voxel-core/src/generators/graph/function.rs): 59 node types in upstream's order with ids from 1, upstream's rules for wires, cycles and names, parameters, named expression inputs, custom IO definitions and function nodes calling other functions, lowered to the runtime graph that generates terrain. graph_data is upstream's format, version 2, and round-trips through a save and a load with the function a node calls as a sub-resource. A handler of either signal may read the function and its generator while the signal is emitted. Honest partial: seven node types are listed but do not lower yet: SdfSphereHeightmap, FastNoiseGradient2D/3D, Spots2D/3D and FastNoise2_2D/3D. Two differences are kept on purpose: a definition set by hand stays where upstream picks both anew from the nodes at every compile, with a side left empty picked from the nodes; and a parameter of another kind is refused and reported where upstream stores it and reads zero. compile_and_sample is a port extra: upstream binds no compile method.",
+   "evidence": "The pinned surface is registered and checked in Godot: 32 methods, the stored graph_data, input_definitions and output_definitions, the node_name_changed and compiled signals, and 58 node type constants. The graph is the core's typed node model (rust/voxel-core/src/generators/graph/function.rs): 59 node types in upstream's order with ids from 1, upstream's rules for wires, cycles and names, parameters, named expression inputs, custom IO definitions and function nodes calling other functions, lowered to the runtime graph that generates terrain. The noise nodes give what their resources give: the port's noise and Godot's, FastNoise2 with its terrace and remap, a gradient (the moved position, an axis at a time) and the spots, and the range a noise node has over a box is what the noise can give there. graph_data is upstream's format, version 2, and round-trips through a save and a load with the function a node calls as a sub-resource. A handler of either signal may read the function and its generator while the signal is emitted. Honest partial: one node type is listed but does not lower yet, SdfSphereHeightmap. Two differences are kept on purpose: a definition set by hand stays where upstream picks both anew from the nodes at every compile, with a side left empty picked from the nodes; and a parameter of another kind is refused and reported where upstream stores it and reads zero. compile_and_sample is a port extra: upstream binds no compile method.",
    "source_paths": [
     "upstream:doc/classes/VoxelGraphFunction.xml",
     "rust/voxel-gdext/src/graph_function.rs",
@@ -544,7 +548,8 @@
     "rust/voxel-gdext/smoke_test/graph_function.gd#function_nodes",
     "rust/voxel-gdext/smoke_test/graph_function.gd#graph_data_round_trips",
     "rust/voxel-gdext/smoke_test/graph_function.gd#terrain_generates_from_the_graph",
-    "rust/voxel-gdext/smoke_test/graph_function.gd#first_model"
+    "rust/voxel-gdext/smoke_test/graph_function.gd#first_model",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes"
    ]
   },
   {
@@ -1085,31 +1090,42 @@
   },
   {
    "name": "ZN_FastNoiseLite",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "ZN_FastNoiseLite",
-   "evidence": "Everything except warp_noise is implemented: the four sampling methods with the pinned Vector3 signature for get_noise_3dv (previously Vector2), true 2D sampling (previously a 3D slice), 13 properties with pinned defaults and all 24 pinned constants; the engine is the same fastnoise-lite library upstream wraps, so numeric parity is real. warp_noise stays absent because it requires ZN_FastNoiseLiteGradient, which is deferred with the GPU-adjacent gradient work.",
+   "evidence": "Pinned surface complete and functional: the four sampling methods with the pinned Vector3 signature for get_noise_3dv, true 2D sampling, 13 properties with pinned defaults, all 24 pinned constants, and warp_noise, which takes a ZN_FastNoiseLiteGradient and moves every sampled position first. The engine is the FastNoiseLite C++ of upstream, the code Godot's FastNoiseLite wraps, in the same bits: rust/voxel-core/tests/fastnoise_parity.rs checks 15 872 values against what the pinned header prints, every kind, fractal, cellular setting, rotation and warp, in 2D and in 3D (the workspace carries the Rust crate with three sums of its 3D OpenSimplex2 kernel as the C++ has them). In Godot the resource is checked against Godot's own FastNoiseLite for every kind and fractal, a noise node of a graph gives what its resource gives with a gradient warping it, and a generator reads the domain warp a noise carries. A resource of another class is reported.",
    "source_paths": [
     "upstream:doc/classes/ZN_FastNoiseLite.xml",
-    "rust/voxel-gdext/src/resources3.rs"
+    "rust/voxel-gdext/src/resources3.rs",
+    "rust/voxel-core/tests/fastnoise_parity.rs",
+    "rust/voxel-core/src/generators/noise.rs",
+    "rust/vendor/fastnoise-lite/PATCH.md"
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/resources3.rs#fast_noise_lite_constants_match_pinned_enum_values",
     "rust/voxel-gdext/src/resources3.rs#fast_noise_lite_get_noise_3dv_equivalent_to_get_noise_3d",
-    "rust/voxel-gdext/src/resources3.rs#fast_noise_lite_2d_matches_crate_true_2d_sampler"
+    "rust/voxel-gdext/src/resources3.rs#fast_noise_lite_2d_matches_crate_true_2d_sampler",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes",
+    "rust/voxel-gdext/smoke_test/runtime_correctness.gd#_run_generator_checks"
    ]
   },
   {
    "name": "ZN_FastNoiseLiteGradient",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "ZN_FastNoiseLiteGradient",
-   "evidence": "The canonical gradient resource is registered with its pinned members: `warp_2d` and `warp_3d` return the domain-warp vector of a FastNoiseLite sampler at `position`, scaled by `amplitude`, with fractal gain applied. Honest partial: upstream calls FastNoiseLite's dedicated gradient functions (which Godot's resource does not expose), while this port derives the vector from the portable noise engine's warp, so values are not numerically identical to the C++ library.",
+   "evidence": "Pinned surface complete: warp_2d and warp_3d move a position by the domain warp of the FastNoiseLite C++ of upstream, with its 9 properties (the period is the reciprocal of the frequency and stays at least 0.0001, as upstream's setter has it; the fractal octaves at least 1) and its 9 constants. The engine is that C++ in the same bits (rust/voxel-core/tests/fastnoise_parity.rs: 2880 of its values are warps). In Godot the resource is checked against the domain warp of Godot's own FastNoiseLite for every warp type, warp fractal and octave count, in 2D and in 3D, once Godot's warp is set to the settings a gradient starts from (3 octaves, a lacunarity of 2 and a gain of 0.5, where Godot's start from 5 and 6); and a gradient node of a graph gives where its resource moves the position, an axis at a time.",
    "source_paths": [
     "upstream:doc/classes/ZN_FastNoiseLiteGradient.xml",
-    "rust/voxel-gdext/src/resources3.rs"
+    "rust/voxel-gdext/src/resources3.rs",
+    "rust/voxel-core/tests/fastnoise_parity.rs",
+    "rust/voxel-core/src/generators/noise.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes",
+    "rust/voxel-gdext/src/resources3.rs#fast_noise_lite_gradient_defaults_match_pinned_xml",
+    "rust/voxel-gdext/src/resources3.rs#fast_noise_lite_gradient_is_the_domain_warp_of_its_settings"
+   ]
   },
   {
    "name": "ZN_SpotNoise",

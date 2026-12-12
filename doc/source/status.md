@@ -19,8 +19,8 @@ That file is the product queue; this page is the parity matrix.
 | Transvoxel mesher | ✅ | Regular + transition cells, texturing modes; verified against C++ goldens (bit-exact indices/masks, 1e-5 floats). Typed zero-copy SDF input (Wave 3 B1): monomorphized `build_regular_mesh` per channel depth, dyn-dispatch adapter only as fallback and for transition passes. |
 | Cubes mesher | ✅ | Greedy + simple, palette; atlased mode deferred. Zero-copy typed-channel slice (`Cow<[u32]>` via `channel_typed_slice`) with per-voxel fallback (Wave 3 B5). |
 | Blocky mesher | ✅ | Bake + AO + skirts + shadow occluders + mesh-face split + ortho-rotation + cutout sides. The variants of a type library (a model per combination of attribute values, the rotations turned from the base model) bake into the same model table. Inner-part AO is still a TODO; fluids are not meshed. |
-| Simple generators (flat/waves/noise/heightmap/image) | ✅ | |
-| Graph generator | ✅ | The graph is a `VoxelGraphFunction`: typed nodes in upstream's order, wires, parameters and function nodes calling sub-functions, lowered once to the runtime graph. Seven node types are not computed yet, six performance properties are stored but steer nothing, and range analysis is still limited. |
+| Simple generators (flat/waves/noise/heightmap/image) | ✅ | The noise of them is the FastNoiseLite C++ of the original module in the same bits: 15 872 values of every kind, fractal, cellular setting, rotation and warp are checked against what the pinned header prints (`fastnoise_parity`), and in Godot against Godot's own `FastNoiseLite`. A `FastNoiseLite` of Godot's with a domain warp is followed, and gives the same terrain. |
+| Graph generator | ✅ | The graph is a `VoxelGraphFunction`: typed nodes in upstream's order, wires, parameters and function nodes calling sub-functions, lowered to the runtime graph. The noise nodes give what their resources give: the port's noise and Godot's, `FastNoise2` with its terrace and remap, a gradient and the spots. One node type is not computed yet (`SdfSphereHeightmap`), and six performance properties are stored but steer nothing. A noise node's range over a box is what the noise can give there, so blocks far from the surface are one value without a sample per voxel. |
 | Region files (`.vxr` + `meta.vxrm`) | ✅ | Channel depths locked on first save. `convert_files` rewrites region/sector/block size. LRU eviction and cross-process file locking remain open. |
 | Terrain paging (`VoxelTerrainCore`) | ✅ | Fixed-LOD and Variable-LOD clipbox planner, save-on-unload, viewer pairing, debug snapshot. |
 | Rays, box movement, pathfinding | ✅ | Rays hit the collision boxes of blocky models or the first voxel with a value. The box mover is upstream's: it slides a box along Y, X and Z against the voxel boxes around it and climbs steps. A* walks agents two voxels tall on blocky terrain. |
@@ -104,8 +104,10 @@ explicit port; the pilot branch is retired.
 - **C++-golden parity** covers the transvoxel regular mesher + tables: the
   goldens are produced by compiling the *actual upstream C++* in
   `cpp-baseline`, and the comparator enforces bit-exact structural data. The
-  rest of the parity suite is Rust re-ports of upstream C++ unit tests,
-  hand-computed values, and regression pins.
+  same harness prints what upstream's FastNoiseLite header gives, and the
+  noise engine of the port is checked to give every value in the same bits
+  (the rest of the parity suite is Rust re-ports of upstream C++ unit tests,
+  hand-computed values, and regression pins).
 - Clippy/fmt enforced clean; release uses `panic = "unwind"` (so unit tests
   can `catch_unwind`) but FFI-facing code must still return errors instead of
   panicking — unwind across the Godot C ABI is undefined.
@@ -123,7 +125,9 @@ explicit port; the pilot branch is retired.
   rays, materials, the box mover), the type library, a generator and a stream
   written in GDScript (only in a build with the `script-callbacks` feature),
   replication, and the persistence of every stored property of every class. A
-  check fails too when a terrain of its scene could not shut down.
+  check fails too on what only its log shows: a Rust panic, a GDScript error
+  (it aborts the function it is in, so the assertions after it never run), a
+  terrain that could not shut down, or instances left behind at exit.
 - Not verified: a run on an Android device, and the iOS, macOS and Windows
   builds. The checks run headless on Linux, in Godot 4.7.2. The Android
   libraries build with NDK r30. CI on GitHub runs nothing: its four workflows

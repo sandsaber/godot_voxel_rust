@@ -175,8 +175,40 @@ terrain.set_generator(graph)   # a sphere of radius 8 at the origin
   a node that cannot be lowered generates nothing, and `compile()` names the
   node.
 
-Seven node types are listed but not computed yet: `SdfSphereHeightmap`,
-`FastNoiseGradient2D`/`3D`, `Spots2D`/`3D` and `FastNoise2_2D`/`3D`.
+One node type is listed but not computed yet: `SdfSphereHeightmap`.
+
+### The noise nodes
+
+A node that takes a noise gives what its resource gives:
+
+- `Noise2D` and `Noise3D` take Godot's `FastNoiseLite`; `FastNoise2D` and
+  `FastNoise3D` take the port's `ZN_FastNoiseLite`. Both take either resource,
+  and the two are the same noise, setting for setting: every kind, every
+  fractal and every cellular return type agree to the last digits, and so does
+  the domain warp each one may carry. `FastNoise2_2D` and `FastNoise2_3D` take
+  a `FastNoise2`, its terrace and its remap included.
+- `FastNoiseGradient2D` and `FastNoiseGradient3D` take a
+  `ZN_FastNoiseLiteGradient` and give where the gradient moves the position,
+  one output per axis. That is the domain warp of Godot's `FastNoiseLite`. The
+  two start from different fractal settings: a gradient from 3 octaves, a
+  lacunarity of 2 and a gain of 0.5, Godot's warp from 5 octaves and a
+  lacunarity of 6. Set the same, they move a position to the same bits in 2D
+  and within the last bits in 3D.
+- `Spots2D` and `Spots3D` take a `ZN_SpotNoise`.
+
+A node without its resource does not lower, and `compile()` names it. The
+range a noise node has over a box is narrower than the whole range of the
+noise near a block, and every value in the block lies in it, so a graph of
+them tells a terrain which blocks are solid and which are air.
+
+The engine under every noise is the FastNoiseLite of the original module, and
+Godot wraps the same C++. The port gives every value of it in the same bits:
+`voxel-core/tests/fastnoise_parity.rs` checks what the engine gives against
+what the original header prints, every kind, fractal, cellular setting,
+rotation and warp, in 2D and in 3D. The published Rust crate it was taken from
+rounded three sums of 3D OpenSimplex2 another way, which that kernel's seams
+turn into visible jumps, so the workspace carries a copy with them as the C++
+has them (`rust/vendor/fastnoise-lite`).
 
 ### The port's first model
 
