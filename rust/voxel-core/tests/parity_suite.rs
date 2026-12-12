@@ -8397,9 +8397,10 @@ mod graph_generator_block_parity {
         );
     }
 
-    /// A GraphGenerator with a constant SDF produces that constant everywhere.
+    /// A constant SDF that is far from the surface is clipped: upstream's
+    /// default fills the block with one value instead of sampling it.
     #[test]
-    fn graph_generator_constant_sdf() {
+    fn graph_generator_constant_sdf_is_clipped() {
         let mut g = Graph::new();
         let c = g.push(NodeKind::Constant(-5.0));
         g.push(NodeKind::OutputSdf {
@@ -8416,9 +8417,41 @@ mod graph_generator_block_parity {
             origin_in_voxels: Vector3i::zero(),
             lod: 0,
         };
-        let _ = gen.generate_block(query);
+        let result = gen.generate_block(query);
+        let v = buf.get_voxel_f(4, 4, 4, ChannelId::Sdf.index());
+        assert!(
+            (v - (-100.0)).abs() < 1e-5,
+            "a constant -5 is matter, so far that it is clipped: {v}"
+        );
+        assert!(result.max_lod_hint, "matter alone never shows the surface");
+    }
+
+    /// With clipping off, a constant SDF is that constant everywhere.
+    #[test]
+    fn graph_generator_constant_sdf() {
+        let mut g = Graph::new();
+        let c = g.push(NodeKind::Constant(-5.0));
+        g.push(NodeKind::OutputSdf {
+            a: Some(GraphPort { node: c, output: 0 }),
+        });
+        let gen = GraphGenerator::new(g);
+        gen.settings().set_sdf_clip_threshold(1.0e30);
+
+        let mut buf = VoxelBuffer::with_size(Vector3i::splat(8));
+        let mut fmt = VoxelFormat::new();
+        fmt.depths[ChannelId::Sdf.index()] = ChannelDepth::Bit32;
+        fmt.configure_buffer(&mut buf);
+        let query = VoxelQueryData {
+            buffer: &mut buf,
+            origin_in_voxels: Vector3i::zero(),
+            lod: 0,
+        };
+        let result = gen.generate_block(query);
         let v = buf.get_voxel_f(4, 4, 4, ChannelId::Sdf.index());
         assert!((v - (-5.0)).abs() < 1e-5, "constant SDF should be -5: {v}");
+        // One single value is still filled, never sampled, and the surface
+        // is not in the block.
+        assert!(result.max_lod_hint);
     }
 
     /// GraphGenerator::graph() returns the original graph.

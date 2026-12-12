@@ -20,7 +20,9 @@ use godot::prelude::*;
 use voxel_core::edition::voxel_tool::SdfRayHit;
 use voxel_core::generators::graph::function::FunctionError;
 use voxel_core::generators::graph::function::GraphFunction;
-use voxel_core::generators::graph::{CompiledGraph, Graph, GraphPort, NodeKind};
+use voxel_core::generators::graph::{
+    CompiledGraph, Graph, GraphGeneratorSettings, GraphPort, NodeKind,
+};
 use voxel_core::instancing::collision::{
     collider_range, colliders_wanted, distance_squared_to_block, ColliderRange,
 };
@@ -4657,31 +4659,19 @@ pub struct VoxelGeneratorGraphGD {
     graph_data: PhantomVar<VarDictionary>,
     // -----------------------------------------------------------------
     // Pinned VoxelGeneratorGraph members (upstream VoxelGeneratorGraph.xml).
-    // Backing fields + validated setters; `use_xz_caching` is wired into the
-    // core generator, the rest are stored faithfully (see setter comments).
     // -----------------------------------------------------------------
-    /// Pinned `debug_block_clipping` (stored; upstream inverts clipped blocks
-    /// for visualization — the Rust core does not implement block clipping
-    /// inversion yet, so this currently steers nothing).
-    debug_block_clipping_value: bool,
-    /// Pinned `sdf_clip_threshold` (stored; core culling is interval-based and
-    /// always-on, so the threshold does not gate anything yet).
-    sdf_clip_threshold_value: f32,
-    /// Pinned `subdivision_size` (stored; the core does not run range analysis
-    /// on block subdivisions yet).
-    subdivision_size_value: i64,
-    /// Pinned `texture_mode` (stored; texture outputs are not produced by the
-    /// Rust graph runtime yet).
+    /// How the generator fills a block: `sdf_clip_threshold`, `use_subdivision`,
+    /// `subdivision_size`, `use_xz_caching` and `debug_block_clipping`, with
+    /// upstream's defaults. Shared with every generator a terrain builds from
+    /// this resource (see `create_core_generator`), which reads them at each
+    /// block: one changed while the terrain runs holds from the next block on.
+    settings: Arc<GraphGeneratorSettings>,
+    /// Pinned `texture_mode` (stored; the graph produces no texture outputs
+    /// yet, so either mode gives the same voxels).
     texture_mode_value: i64,
-    /// Pinned `use_optimized_execution_map` (stored; the Rust runtime has no
-    /// per-area node-skipping execution map yet).
+    /// Pinned `use_optimized_execution_map` (stored; the compiled graph
+    /// already leaves out the nodes no output reads, and skips none per area).
     use_optimized_execution_map_value: bool,
-    /// Pinned `use_subdivision` (stored; gates `subdivision_size`, which the
-    /// core does not consume yet).
-    use_subdivision_value: bool,
-    /// Pinned `use_xz_caching` — wired to the core generator's XZ-prefix
-    /// cache (see `create_core_generator`).
-    use_xz_caching_value: bool,
     /// Pinned `texture_mode` GDScript property (enum `TextureMode`).
     #[export]
     #[var(hint = ENUM, hint_string = "Mixel4,Single", get = get_texture_mode, set = set_texture_mode)]
@@ -4721,13 +4711,9 @@ impl IResource for VoxelGeneratorGraphGD {
             main_function: crate::graph_function::VoxelGraphFunctionGD::new_gd(),
             graph_data: PhantomVar::default(),
             // Pinned upstream defaults (VoxelGeneratorGraph.xml).
-            debug_block_clipping_value: false,
-            sdf_clip_threshold_value: 1.5,
-            subdivision_size_value: 16,
+            settings: Arc::new(GraphGeneratorSettings::new()),
             texture_mode_value: 0,
             use_optimized_execution_map_value: true,
-            use_subdivision_value: true,
-            use_xz_caching_value: true,
             debug_block_clipping: PhantomVar::default(),
             sdf_clip_threshold: PhantomVar::default(),
             subdivision_size: PhantomVar::default(),
@@ -5047,48 +5033,46 @@ impl VoxelGeneratorGraphGD {
     // Pinned VoxelGeneratorGraph members (upstream VoxelGeneratorGraph.xml).
     // -----------------------------------------------------------------
 
-    /// Pinned `debug_block_clipping` getter. Stored faithfully; the core does
-    /// not implement clipped-block inversion yet, so it steers nothing.
+    /// Pinned `debug_block_clipping` getter.
     #[func]
     fn is_debug_clipped_blocks(&self) -> bool {
-        self.debug_block_clipping_value
+        self.settings.debug_block_clipping()
     }
 
     #[func]
     fn set_debug_clipped_blocks(&mut self, enabled: bool) {
-        self.debug_block_clipping_value = enabled;
+        self.settings.set_debug_block_clipping(enabled);
     }
 
-    /// Pinned `sdf_clip_threshold` getter (any finite real).
+    /// Pinned `sdf_clip_threshold` getter: how far from the surface a block
+    /// section must lie to be filled as air or matter without being sampled.
     #[func]
     fn get_sdf_clip_threshold(&self) -> f32 {
-        self.sdf_clip_threshold_value
+        self.settings.sdf_clip_threshold()
     }
 
+    /// A negative threshold is taken as zero, as upstream does. One that is
+    /// not a number is refused.
     #[func]
     fn set_sdf_clip_threshold(&mut self, threshold: f32) {
         if validate_graph_finite_float(threshold).is_err() {
             godot_error!("VoxelGeneratorGraph.set_sdf_clip_threshold: value must be finite");
             return;
         }
-        self.sdf_clip_threshold_value = threshold;
+        self.settings.set_sdf_clip_threshold(threshold);
     }
 
-    /// Pinned `subdivision_size` getter (positive power of two).
+    /// Pinned `subdivision_size` getter.
     #[func]
     fn get_subdivision_size(&self) -> i64 {
-        self.subdivision_size_value
+        self.settings.subdivision_size()
     }
 
+    /// Any integer, as upstream takes it: a block is subdivided only when its
+    /// size is a multiple of this. One below 1 never subdivides.
     #[func]
     fn set_subdivision_size(&mut self, size: i64) {
-        if validate_graph_subdivision_size(size).is_err() {
-            godot_error!(
-                "VoxelGeneratorGraph.set_subdivision_size: value must be a power of two >= 2"
-            );
-            return;
-        }
-        self.subdivision_size_value = size;
+        self.settings.set_subdivision_size(size);
     }
 
     /// Pinned `texture_mode` getter (enum `TextureMode`).
@@ -5120,28 +5104,28 @@ impl VoxelGeneratorGraphGD {
         self.use_optimized_execution_map_value = enabled;
     }
 
-    /// Pinned `use_subdivision` getter. Gates `subdivision_size`, which the
-    /// core does not consume yet.
+    /// Pinned `use_subdivision` getter: whether `subdivision_size` is used.
     #[func]
     fn is_using_subdivision(&self) -> bool {
-        self.use_subdivision_value
+        self.settings.use_subdivision()
     }
 
     #[func]
     fn set_use_subdivision(&mut self, enabled: bool) {
-        self.use_subdivision_value = enabled;
+        self.settings.set_use_subdivision(enabled);
     }
 
-    /// Pinned `use_xz_caching` getter. Wired to the core generator's
-    /// XZ-prefix cache (see `create_core_generator`).
+    /// Pinned `use_xz_caching` getter: whether the parts of the graph that
+    /// read only X and Z are computed on the first slice of a section and kept
+    /// for the next ones.
     #[func]
     fn is_using_xz_caching(&self) -> bool {
-        self.use_xz_caching_value
+        self.settings.use_xz_caching()
     }
 
     #[func]
     fn set_use_xz_caching(&mut self, enabled: bool) {
-        self.use_xz_caching_value = enabled;
+        self.settings.set_use_xz_caching(enabled);
     }
 
     /// Upstream's `graph_data`: what the main function saves.
@@ -5392,8 +5376,8 @@ impl VoxelGeneratorGraphGD {
 
     /// Build the engine-agnostic generator assigned to terrain. An empty graph
     /// becomes a default origin sphere so assigning this resource never
-    /// silently turns into Waves. The pinned `use_xz_caching` property gates
-    /// the core generator's XZ-prefix cache.
+    /// silently turns into Waves. The generator shares the performance tuning
+    /// properties, so one changed after it was built holds from the next block.
     pub(crate) fn create_core_generator(&self) -> voxel_core::storage::SharedVoxelGenerator {
         let graph = match self.lowered_graph(false) {
             Ok(graph) if graph.nodes().is_empty() => default_sphere_graph(),
@@ -5407,7 +5391,7 @@ impl VoxelGeneratorGraphGD {
         };
         Arc::new(
             voxel_core::generators::graph::GraphGenerator::new(graph)
-                .with_xz_caching(self.use_xz_caching_value),
+                .with_settings(self.settings.clone()),
         )
     }
 }
@@ -5722,15 +5706,6 @@ fn validate_graph_finite_float(value: f32) -> Result<f32, &'static str> {
         return Err("value must be finite");
     }
     Ok(value)
-}
-
-/// `subdivision_size` must be a positive power of two (upstream rejects other
-/// values so block subdivision stays aligned).
-fn validate_graph_subdivision_size(size: i64) -> Result<i64, &'static str> {
-    if size < 2 || (size & (size - 1)) != 0 {
-        return Err("value must be a power of two >= 2");
-    }
-    Ok(size)
 }
 
 /// `texture_mode` accepts exactly the two pinned `TextureMode` values.
@@ -6103,8 +6078,8 @@ mod graph_generator_tests {
     use super::{
         graph_compile_error_report, graph_debug_analyze_range,
         graph_measure_microseconds_per_voxel, graph_raycast_sdf_approx, sample_compiled_sdf,
-        validate_graph_finite_float, validate_graph_subdivision_size, validate_graph_texture_mode,
-        waves_preset_graph, VoxelGeneratorGraphGD,
+        validate_graph_finite_float, validate_graph_texture_mode, waves_preset_graph,
+        VoxelGeneratorGraphGD,
     };
     use voxel_core::generators::graph::function::{GraphFunction, NoFunctions};
     use voxel_core::generators::graph::{
@@ -6317,16 +6292,6 @@ mod graph_generator_tests {
 
     #[test]
     fn generator_graph_property_round_trips() {
-        // subdivision_size: powers of two >= 2 pass, everything else fails.
-        for valid in [2_i64, 4, 8, 16, 32, 64] {
-            assert_eq!(validate_graph_subdivision_size(valid), Ok(valid));
-        }
-        for invalid in [0_i64, 1, 3, 5, 12, -8] {
-            assert!(
-                validate_graph_subdivision_size(invalid).is_err(),
-                "{invalid} must be rejected"
-            );
-        }
         // sdf_clip_threshold: any finite real.
         assert_eq!(validate_graph_finite_float(1.5), Ok(1.5));
         assert_eq!(validate_graph_finite_float(-3.0), Ok(-3.0));

@@ -43,7 +43,9 @@ func _ready() -> void:
 	noise_nodes()
 	function_nodes()
 	graph_data_round_trips()
+	block_clipping()
 	await terrain_generates_from_the_graph()
+	await tuning_holds_for_the_terrain()
 	first_model()
 	var left := DirAccess.get_files_at(DIRECTORY)
 	for file in left:
@@ -596,6 +598,115 @@ func graph_data_round_trips() -> void:
 	_ok(broken.get_node_ids() == PackedInt32Array(), "data that cannot be read leaves a function empty")
 
 
+## What a generator writes at `pos` into a 16³ block of 32-bit SDF at `origin`.
+func _block_value(generator: VoxelGeneratorGraph, pos: Vector3i, origin: Vector3i) -> float:
+	var buffer := VoxelBuffer.new()
+	buffer.create(16, 16, 16)
+	buffer.set_channel_depth(VoxelBuffer.CHANNEL_SDF, VoxelBuffer.DEPTH_32_BIT)
+	generator.generate_block(buffer, origin, 0)
+	return float(buffer.get_voxel_f(pos.x, pos.y, pos.z, VoxelBuffer.CHANNEL_SDF))
+
+
+## How the performance tuning properties fill a block. The ground lies at
+## `y = 10.25`, so the voxel at `y = 12` is 1.75 from it: beyond the default
+## threshold, and within two.
+func block_clipping() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var y: int = function.create_node(function.NODE_INPUT_Y, Vector2.ZERO, 0)
+	var ground: int = function.create_node(function.NODE_CONSTANT, Vector2.ZERO, 0)
+	# A constant's value is its parameter.
+	function.set_node_param(ground, 0, 10.25)
+	var below: int = function.create_node(function.NODE_SUBTRACT, Vector2.ZERO, 0)
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(y, 0, below, 0)
+	function.add_connection(ground, 0, below, 1)
+	function.add_connection(below, 0, output, 0)
+
+	_ok(
+		is_equal_approx(generator.get_sdf_clip_threshold(), 1.5)
+		and generator.is_using_subdivision()
+		and generator.get_subdivision_size() == 16
+		and generator.is_using_xz_caching()
+		and not generator.is_debug_clipped_blocks(),
+		"the performance tuning starts at upstream's defaults"
+	)
+	var near: float = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	_ok(_near(near, 1.75), "a block the ground crosses is sampled (%f)" % near)
+	var above: float = _block_value(generator, Vector3i(3, 12, 5), Vector3i(0, 32, 0))
+	var under: float = _block_value(generator, Vector3i(3, 12, 5), Vector3i(0, -32, 0))
+	_ok(
+		_near(above, 100.0) and _near(under, -100.0),
+		"and one entirely beyond the threshold is one value: air, or matter (%f, %f)" % [above, under]
+	)
+
+	generator.set_subdivision_size(4)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	var grounded: float = _block_value(generator, Vector3i(3, 10, 5), Vector3i.ZERO)
+	_ok(
+		_near(near, 100.0) and _near(grounded, -0.25),
+		"a block divided in sections of 4 has its top row filled as air, and the ground's row sampled (%f, %f)"
+		% [near, grounded]
+	)
+	generator.set_use_subdivision(false)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	_ok(_near(near, 1.75), "and is sampled whole with the subdivision off (%f)" % near)
+	generator.set_use_subdivision(true)
+	# Any size is taken, as upstream takes it. Only one the block is a
+	# multiple of divides it.
+	generator.set_subdivision_size(5)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	_ok(_near(near, 1.75), "a size the block is not a multiple of divides nothing (%f)" % near)
+	generator.set_subdivision_size(1)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	_ok(_near(near, 100.0), "a size of 1 fills every voxel beyond the threshold (%f)" % near)
+	generator.set_subdivision_size(0)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	_ok(_near(near, 1.75), "and a size below 1 divides nothing (%f)" % near)
+	generator.set_subdivision_size(4)
+
+	generator.set_sdf_clip_threshold(2.0)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	_ok(_near(near, 1.75), "a threshold of 2 reaches the voxel (%f)" % near)
+	generator.set_sdf_clip_threshold(1.5)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	_ok(_near(near, 100.0), "and the default does not (%f)" % near)
+	_ok(
+		is_equal_approx(generator.get_sdf_clip_threshold(), 1.5) and generator.get_subdivision_size() == 4,
+		"each property reads back what it was set to"
+	)
+
+	# The block starting right above the ground: its nearest voxel is 0.75 away.
+	var lowest: float = _block_value(generator, Vector3i(3, 0, 5), Vector3i(0, 11, 0))
+	_ok(_near(lowest, 0.75), "which the default threshold leaves sampled (%f)" % lowest)
+	generator.set_sdf_clip_threshold(0.0)
+	lowest = _block_value(generator, Vector3i(3, 0, 5), Vector3i(0, 11, 0))
+	_ok(_near(lowest, 100.0), "a threshold of 0 still fills what is on one side (%f)" % lowest)
+	generator.set_sdf_clip_threshold(-3.0)
+	_ok(
+		is_equal_approx(generator.get_sdf_clip_threshold(), 0.0),
+		"a negative threshold is zero, as in upstream"
+	)
+
+	generator.set_sdf_clip_threshold(1.5)
+	generator.set_debug_clipped_blocks(true)
+	above = _block_value(generator, Vector3i(3, 12, 5), Vector3i(0, 32, 0))
+	under = _block_value(generator, Vector3i(3, 12, 5), Vector3i(0, -32, 0))
+	_ok(
+		_near(above, -100.0) and _near(under, 100.0),
+		"debug_block_clipping fills them the other way round (%f, %f)" % [above, under]
+	)
+	generator.set_debug_clipped_blocks(false)
+	generator.set_use_xz_caching(false)
+	near = _block_value(generator, Vector3i(3, 12, 5), Vector3i.ZERO)
+	grounded = _block_value(generator, Vector3i(3, 10, 5), Vector3i.ZERO)
+	above = _block_value(generator, Vector3i(3, 12, 5), Vector3i(0, 32, 0))
+	_ok(
+		_near(near, 100.0) and _near(grounded, -0.25) and _near(above, 100.0),
+		"the XZ cache off gives the same block (%f, %f, %f)" % [near, grounded, above]
+	)
+
+
 ## A terrain generates what the graph says, through the main function.
 func terrain_generates_from_the_graph() -> void:
 	var generator := VoxelGeneratorGraph.new()
@@ -626,9 +737,12 @@ func terrain_generates_from_the_graph() -> void:
 		var outside: float = tool.get_voxel_f(Vector3i(20, 0, 0))
 		var edge: float = tool.get_voxel_f(Vector3i(8, 0, 0))
 		_ok(
-			_near(inside, -6.0, 1e-3) and _near(outside, 12.0, 1e-3) and absf(edge) < 1e-3,
-			"the graph a script built shapes the terrain (%f, %f, %f)" % [inside, outside, edge]
+			_near(inside, -6.0, 1e-3) and absf(edge) < 1e-3,
+			"the graph a script built shapes the terrain (%f, %f)" % [inside, edge]
 		)
+		# Twelve from the sphere is beyond the default threshold: the block
+		# is not sampled.
+		_ok(_near(outside, 100.0, 1e-3), "and one away from the surface holds air alone (%f)" % outside)
 	# A graph that does not lower makes nothing, and says which node.
 	var broken := VoxelGeneratorGraph.new()
 	var broken_function: VoxelGraphFunction = broken.get_main_function()
@@ -642,6 +756,86 @@ func terrain_generates_from_the_graph() -> void:
 	_ok(broken.compile().get("node_id") == loose, "a graph with a node that does not lower names it")
 	terrain.queue_free()
 	broken_terrain.queue_free()
+	await get_tree().process_frame
+
+
+## Waits for the terrain to hold the block around `pos`.
+func _area_loaded(tool: VoxelToolTerrain, pos: Vector3i) -> bool:
+	for attempt in SETTLE_ROUNDS:
+		for frame in SETTLE_FRAMES:
+			await get_tree().process_frame
+		if tool.is_area_editable(AABB(pos, Vector3(1, 1, 1))):
+			return true
+	return false
+
+
+## A performance property changed while a terrain runs holds for the blocks
+## it generates from then on. Ground at `y = 10.25` again; the viewer reaches
+## 16 voxels, so each place it moves to loads blocks never generated before.
+func tuning_holds_for_the_terrain() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var y: int = function.create_node(function.NODE_INPUT_Y, Vector2.ZERO, 0)
+	var ground: int = function.create_node(function.NODE_CONSTANT, Vector2.ZERO, 0)
+	# A constant's value is its parameter.
+	function.set_node_param(ground, 0, 10.25)
+	var below: int = function.create_node(function.NODE_SUBTRACT, Vector2.ZERO, 0)
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(y, 0, below, 0)
+	function.add_connection(ground, 0, below, 1)
+	function.add_connection(below, 0, output, 0)
+
+	var terrain: Node3D = ClassDB.instantiate("VoxelTerrain")
+	terrain.set_generator(generator)
+	var viewer: Node3D = ClassDB.instantiate("VoxelViewer")
+	viewer.set("view_distance", 16)
+	terrain.add_child(viewer)
+	add_child(terrain)
+	var tool: VoxelToolTerrain = terrain.get_voxel_tool()
+	tool.channel = VoxelBuffer.CHANNEL_SDF
+
+	# `holds` is what the block under the viewer holds at `y = 12`, once it is
+	# loaded, or NAN if it never is.
+	var holds := func(place: Vector3i) -> float:
+		var pos: Vector3i = place + Vector3i(3, 12, 5)
+		if not await _area_loaded(tool, pos):
+			return NAN
+		return float(tool.get_voxel_f(pos))
+
+	var value: float = await holds.call(Vector3i.ZERO)
+	_ok(_near(value, 1.75, 1e-3), "the terrain generates what the graph says (%f)" % value)
+
+	generator.set_subdivision_size(4)
+	viewer.position = Vector3(48.0, 0.0, 0.0)
+	value = await holds.call(Vector3i(48, 0, 0))
+	_ok(_near(value, 100.0, 1e-3), "a subdivision size set while it runs fills the new blocks (%f)" % value)
+
+	generator.set_sdf_clip_threshold(10.0)
+	viewer.position = Vector3(-48.0, 0.0, 0.0)
+	value = await holds.call(Vector3i(-48, 0, 0))
+	_ok(_near(value, 1.75, 1e-3), "a threshold set while it runs reaches the new blocks (%f)" % value)
+
+	generator.set_sdf_clip_threshold(1.5)
+	generator.set_debug_clipped_blocks(true)
+	viewer.position = Vector3(0.0, 0.0, 48.0)
+	value = await holds.call(Vector3i(0, 0, 48))
+	_ok(
+		_near(value, -100.0, 1e-3),
+		"and the debug clipping fills them the other way round (%f)" % value
+	)
+
+	generator.set_debug_clipped_blocks(false)
+	generator.set_use_subdivision(false)
+	viewer.position = Vector3(0.0, 0.0, -48.0)
+	value = await holds.call(Vector3i(0, 0, -48))
+	_ok(_near(value, 1.75, 1e-3), "the subdivision off samples the new blocks whole (%f)" % value)
+
+	generator.set_use_xz_caching(false)
+	viewer.position = Vector3(48.0, 0.0, 48.0)
+	value = await holds.call(Vector3i(48, 0, 48))
+	_ok(_near(value, 1.75, 1e-3), "and the XZ cache off leaves them the same (%f)" % value)
+
+	terrain.queue_free()
 	await get_tree().process_frame
 
 
