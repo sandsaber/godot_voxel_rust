@@ -10,10 +10,8 @@
 //! names.
 //!
 //! The node types are upstream's, in its order, with its names, ports and
-//! parameter defaults. Seven of them are listed but not computed here:
-//! `SdfSphereHeightmap`, `FastNoiseGradient2D`, `FastNoiseGradient3D`,
-//! `Spots2D`, `Spots3D`, `FastNoise2_2D` and `FastNoise2_3D`. A graph that
-//! feeds one of them to an output does not lower, and says which node.
+//! parameter defaults, and every one of them lowers to what the runtime
+//! computes.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -227,8 +225,6 @@ pub struct NodeTypeSpec {
     pub inputs: &'static [PortSpec],
     pub outputs: &'static [&'static str],
     pub params: &'static [ParamSpec],
-    /// Whether the port computes this node.
-    pub implemented: bool,
 }
 
 const fn node_type_spec(
@@ -244,23 +240,6 @@ const fn node_type_spec(
         inputs,
         outputs,
         params,
-        implemented: true,
-    }
-}
-
-const fn pending_type(
-    name: &'static str,
-    inputs: &'static [PortSpec],
-    outputs: &'static [&'static str],
-    params: &'static [ParamSpec],
-) -> NodeTypeSpec {
-    NodeTypeSpec {
-        name,
-        category: Category::Generate,
-        inputs,
-        outputs,
-        params,
-        implemented: false,
     }
 }
 
@@ -536,8 +515,9 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
             param("mode", ParamType::Int, ParamDefault::Int(0)),
         ],
     ),
-    pending_type(
+    node_type_spec(
         "SdfSphereHeightmap",
+        Category::Sdf,
         &[
             input_auto("x", AutoConnect::X),
             input_auto("y", AutoConnect::Y),
@@ -708,7 +688,6 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
             default: ParamDefault::Nil,
             hidden: true,
         }],
-        implemented: true,
     },
     node_type_spec("CustomInput", Category::Input, &[], &["value"], &[]),
     node_type_spec(
@@ -2384,6 +2363,14 @@ fn legacy_draft(kind: &NodeKind) -> Result<LegacyDraft, String> {
             ],
             ..single(NODE_IMAGE_2D, vec![*x, *y])
         },
+        NodeKind::SphereHeightmap { x, y, z, heightmap } => LegacyDraft {
+            params: vec![
+                ParamValue::Image(heightmap.shared_image().clone()),
+                float_param(heightmap.radius()),
+                float_param(heightmap.factor()),
+            ],
+            ..single(NODE_SDF_SPHERE_HEIGHTMAP, vec![*x, *y, *z])
+        },
         NodeKind::Expression { x, y, z, expr } => {
             let mut draft = single(NODE_EXPRESSION, vec![*x, *y, *z]);
             draft.params = vec![ParamValue::Text(expr.expression_text().to_owned())];
@@ -2657,12 +2644,6 @@ impl<'a> Lowering<'a> {
                 ))
             }
         };
-        if !spec.implemented {
-            return Err(FunctionError::new(
-                Some(node.id),
-                format!("{} nodes are not available in this port", spec.name),
-            ));
-        }
         // A function node's outputs are the called function's; `expand` says
         // whether there is one with this index.
         if node.type_id != NODE_FUNCTION && (output as usize) >= node_output_count(node) {
@@ -2964,6 +2945,12 @@ impl<'a> Lowering<'a> {
                             },
                         }
                     }
+                    NODE_SDF_SPHERE_HEIGHTMAP => NodeKind::SphereHeightmap {
+                        x: take!(0),
+                        y: take!(1),
+                        z: take!(2),
+                        heightmap: Arc::new(sphere_heightmap_of(node)?),
+                    },
                     NODE_SDF_PLANE => NodeKind::SdfPlane {
                         y: take!(0),
                         height: take!(1),
@@ -3140,6 +3127,26 @@ impl<'a> Lowering<'a> {
 /// A parameter as a number, whatever the node made of it. A node without
 /// that many parameters takes the default; one set to nothing is zero, as
 /// upstream reads a null variant.
+/// The heightmap a `SdfSphereHeightmap` node holds: its image, its radius
+/// and its factor, with upstream's messages where the image cannot be read.
+fn sphere_heightmap_of(
+    node: &FunctionNode,
+) -> Result<crate::generators::graph::sphere_heightmap::SphereHeightmap, FunctionError> {
+    let image = match node.params.first() {
+        Some(ParamValue::Image(image)) => image,
+        _ => return Err(FunctionError::new(Some(node.id), "Image instance is null")),
+    };
+    if image.width() == 0 || image.height() == 0 {
+        return Err(FunctionError::new(Some(node.id), "Image is empty"));
+    }
+    crate::generators::graph::sphere_heightmap::SphereHeightmap::new(
+        image.clone(),
+        param_float(node, 1, 10.0),
+        param_float(node, 2, 1.0),
+    )
+    .map_err(|_| FunctionError::new(Some(node.id), "Image is empty"))
+}
+
 fn param_float(node: &FunctionNode, index: usize, default: f32) -> f32 {
     match node.params.get(index) {
         Some(ParamValue::Float(value)) => *value,
@@ -3302,12 +3309,6 @@ mod tests {
         assert_eq!(node_type(NODE_CUSTOM_OUTPUT).unwrap().name, "CustomOutput");
         assert!(node_type(NODE_TYPE_COUNT).is_none());
         assert!(node_type_id_from_name("Nope").is_none());
-        let pending: Vec<&str> = NODE_TYPES
-            .iter()
-            .filter(|spec| !spec.implemented)
-            .map(|spec| spec.name)
-            .collect();
-        assert_eq!(pending, ["SdfSphereHeightmap"]);
     }
 
     #[test]
@@ -4501,6 +4502,74 @@ mod tests {
         assert_eq!(
             lower(&function, &NoFunctions).unwrap_err(),
             FunctionError::new(Some(image), "Image is empty")
+        );
+    }
+
+    #[test]
+    fn a_sphere_heightmap_lifts_the_sphere_by_the_image() {
+        let mut function = GraphFunction::new();
+        let planet = function
+            .create_node(NODE_SDF_SPHERE_HEIGHTMAP, [0.0; 2], 0)
+            .unwrap();
+        // The coordinates are left to auto-connect.
+        output_from(&mut function, planet, 0);
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(Some(planet), "Image instance is null")
+        );
+        // A 2×2 image. A point on the +x axis looks at its lower right pixel,
+        // and one on the +z axis halfway between the two of its bottom row.
+        function
+            .set_node_param(
+                planet,
+                0,
+                ParamValue::Image(Arc::new(Image2D::from_data(
+                    2,
+                    2,
+                    vec![0.0, 0.5, 0.25, 1.0],
+                ))),
+                &NoFunctions,
+            )
+            .unwrap();
+        // Upstream's distance adds 0.0001 to the length.
+        let at = |function: &GraphFunction, x: f32, y: f32, z: f32| {
+            (
+                lowered_sample(function, &NoFunctions, x, y, z),
+                (x * x + y * y + z * z).sqrt() + 0.0001,
+            )
+        };
+        // Radius 10 and factor 1, by default. Two from the surface is within
+        // reach of a heightmap that spans one.
+        let (value, distance) = at(&function, 12.0, 0.0, 0.0);
+        assert_eq!(value, distance - 10.0 - 1.0);
+        let (value, distance) = at(&function, 0.0, 0.0, 12.0);
+        assert_eq!(value, distance - 10.0 - 0.625);
+        // `radius` and `factor` are the second and the third parameter.
+        function
+            .set_node_param(planet, 2, ParamValue::Float(4.0), &NoFunctions)
+            .unwrap();
+        let (value, distance) = at(&function, 12.0, 0.0, 0.0);
+        assert_eq!(value, distance - 10.0 - 4.0);
+        function
+            .set_node_param(planet, 1, ParamValue::Int(20), &NoFunctions)
+            .unwrap();
+        // Eight inside a sphere of 20: out of the heightmap's reach, which
+        // spans 4 and a margin, so the sphere's own distance.
+        let (value, distance) = at(&function, 12.0, 0.0, 0.0);
+        assert_eq!(value, distance - 20.0);
+        // An empty image is refused, with upstream's message for the node
+        // that reads it the first time.
+        function
+            .set_node_param(
+                planet,
+                0,
+                ParamValue::Image(Arc::new(Image2D::new_filled(0, 0, 0.0))),
+                &NoFunctions,
+            )
+            .unwrap();
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(Some(planet), "Image is empty")
         );
     }
 

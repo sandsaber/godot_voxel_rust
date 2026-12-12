@@ -1,9 +1,9 @@
 //! `generators::graph` — runtime for the voxel procedural-graph generator.
 //!
-//! Engine-agnostic port of `generators/graph/` minus the Godot editor/GUI,
-//! GPU shader emission, and (for now) range analysis. The runtime takes a
-//! user-built [`Graph`] of typed nodes (inputs, math ops, outputs) and
-//! executes it inside a [`VoxelGenerator`] to fill a [`VoxelBuffer`] block.
+//! Engine-agnostic port of `generators/graph/` minus the Godot editor/GUI
+//! and GPU shader emission. The runtime takes a user-built [`Graph`] of typed
+//! nodes (inputs, math ops, outputs) and executes it inside a
+//! [`VoxelGenerator`] to fill a [`VoxelBuffer`] block.
 //!
 //! ## Approach
 //!
@@ -18,8 +18,10 @@
 //!
 //! ## Status
 //!
-//! Node set includes math/SDF/noise, `Curve`, `Image2D`, and `Expression`.
-//! Range analysis is still conservative for hard nodes.
+//! Every node type upstream lists is computed, and each has an analysis of
+//! the range it gives over a box, which lets a generator fill a block away
+//! from the surface without sampling it. A kind with no analysis of its own
+//! gives the whole range.
 
 pub mod expression_node;
 pub mod function;
@@ -27,6 +29,7 @@ pub mod generator_graph;
 pub mod image;
 pub mod runtime;
 pub mod sphere_bake;
+pub mod sphere_heightmap;
 
 pub use function::{
     auto_connect_of_port, is_valid_identifier, lower, lower_everything, node_input_autoconnect,
@@ -45,3 +48,4 @@ pub use runtime::{
 pub use sphere_bake::{
     bake_sphere_bumpmap, bake_sphere_normalmap, panorama_direction, SphereBakeError,
 };
+pub use sphere_heightmap::{ImageRangeGrid, SphereHeightmap};

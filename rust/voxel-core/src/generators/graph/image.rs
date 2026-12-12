@@ -6,7 +6,7 @@
 
 /// A 2D image used by the graph `Image2D` node. Stores f32 values in a
 /// row-major grid. Sampling wraps or clamps at edges.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Image2D {
     /// Width of the image grid.
     width: u32,
@@ -95,7 +95,6 @@ impl Image2D {
         a * (1.0 - ty) + b * ty
     }
 
-    /// Returns the min and max values in the image.
     /// The pixel under `x`, `y` in pixel coordinates: truncated towards
     /// zero, and repeated past every edge, as upstream's Image node reads.
     pub fn sample_repeat_nearest(&self, x: f32, y: f32) -> f32 {
@@ -123,6 +122,7 @@ impl Image2D {
         top * (1.0 - fy) + bottom * fy
     }
 
+    /// Returns the min and max values in the image, or zeros if it has none.
     pub fn value_range(&self) -> (f32, f32) {
         if self.data.is_empty() {
             return (0.0, 0.0);

@@ -10,6 +10,7 @@
 //! [`super::generator_graph::GraphGenerator`] adapter wires it into the
 //! [`crate::generators::base::VoxelGenerator`] trait.
 
+use crate::generators::graph::sphere_heightmap::ImageRangeGrid;
 use std::collections::HashMap;
 
 /// Identifies a node inside a [`Graph`]. The caller picks ids; they need not
@@ -333,6 +334,14 @@ pub enum NodeKind {
         image: std::sync::Arc<crate::generators::graph::image::Image2D>,
         filter: ImageFilter,
     },
+    /// The signed distance to a sphere whose surface a heightmap lifts, read
+    /// in panoramic projection. Upstream `NODE_SDF_SPHERE_HEIGHTMAP`.
+    SphereHeightmap {
+        x: Option<GraphPort>,
+        y: Option<GraphPort>,
+        z: Option<GraphPort>,
+        heightmap: std::sync::Arc<crate::generators::graph::sphere_heightmap::SphereHeightmap>,
+    },
     /// An expression with as many inputs as it has variables, each named.
     /// Upstream `NODE_EXPRESSION`, whose inputs a script names.
     ExpressionInputs {
@@ -420,6 +429,7 @@ impl NodeKind {
             NodeKind::Smoothstep { x, .. } => vec![*x],
             NodeKind::VectorComponent { x, y, z, .. } => vec![*x, *y, *z],
             NodeKind::ImageRepeat { x, y, .. } => vec![*x, *y],
+            NodeKind::SphereHeightmap { x, y, z, .. } => vec![*x, *y, *z],
             NodeKind::ExpressionInputs { inputs, .. } => inputs.clone(),
         }
     }
@@ -1023,6 +1033,18 @@ impl Graph {
                         .collect();
                     scratch.put(id, r);
                 }
+                NodeKind::SphereHeightmap { x, y, z, heightmap } => {
+                    let r: Vec<f32> = (0..slice_size)
+                        .map(|i| {
+                            heightmap.sdf(
+                                value_at(scratch, x, i, 0.0),
+                                value_at(scratch, y, i, 0.0),
+                                value_at(scratch, z, i, 0.0),
+                            )
+                        })
+                        .collect();
+                    scratch.put(id, r);
+                }
                 NodeKind::ExpressionInputs { inputs, expr } => {
                     let slices: Vec<Vec<f32>> = inputs
                         .iter()
@@ -1224,6 +1246,16 @@ pub fn node_kind_from_spec_full(
             image: std::sync::Arc::new(crate::generators::graph::image::Image2D::new_filled(
                 1, 1, value,
             )),
+        },
+        // `value` is the radius and `value2` the factor. The image is lost,
+        // as an `ImageRepeat`'s is: the sphere is left.
+        "SphereHeightmap" => NodeKind::SphereHeightmap {
+            x: pa,
+            y: pb,
+            z: pc,
+            heightmap: std::sync::Arc::new(
+                crate::generators::graph::sphere_heightmap::SphereHeightmap::plain(value, value2),
+            ),
         },
         "Stepify" => NodeKind::Stepify { x: pa, step: pb },
         "Wrap" => NodeKind::Wrap { x: pa, length: pb },
@@ -1816,6 +1848,15 @@ pub fn node_kind_to_spec(kind: &NodeKind) -> NodeSpec {
                 ..unset
             }
         }
+        NodeKind::SphereHeightmap { x, y, z, heightmap } => NodeSpec {
+            kind: "SphereHeightmap".into(),
+            a: port_id(*x),
+            b: port_id(*y),
+            c: port_id(*z),
+            value: heightmap.radius(),
+            value2: heightmap.factor(),
+            ..unset
+        },
         NodeKind::Smoothstep { x, edge0, edge1 } => NodeSpec {
             kind: "Smoothstep".into(),
             a: port_id(*x),
@@ -1980,6 +2021,10 @@ pub struct CompiledGraph {
     /// Slices `[0, xz_prefix_len)` may be cached across Y-slices; the tail
     /// `[xz_prefix_len, len)` depends on `InputY` and re-runs every slice.
     xz_prefix_len: usize,
+    /// For each node of `nodes`, the range grid of the image an `ImageRepeat`
+    /// node reads: what the image gives over an area of it, found without a
+    /// sample per pixel.
+    image_ranges: Vec<Option<std::sync::Arc<ImageRangeGrid>>>,
 }
 
 impl CompiledGraph {
@@ -2016,10 +2061,22 @@ impl CompiledGraph {
         // `xz_prefix_len` = index of the first Y-dependent node. Everything
         // before it is outer-group (XZ-only); the tail re-runs every slice.
         let xz_prefix_len = depends_on_y.iter().position(|&y| y).unwrap_or(nodes.len());
+        let image_ranges = nodes
+            .iter()
+            .map(|node| match &node.kind {
+                NodeKind::ImageRepeat { image, .. } => {
+                    let mut grid = ImageRangeGrid::default();
+                    grid.generate(image);
+                    Some(std::sync::Arc::new(grid))
+                }
+                _ => None,
+            })
+            .collect();
         Ok(Self {
             nodes,
             id_to_index,
             xz_prefix_len,
+            image_ranges,
         })
     }
 
@@ -2057,13 +2114,13 @@ impl CompiledGraph {
     /// Propagate input intervals through the compiled topological order to
     /// estimate the output-SDF range over a bounding box (audit §9.6-C3).
     ///
-    /// If the returned interval does not straddle zero, the entire block is
-    /// provably uniform (fully-solid when `max < 0`, fully-air when `min > 0`)
-    /// and `generate_block` can fill it without per-voxel evaluation — the same
-    /// mechanism the C++ VM uses to skip interior/air blocks. Hard nodes
-    /// (Noise/Cos/Curve/Smooth-SDF/etc. — non-monotone or unanalysed) fall back
-    /// to a conservative full-range `[-∞,+∞]`, so a graph containing them just
-    /// loses the optimisation without producing wrong results.
+    /// The returned interval holds every value the graph gives over the box. If
+    /// it does not straddle zero, the entire block is uniform (fully-solid
+    /// when `max < 0`, fully-air when `min > 0`) and `generate_block` can fill
+    /// it without per-voxel evaluation — the same mechanism the C++ VM uses to
+    /// skip interior/air blocks. A kind with no analysis gives the whole
+    /// range, `[-∞,+∞]`, so a graph that reads one just loses the optimisation
+    /// without producing wrong results.
     ///
     /// `x`/`y`/`z` are the world-coordinate intervals spanned by the block.
     pub fn analyze_range(
@@ -2221,6 +2278,11 @@ impl CompiledGraph {
                     },
                     spot_radius_range(radius, &ranges, resolve),
                 ),
+                NodeKind::SphereHeightmap { x, y, z, heightmap } => heightmap.range(
+                    resolve(&ranges, x),
+                    resolve(&ranges, y),
+                    resolve(&ranges, z),
+                ),
                 NodeKind::Image2D { .. } | NodeKind::Expression { .. } => inf,
                 // SDF nodes: easy ones compose from interval primitives.
                 NodeKind::SdfPlane { y, height } => resolve(&ranges, y) - resolve(&ranges, height),
@@ -2314,7 +2376,23 @@ impl CompiledGraph {
                     // A unit vector's components, when the length is not zero.
                     _ => iv::Interval::new(-1.0, 1.0),
                 },
-                NodeKind::ImageRepeat { .. } | NodeKind::ExpressionInputs { .. } => inf,
+                NodeKind::ImageRepeat { x, y, filter, .. } => {
+                    // What the image gives over the area the inputs reach. A
+                    // bilinear sample also reads the pixel past the area.
+                    let reach = |range: crate::math::Interval| {
+                        if *filter == ImageFilter::Bilinear {
+                            crate::math::Interval::new(range.min, range.max + 1.0)
+                        } else {
+                            range
+                        }
+                    };
+                    match self.image_ranges.get(i).and_then(Option::as_deref) {
+                        Some(grid) => grid
+                            .range_repeat(reach(resolve(&ranges, x)), reach(resolve(&ranges, y))),
+                        None => inf,
+                    }
+                }
+                NodeKind::ExpressionInputs { .. } => inf,
                 // Output passes through its input interval.
                 NodeKind::OutputSdf { a } => resolve(&ranges, a),
             };
@@ -2913,6 +2991,18 @@ impl CompiledGraph {
                         .collect(),
                 );
             }
+            NodeKind::SphereHeightmap { x, y, z, heightmap } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        heightmap.sdf(
+                            self.val(scratch, x, i),
+                            self.val(scratch, y, i),
+                            self.val(scratch, z, i),
+                        )
+                    })
+                    .collect(),
+            ),
             NodeKind::ExpressionInputs { inputs, expr } => {
                 let slices: Vec<Vec<f32>> = inputs
                     .iter()
@@ -5040,6 +5130,16 @@ mod kind_cases {
                 (0..12).map(|i| i as f32 * 0.1).collect(),
             ))
         };
+        let planet = || {
+            std::sync::Arc::new(
+                crate::generators::graph::sphere_heightmap::SphereHeightmap::new(
+                    picture(),
+                    100.0,
+                    20.0,
+                )
+                .expect("a 4×3 image"),
+            )
+        };
         vec![
             (
                 "Add",
@@ -5369,6 +5469,24 @@ mod kind_cases {
                     y: port(&s[1]),
                     image: picture(),
                     filter: ImageFilter::Bilinear,
+                }),
+            ),
+            (
+                "ImageRepeatNearest",
+                one(|s| NodeKind::ImageRepeat {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    image: picture(),
+                    filter: ImageFilter::Nearest,
+                }),
+            ),
+            (
+                "SphereHeightmap",
+                one(|s| NodeKind::SphereHeightmap {
+                    x: port(&s[0]),
+                    y: port(&s[1]),
+                    z: port(&s[2]),
+                    heightmap: planet(),
                 }),
             ),
             // A span that is zero to within epsilon gives zero, as does a step
@@ -5712,11 +5830,92 @@ mod range_soundness_tests {
                 "Expression",
                 "ExpressionInputs",
                 "Image2D",
-                "ImageRepeat",
                 "Normalize3D",
-                "Pow",
+                "Pow"
             ]
         );
+    }
+
+    /// An image node gives over an area what its pixels hold there, and no
+    /// more: a heightmap block over one flat part of an image is filled
+    /// without a sample, where the whole image's range would have it sampled.
+    #[test]
+    fn an_image_node_has_the_range_of_the_area_it_reads() {
+        use crate::generators::graph::image::Image2D;
+        let image = Image2D::from_data(
+            64,
+            64,
+            (0..64 * 64)
+                .map(|i| if i % 64 < 32 { 3.0 } else { 9.0 })
+                .collect(),
+        );
+        for filter in [ImageFilter::Nearest, ImageFilter::Bilinear] {
+            let image = std::sync::Arc::new(image.clone());
+            let compiled = CompiledGraph::compile(&one(|s| NodeKind::ImageRepeat {
+                x: Some(GraphPort::new(s[0])),
+                y: Some(GraphPort::new(s[1])),
+                image,
+                filter,
+            }))
+            .unwrap();
+            let at = |from: f32, to: f32| {
+                compiled.analyze_range(
+                    Interval::new(from, to),
+                    Interval::single(5.0),
+                    Interval::single(0.0),
+                )
+            };
+            assert!(at(2.0, 10.0).is_single_value(), "{filter:?}");
+            assert!(
+                at(2.0, 10.0).contains_value(3.0),
+                "{filter:?}: the left half"
+            );
+            assert!(
+                at(40.0, 48.0).contains_value(9.0),
+                "{filter:?}: the right half"
+            );
+            assert_eq!(at(30.0, 34.0), Interval::new(3.0, 9.0), "{filter:?}");
+        }
+
+        // Ground at the image's height: the SDF is `y - image`. Over the left
+        // half of the image, at ground level, the whole block is matter. The
+        // image's whole range would not say so.
+        let image = std::sync::Arc::new(Image2D::from_data(
+            64,
+            64,
+            (0..64 * 64)
+                .map(|i| if i % 64 < 32 { 18.0 } else { -20.0 })
+                .collect(),
+        ));
+        let ground = CompiledGraph::compile(&{
+            let mut g = Graph::new();
+            let x = g.push(NodeKind::InputX);
+            let z = g.push(NodeKind::InputZ);
+            let y = g.push(NodeKind::InputY);
+            let image = g.push(NodeKind::ImageRepeat {
+                x: Some(GraphPort::new(x)),
+                y: Some(GraphPort::new(z)),
+                image,
+                filter: ImageFilter::Nearest,
+            });
+            let below = g.push(NodeKind::Subtract {
+                a: Some(GraphPort::new(y)),
+                b: Some(GraphPort::new(image)),
+            });
+            g.push(NodeKind::OutputSdf {
+                a: Some(GraphPort::new(below)),
+            });
+            g
+        })
+        .unwrap();
+        let flat = ground.analyze_range(
+            Interval::new(0.0, 16.0),
+            Interval::new(0.0, 16.0),
+            Interval::new(0.0, 16.0),
+        );
+        // The block's interval reaches one past its last voxel: to 16.
+        assert_eq!(flat, Interval::new(-18.0, -2.0));
+        assert!(flat.max < 0.0, "{flat:?}");
     }
 
     /// A block has a range on one side of the iso-surface when it lies

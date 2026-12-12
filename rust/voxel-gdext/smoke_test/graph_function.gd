@@ -40,6 +40,7 @@ func _ready() -> void:
 	nodes_and_wires()
 	parameters()
 	resources()
+	sphere_heightmap()
 	noise_nodes()
 	function_nodes()
 	graph_data_round_trips()
@@ -378,6 +379,118 @@ func resources() -> void:
 	# Another kind of resource where an image belongs is refused.
 	function.set_node_param(image_node, 0, curve)
 	_ok(function.get_node_param(image_node, 0) == image, "an image node keeps its image when given a curve")
+
+
+## The node that lifts a sphere by a heightmap, in panoramic projection: the
+## last node type the port listed without computing it. And the range an
+## image node gives over an area of its image.
+func sphere_heightmap() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var info: Dictionary = function.get_node_type_info(function.NODE_SDF_SPHERE_HEIGHTMAP)
+	var params: Array = info.get("params")
+	_ok(
+		info.get("name") == "SdfSphereHeightmap"
+		and _names(info.get("inputs")) == PackedStringArray(["x", "y", "z"])
+		and _names(params) == PackedStringArray(["image", "radius", "factor"]),
+		"the sphere heightmap takes x, y, z, an image, a radius and a factor"
+	)
+	# No image, a radius of 10 and a factor of 1: upstream's defaults.
+	_ok(
+		params[0].get("default_value") == null
+		and is_equal_approx(params[1].get("default_value"), 10.0)
+		and is_equal_approx(params[2].get("default_value"), 1.0),
+		"with upstream's defaults"
+	)
+	var planet: int = function.create_node(function.NODE_SDF_SPHERE_HEIGHTMAP, Vector2.ZERO, 0)
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(planet, 0, output, 0)
+	var report: Dictionary = generator.compile()
+	_ok(
+		report.get("success") == false
+		and int(report.get("node_id")) == planet
+		and str(report.get("message")) == "Image instance is null",
+		"without an image the graph does not lower, and says which node (%s)" % str(report)
+	)
+
+	# A 2×2 image. A point on the +x axis looks at its lower right pixel, and
+	# one on the +z axis halfway between the two of its bottom row.
+	var image := Image.create(2, 2, false, Image.FORMAT_RF)
+	image.set_pixel(0, 0, Color(0, 0, 0))
+	image.set_pixel(1, 0, Color(0.5, 0.5, 0.5))
+	image.set_pixel(0, 1, Color(0.25, 0.25, 0.25))
+	image.set_pixel(1, 1, Color(1, 1, 1))
+	function.set_node_param(planet, 0, image)
+	_ok(generator.compile().get("success") == true, "with one it does")
+	# The distance adds 0.0001, as upstream's does.
+	var along_x: float = generator.compile_and_sample(12.0, 0.0, 0.0)
+	var along_z: float = generator.compile_and_sample(0.0, 0.0, 12.0)
+	_ok(
+		_near(along_x, 1.0001, 1e-5) and _near(along_z, 1.3751, 1e-5),
+		"the sphere's distance less what the image holds where the point looks (%f, %f)" % [along_x, along_z]
+	)
+
+	# In a block of a sphere of 60: the lifted surface is sampled, and a block
+	# within the planet, or away from it, is filled without a sample. The
+	# voxel at x = 60 is on the sphere: lifted by the pixel it looks at.
+	function.set_node_param_by_name(planet, "radius", 60.0)
+	var surface: float = _block_value(generator, Vector3i(12, 0, 0), Vector3i(48, 0, 0))
+	var within: float = _block_value(generator, Vector3i(0, 0, 0), Vector3i(-8, -8, -8))
+	var away: float = _block_value(generator, Vector3i(0, 0, 0), Vector3i(80, 80, 80))
+	_ok(
+		_near(surface, -0.9999, 1e-5) and _near(within, -100.0) and _near(away, 100.0),
+		"a planet in blocks: its surface, its inside, the space around it (%f, %f, %f)"
+		% [surface, within, away]
+	)
+
+	# The factor scales the lift.
+	function.set_node_param_by_name(planet, "radius", 10.0)
+	function.set_node_param_by_name(planet, "factor", 4.0)
+	var lifted: float = generator.compile_and_sample(12.0, 0.0, 0.0)
+	_ok(_near(lifted, -1.9999, 1e-5), "the factor scales the lift (%f)" % lifted)
+	# Eight inside a sphere of 20: out of the heightmap's reach, which spans
+	# four and a margin. The sphere's own distance.
+	function.set_node_param_by_name(planet, "radius", 20.0)
+	var bare: float = generator.compile_and_sample(12.0, 0.0, 0.0)
+	_ok(_near(bare, -7.9999, 1e-5), "far from what the image can reach, the sphere alone (%f)" % bare)
+	# Another kind of resource where an image belongs is refused.
+	var curve := Curve.new()
+	function.set_node_param(planet, 0, curve)
+	_ok(function.get_node_param(planet, 0) == image, "the node keeps its image when given a curve")
+
+	# The port's first model knows the kind too: its one value is the radius,
+	# and with no image the node is the sphere.
+	var first_model: RefCounted = ClassDB.instantiate("VoxelGeneratorGraph")
+	var px: int = first_model.add_node("InputX", -1, -1, -1, -1, 0.0)
+	var py: int = first_model.add_node("InputY", -1, -1, -1, -1, 0.0)
+	var pz: int = first_model.add_node("InputZ", -1, -1, -1, -1, 0.0)
+	var ball: int = first_model.add_node("SphereHeightmap", px, py, pz, -1, 30.0)
+	first_model.add_node("OutputSdf", ball, -1, -1, -1, 0.0)
+	var plain: float = first_model.compile_and_sample(40.0, 0.0, 0.0)
+	_ok(_near(plain, 10.0001, 1e-4), "the first model's SphereHeightmap is the sphere of its value (%f)" % plain)
+
+	# An image node's range over an area is what its pixels hold there.
+	var areas := VoxelGeneratorGraph.new()
+	var areas_function: VoxelGraphFunction = areas.get_main_function()
+	var wide := Image.create(64, 64, false, Image.FORMAT_RF)
+	wide.fill(Color(3, 3, 3))
+	wide.fill_rect(Rect2i(32, 0, 32, 64), Color(9, 9, 9))
+	var lookup: int = areas_function.create_node(areas_function.NODE_IMAGE_2D, Vector2.ZERO, 0)
+	areas_function.set_node_param(lookup, 0, wide)
+	var areas_output: int = areas_function.create_node(areas_function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	areas_function.add_connection(lookup, 0, areas_output, 0)
+	# Unconnected, the image's inputs are x and z.
+	_ok(
+		areas.debug_analyze_range(Vector3(2, 5, 0), Vector3(10, 5, 0)) == Vector2(3, 3)
+		and areas.debug_analyze_range(Vector3(40, 5, 0), Vector3(48, 5, 0)) == Vector2(9, 9)
+		and areas.debug_analyze_range(Vector3(30, 5, 0), Vector3(34, 5, 0)) == Vector2(3, 9),
+		"an image node's range over an area is what its pixels hold there"
+	)
+	_ok(
+		_near(areas.compile_and_sample(5.0, 0.0, 5.0), 3.0)
+		and _near(areas.compile_and_sample(44.0, 0.0, 5.0), 9.0),
+		"which is what it reads there"
+	)
 
 
 ## Function nodes: a call takes the inputs and outputs of the function.
