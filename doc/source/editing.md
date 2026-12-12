@@ -159,6 +159,12 @@ tool.mode = tool.MODE_ADD
 tool.do_graph(graph, Transform3D(Basis().scaled(Vector3(4, 4, 4)), Vector3(100, 40, 100)), Vector3(2, 2, 2))
 ```
 
+The brush may be built the other way too, through `get_main_function()` with
+`create_node` and `add_connection`: both ways edit the same nodes (see
+[VoxelGeneratorGraph](generators.md#voxelgeneratorgraph)). An `InputSdf`
+node reads the terrain's signed distance only through `do_graph`; a graph
+sampled on its own reads 0 there.
+
 ## Floating chunks: `separate_floating_chunks`
 
 Only on `VoxelToolLodTerrain`. It turns the floating pieces of terrain inside

@@ -79,7 +79,7 @@ cd rust
 ./voxel-gdext/smoke_test/run_smoke_test.sh
 ```
 
-This builds the library, then runs a real Godot project with eighteen checks:
+This builds the library, then runs a real Godot project with nineteen checks:
 class registration, terrain paging, editing, the LOD terrain, blocky terrain,
-instancing with colliders, modifiers, replication and the persistence of every
-stored property. It needs Godot 4.7 or later.
+the graph function, instancing with colliders, modifiers, replication and the
+persistence of every stored property. It needs Godot 4.7 or later.

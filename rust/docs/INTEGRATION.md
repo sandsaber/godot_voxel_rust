@@ -207,17 +207,18 @@ The repo includes a runnable Godot project that verifies the binding:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 18 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh    # builds library + runs all 19 checks
 ./voxel-gdext/smoke_test/run_smoke_test.sh --script-callbacks   # with the two script classes
 ```
 
 It builds the library, copies it next to the `.gdextension`, and runs the
-eighteen checks: `api_test.gd` (class registration, the `#[func]` surface,
+nineteen checks: `api_test.gd` (class registration, the `#[func]` surface,
 and that every declared property is shown in the inspector or saved),
 `runtime_scene.tscn` (paging, generation and editing), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
 persistence), 3-LOD variable LOD, blocky terrain, the voxel tools (with the
-baked mesh SDF and A*), instancer streaming, the instancer library (items,
+baked mesh SDF and A*), the graph function (typed nodes, wires, parameters,
+sub-functions, save and load), instancer streaming, the instancer library (items,
 mesh levels of detail, removals, edits, debug draw and scene dump), instancer
 collision (a body node per instance with the shapes, layers and groups of its
 item, colliders limited to a distance, `up_mode`, fading), the
@@ -249,7 +250,7 @@ cargo build -p voxel-gdext --features script-callbacks
 ```
 
 A build without it has no script classes; the smoke driver skips their check
-there and runs all eighteen with `--script-callbacks`.
+there and runs all nineteen with `--script-callbacks`.
 
 Run cargo from `rust/`: from anywhere else it does not find
 `rust-toolchain.toml` and builds with another compiler than the pinned one.

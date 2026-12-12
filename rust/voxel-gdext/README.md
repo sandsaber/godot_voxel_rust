@@ -80,21 +80,21 @@ terrain.add_child(viewer)   # viewer must be a child of the terrain
 
 Tested headless against Godot 4.7.2.stable on Linux x86_64 (2026-12-12). Not
 tested: an Android device, and the iOS, macOS and Windows builds.
-The `smoke_test/` Godot project ships eighteen runnable checks plus a driver script.
+The `smoke_test/` Godot project ships nineteen runnable checks plus a driver script.
 
 **Reproducing on a clean checkout** — the compiled library is a git-ignored build
 artifact, so build it first. The driver does everything:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 18 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # debug build + all 19 checks
 ./voxel-gdext/smoke_test/run_smoke_test.sh --release
 ./voxel-gdext/smoke_test/run_smoke_test.sh --script-callbacks   # with the two script classes
 ```
 
 A plain build leaves out `VoxelGeneratorScript` and `VoxelStreamScript`, a cargo
 feature that makes every call from a script slower; the driver skips their check
-there and runs all eighteen with `--script-callbacks`.
+there and runs all nineteen with `--script-callbacks`.
 
 It (1) `cargo build`s `voxel-gdext`, (2) copies the `.so`/`.dylib` next to the
 `.gdextension`, then runs:
@@ -131,6 +131,13 @@ It (1) `cargo build`s `voxel-gdext`, (2) copies the `.so`/`.dylib` next to the
   (sphere/box/hemisphere/paste, rays, channels) and `VoxelMeshSDF` baking a
   Godot mesh in four modes, on the calling thread and on another with the
   same field, painted with `do_mesh`.
+- **`graph_function.tscn`** — a graph built as upstream's editor builds one,
+  through `VoxelGeneratorGraph.get_main_function()`: the node types and their
+  ids, nodes, wires and the rules of wires, parameters and the resources a
+  node takes, function nodes calling sub-functions, the graph saved with its
+  resource, the signals a handler may answer by reading the function, a
+  terrain generated from it, and the port's first model of a graph on the
+  same nodes.
 - **`lod_terrain_api.tscn`** — a `VoxelLodTerrain` with the look of its node,
   collision on the finest level only, its region extent, the debug draw of
   metadata and edited blocks, its scene dump, and that nothing loads until a

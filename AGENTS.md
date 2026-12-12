@@ -124,9 +124,9 @@ checkout build it first via the driver:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 18 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 19 checks
 # (api_test, runtime paging, smoke scene, runtime correctness,
-#  3-LOD variable LOD, blocky terrain, voxel tools, instancer streaming,
+#  3-LOD variable LOD, blocky terrain, voxel tools, graph function, instancer streaming,
 #  instancer library, instancer collision, mesher API, modifiers,
 #  LOD terrain API, blocky parity, type library, script classes,
 #  replication, persistence)
@@ -135,7 +135,7 @@ cd rust
 
 A plain build leaves out the script classes (a cargo feature, see the
 conventions below) and the driver skips their check; `--script-callbacks`
-builds with the feature and runs all eighteen. A check fails when a terrain
+builds with the feature and runs all nineteen. A check fails when a terrain
 of the scene could not shut down, besides the failures the scene reports.
 
 It runs `api_test.gd` (class registration, the `#[func]` surface, and that
@@ -143,7 +143,13 @@ every declared property is shown in the inspector or saved, with its hint),
 `runtime_scene.tscn` (terrain + generator + viewer paging), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
 persistence), `voxel_tool.tscn` (buffer/terrain/LOD tools, the baked mesh SDF on either
-thread and A*), `mesher_api.tscn` (mesher build/material/palette behavior and
+thread and A*), `graph_function.tscn` (a graph built as upstream's editor
+builds one, through `VoxelGeneratorGraph.get_main_function()`: the node types
+and their ids, nodes, wires and the rules of wires, parameters and the
+resources a node takes, function nodes calling sub-functions, the graph saved
+with its resource, the signals a handler may answer by reading the function,
+a terrain generated from it, and the port's first model of a graph on the
+same nodes), `mesher_api.tscn` (mesher build/material/palette behavior and
 `VoxelRaycastResult` members), `instancer_library.tscn` (an instancer taking
 its items from a `VoxelInstanceLibrary`: mesh levels of detail, removals,
 edits under the instances, its debug draw and scene dump),
@@ -237,6 +243,21 @@ driver runs.
   feature with it on, and the smoke driver runs its scene with
   `--script-callbacks`. On GitHub the workflows are disabled (since
   2026-11-29), so a push starts none of them: run the commands of this file.
+  A plain build also answers the main thread only: gdext hands the engine's
+  interface to that thread, so a script calling the extension from another
+  one panics there. The paging threads of a terrain are Rust and run core
+  code; what they owe the main thread is deferred to it.
+
+- **A signal a handler may answer by reading the emitter.** A `#[func]` that
+  takes `&mut self` holds Godot's exclusive borrow of the object for the
+  whole call, so every call back into it from a handler of a signal it emits
+  fails, and in a build with the script callbacks waits forever.
+  `VoxelGraphFunction` is read back that way (`node_name_changed`,
+  `compiled`), so it keeps its state behind a `RwLock`, takes `&self` in
+  every method, sends its signals through `self.to_gd().signals()`, and
+  holds no lock while Godot is called back. Nor does it read another
+  function under its own write lock: two functions each reading the other
+  under their lock would wait forever.
 
 - **No `unsafe`** in `voxel-core` production code (`#![deny(unsafe_op_in_unsafe_fn)]`;
   the only `unsafe` is in test helpers and `voxel-gdext`'s required

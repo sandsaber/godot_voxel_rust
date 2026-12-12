@@ -20,7 +20,7 @@ That file is the product queue; this page is the parity matrix.
 | Cubes mesher | ✅ | Greedy + simple, palette; atlased mode deferred. Zero-copy typed-channel slice (`Cow<[u32]>` via `channel_typed_slice`) with per-voxel fallback (Wave 3 B5). |
 | Blocky mesher | ✅ | Bake + AO + skirts + shadow occluders + mesh-face split + ortho-rotation + cutout sides. The variants of a type library (a model per combination of attribute values, the rotations turned from the base model) bake into the same model table. Inner-part AO is still a TODO; fluids are not meshed. |
 | Simple generators (flat/waves/noise/heightmap/image) | ✅ | |
-| Graph generator | ✅ runtime | AST interpreter with Expression/Image2D. Range analysis still limited. |
+| Graph generator | ✅ | The graph is a `VoxelGraphFunction`: typed nodes in upstream's order, wires, parameters and function nodes calling sub-functions, lowered once to the runtime graph. Seven node types are not computed yet, six performance properties are stored but steer nothing, and range analysis is still limited. |
 | Region files (`.vxr` + `meta.vxrm`) | ✅ | Channel depths locked on first save. `convert_files` rewrites region/sector/block size. LRU eviction and cross-process file locking remain open. |
 | Terrain paging (`VoxelTerrainCore`) | ✅ | Fixed-LOD and Variable-LOD clipbox planner, save-on-unload, viewer pairing, debug snapshot. |
 | Rays, box movement, pathfinding | ✅ | Rays hit the collision boxes of blocky models or the first voxel with a value. The box mover is upstream's: it slides a box along Y, X and Z against the voxel boxes around it and climbs steps. A* walks agents two voxels tall on blocky terrain. |
@@ -111,11 +111,13 @@ explicit port; the pilot branch is retired.
   panicking — unwind across the Godot C ABI is undefined.
 - Fuzz targets exist for `.vox` parsing and block/region payloads, with
   committed seed corpora (`rust/fuzz/seed_corpus/`).
-- Godot smoke tests: a runnable 4.7 project with eighteen checks — class
+- Godot smoke tests: a runnable 4.7 project with nineteen checks — class
   registration with property usage, hints and defaults, runtime paging, scene
   loading, runtime correctness (remesh/unload/safety/persistence), 3-LOD
   `VoxelLodTerrain`, blocky terrain, voxel tools (buffers, terrain, LOD
-  tools, baked mesh SDF, A*), instancer streaming, the instancer library,
+  tools, baked mesh SDF, A*), the graph function (typed nodes, wires,
+  parameters, sub-functions, save and load), instancer streaming, the
+  instancer library,
   instancer collision (bodies, distances, `up_mode`, fading), the mesher API,
   the modifiers, the LOD terrain's own members, blocky parity (tiles, models,
   rays, materials, the box mover), the type library, a generator and a stream

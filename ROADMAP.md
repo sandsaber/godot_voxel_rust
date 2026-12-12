@@ -138,8 +138,16 @@ tasks.
 - [x] Compact `set_graph_json` parse for the documented node list
 - [x] Wire `ExpressionNode` / `Image2D` into the graph runtime (`add_expression_node`, `add_image2d_node`)
 - [x] Visual GraphEdit addon: apply/compile against `add_node` / `compile_and_sample`
+- [x] `VoxelGraphFunction` with upstream's 32 methods, 3 properties, 2 signals and 58 constants, and `get_main_function()`: the graph is the generator's main function, in upstream's `graph_data` format
 
-Leftover: editor polish, not a missing compile path.
+Leftover: seven node types are listed but not computed (`SdfSphereHeightmap`,
+`FastNoiseGradient2D`/`3D`, `Spots2D`/`3D`, `FastNoise2_2D`/`3D`); the
+generator's six performance properties are stored but steer nothing; the
+generator lowers its graph again on every call of `generate_block`,
+`compile_and_sample`, `raycast_sdf_approx`, `generate_image_from_sdf` and
+the bakes (about 25 µs a block and 3 µs a sample in a debug build, for a
+four-node graph; a terrain lowers it once), where a cache keyed on every
+function involved would lower once per change; editor polish.
 
 ## R7 — Streams & metadata ✅
 
@@ -213,12 +221,13 @@ the plan):
 - [x] **Stage 1 — Generators & noise** ✅ (7 of 11 flipped `complete`:
       VoxelGenerator, Flat, Noise, Heightmap, Image, Waves, ZN_SpotNoise —
       the latter with upstream-identical spot math. The 4 remaining
-      `partial` carry recorded structural blockers: VoxelGeneratorGraph
-      (panorama bakes + get_main_function), VoxelGraphFunction (node-registry
-      rework — its own later stage), FastNoise2 (pure-Rust engine
-      substitution + encoded node trees), ZN_FastNoiseLite (warp_noise needs
-      the deferred ZN_FastNoiseLiteGradient). Two multi-role review rounds
-      preceded the merge.)
+      `partial` carry recorded structural blockers: VoxelGeneratorGraph (six
+      performance properties that steer nothing; its panorama bakes and
+      `get_main_function` came since), VoxelGraphFunction (seven node types
+      not computed; its typed node model came since), FastNoise2 (pure-Rust
+      engine substitution + encoded node trees), ZN_FastNoiseLite (warp_noise
+      needs the deferred ZN_FastNoiseLiteGradient). Two multi-role review
+      rounds preceded the merge.)
 - [x] **Stage 2 — Meshers & serialization** ✅ (5 of 7 flipped `complete`:
       VoxelMesher, VoxelMesherCubes, VoxelColorPalette, VoxelRaycastResult,
       VoxelBlockSerializer — ZSTD round-trips behind the optional feature,

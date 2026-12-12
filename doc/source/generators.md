@@ -100,20 +100,103 @@ gen.height_range = 120.0
 
 Builds terrain from a node graph: `InputX/Y/Z` provide the voxel coordinates,
 math/SDF/noise nodes transform them, and `OutputSdf` writes the result into
-the SDF channel. Graphs are built programmatically with `add_node()` and can
-drive `VoxelTerrain` like any other generator (the graph is compiled once,
-then evaluated per block on worker threads).
+the SDF channel. The graph is the generator's `VoxelGraphFunction`, which
+`get_main_function()` hands out. A generator drives `VoxelTerrain` like any
+other generator: the graph is lowered to the runtime once, then evaluated per
+block on worker threads.
+
+### The main function
+
+A graph is built as upstream's editor builds one: nodes of a type, wires
+between their ports, and a parameter list per node.
+
+```gdscript
+var graph := VoxelGeneratorGraph.new()
+var function := graph.get_main_function()
+var sphere: int = function.create_node(function.NODE_SDF_SPHERE, Vector2.ZERO, 0)
+function.set_node_param_by_name(sphere, "radius", 8.0)
+var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+function.add_connection(sphere, 0, output, 0)
+assert(graph.compile()["success"])
+terrain.set_generator(graph)   # a sphere of radius 8 at the origin
+```
+
+- Node ids start at 1; `0` is no node. `create_node(type_id, position, id)`
+  takes the next free id when `id` is 0.
+- An input nothing is wired to reads its default, 0, or the coordinate it
+  names when its node auto-connects: `x`, `y` and `z` of a sphere, of a
+  noise or an image node. `set_node_default_input_by_name(node, "radius", 2.0)`
+  sets the default, `set_node_default_inputs_autoconnect(node, false)` turns
+  the auto-connect off. `can_connect` says whether a wire may go in: an input
+  takes one wire, a wire cannot loop, and an output node feeds nothing.
+- `get_node_type_count()` and the `NODE_*` constants list the 59 node types
+  in upstream's order. `get_node_type_info(type_id)` says what each takes:
+  `{name, inputs: [{name}], outputs: [{name}], params: [{name, type,
+  class_name, default_value}]}`.
+- A parameter is set by index or by name: `set_node_param(node, index, value)`,
+  `set_node_param_by_name(node, "radius", 2.0)`. A number is read from a
+  float, an int or a bool, and a parameter set to nothing reads as zero. A
+  curve, a noise resource, an `Image` or another `VoxelGraphFunction` is a
+  resource the node holds. A node that takes a curve or a noise starts with
+  an instance of it; one that takes an image starts with none, and a graph
+  that reads it does not lower.
+- An `Expression` node names its inputs first:
+  `set_expression_node_inputs(node, PackedStringArray(["a", "b"]))`. Its
+  `expression` parameter may then use them. Nothing may be wired to the node
+  while its inputs are renamed.
+- A function of its own is a `VoxelGraphFunction` that the main graph, or
+  another function, calls:
+
+  ```gdscript
+  var twice := VoxelGraphFunction.new()
+  twice.input_definitions = [["height", "CustomInput"]]
+  var input: int = twice.create_node(twice.NODE_CUSTOM_INPUT, Vector2.ZERO, 0)
+  var add: int = twice.create_node(twice.NODE_ADD, Vector2.ZERO, 0)
+  twice.add_connection(input, 0, add, 0)
+  twice.add_connection(input, 0, add, 1)
+  var out: int = twice.create_node(twice.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+  twice.add_connection(add, 0, out, 0)
+
+  var call: int = function.create_function_node(twice, Vector2.ZERO, 0)
+  function.set_node_default_input_by_name(call, "height", 3.0)
+  ```
+
+  The call has the inputs and outputs of the function, named as it names
+  them, and an input of the call that nothing feeds is 0 inside. A function
+  cannot call itself, directly or through others. A definition left empty is
+  picked from what the graph has: `input_definitions` and `output_definitions`
+  are `[[name, type name, sub_index], ...]`.
+- `graph_data` holds the whole graph in upstream's format, version 2, and is
+  saved with the resource; a function a node calls is saved with it as a
+  sub-resource. `input_definitions` and `output_definitions` are saved too.
+- `set_node_name` emits `node_name_changed` on the function, and on the
+  generator whose main function it is. A handler may read both.
+- An empty graph generates a sphere of radius 32 at the origin. A graph with
+  a node that cannot be lowered generates nothing, and `compile()` names the
+  node.
+
+Seven node types are listed but not computed yet: `SdfSphereHeightmap`,
+`FastNoiseGradient2D`/`3D`, `Spots2D`/`3D` and `FastNoise2_2D`/`3D`.
+
+### The port's first model
+
+`add_node` and its methods build the same nodes, as the port did before it had
+`VoxelGraphFunction`: a node is appended with the ids of the nodes that feed
+it, and an input that nothing feeds reads 0. A graph made either way is one
+graph.
 
 !!! note "Status: editor is a GraphEdit addon"
     Enable `addons/voxel_graph_editor` in the smoke-test project, select a
     `VoxelGeneratorGraph`, and use the **Voxel Graph** bottom panel. Apply
     writes the canvas through `add_node`; Compile samples SDF at a point.
     `set_graph_json` / `get_graph_json` use the compact `{"nodes":[...]}`
-    list. Assigning the resource to `VoxelTerrain.generator` uses
-    `GraphGenerator` — it does not silently become Waves.
+    list, a lowered graph with its function nodes expanded. Assigning the
+    resource to `VoxelTerrain.generator` uses `GraphGenerator` — it does not
+    silently become Waves.
 
 | Method | Notes |
 |---|---|
+| `get_main_function()` | The `VoxelGraphFunction` that is the graph. |
 | `clear_graph()` | Remove all nodes. |
 | `add_node(kind, a, b, c, d, value)` | Append a node; returns its id (pass ids as ports of later nodes, `-1` = unconnected). Kinds: `InputX`, `InputY`, `InputZ`, `Constant` (uses `value`), `Add`/`Subtract`/`Multiply`/`Divide`/`Min`/`Max`, `Sin`/`Cos`/`Abs`/`Sqrt`/`Floor`/`Fract`, `SdfPlane`, `SdfSphere` (`a`=x, `b`=y, `c`=z, `d`=radius), `SdfBox` (`value` = cube half-extent), `SdfUnion`/`SdfSubtract`, `SdfSmoothUnion`/`SdfSmoothSubtract` (`value` = smoothness), `Noise2D`/`Noise3D`, `OutputSdf`. Returns `-1` for unknown kinds. |
 | `add_expression_node(expr, x, y, z)` | Expression node; variables `x`/`y`/`z` bind to the given port ids. |
