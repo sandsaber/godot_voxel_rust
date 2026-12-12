@@ -190,7 +190,9 @@ Requires `godot` (4.7+) on `PATH`.
 
 The registered surface is checked against the pinned upstream and renders
 the documentation's class reference, both from dumps Godot makes of the
-extension:
+extension. Dump a build with `cargo build -p voxel-gdext --features
+script-callbacks`, copied into the smoke project: the committed reference
+lists the two script classes, which a plain build leaves out.
 
 ```sh
 cd rust/voxel-gdext/smoke_test
