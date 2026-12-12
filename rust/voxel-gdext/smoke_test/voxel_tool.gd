@@ -452,6 +452,21 @@ func _baked_sphere(mode := VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED) -> RefCo
 	return mesh_sdf
 
 
+## A `VoxelMeshSDF` of the test sphere with an asynchronous bake started in
+## `mode`, and nothing else done to it.
+func _baked_sphere_async(mode := VoxelMeshSDF.BAKE_MODE_ACCURATE_PARTITIONED) -> RefCounted:
+	var sphere := SphereMesh.new()
+	sphere.radius = 4.0
+	sphere.height = 8.0
+	sphere.radial_segments = 24
+	sphere.rings = 12
+	var mesh_sdf: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+	mesh_sdf.set("mesh", sphere)
+	mesh_sdf.set("bake_mode", mode)
+	mesh_sdf.bake_async(get_tree())
+	return mesh_sdf
+
+
 func _sdf_at(buffer: RefCounted, pos: Vector3i) -> float:
 	return float(buffer.get_voxel_f(pos.x, pos.y, pos.z, VoxelBuffer.CHANNEL_SDF))
 
@@ -555,6 +570,39 @@ func _exercise_mesh_sdf() -> void:
 				)
 	if baked == null:
 		return
+	# An asynchronous bake gives the field the synchronous one does, in every
+	# mode, and tells once that it is done. It leaves the game running: the
+	# frames pass while it bakes. (It used to poll itself with `call_deferred`,
+	# which runs at once while deferred calls are run, so it held the frame
+	# until the bake was over, and filled Godot's queue of them.)
+	var frames_while_baking := 0
+	for mode in modes:
+		var asynchronous: RefCounted = ClassDB.instantiate("VoxelMeshSDF")
+		asynchronous.set("mesh", sphere)
+		asynchronous.set("bake_mode", mode)
+		var told := [0]
+		asynchronous.connect("baked", func() -> void: told[0] += 1)
+		asynchronous.bake_async(get_tree())
+		for i in 600:
+			if not bool(asynchronous.is_baking()):
+				break
+			frames_while_baking += 1
+			await get_tree().process_frame
+		_ok(
+			not bool(asynchronous.is_baking())
+			and bool(asynchronous.is_baked())
+			and told[0] == 1
+			and asynchronous.get("_data")["sdf_f32"] == _baked_sphere(mode).get("_data")["sdf_f32"],
+			"bake_async gives the field bake does in mode %d, and tells once it is done (%d)" % [mode, told[0]]
+		)
+	_ok(frames_while_baking > 0, "and the frames pass while it bakes (%d)" % frames_while_baking)
+	# Dropped while its bake runs: nothing is left waiting for it.
+	for i in 3:
+		var transient: RefCounted = _baked_sphere_async(0)
+		transient = null
+		await get_tree().process_frame
+	await get_tree().process_frame
+	_ok(true, "a resource dropped while its asynchronous bake runs leaves nothing behind")
 	# The buffer handed out stays the same object until the next bake.
 	_ok(
 		baked.get_voxel_buffer() == baked.get_voxel_buffer(),

@@ -1445,7 +1445,6 @@ impl INode3D for VoxelLodTerrainGD {
         // A scene may load with the physics callback, or none.
         self.apply_process_callback();
         if self.core.is_some() {
-            godot_print!("VoxelLodTerrain ready — reusing retained terrain core");
             return;
         }
         self.surface_materials =
@@ -1546,9 +1545,6 @@ impl INode3D for VoxelLodTerrainGD {
         ) {
             Ok(core) => {
                 self.core = Some(core);
-                godot_print!(
-                    "VoxelLodTerrain ready — variable-LOD terrain core initialised (lod_count={lod_count_u8})"
-                );
             }
             Err(error) => {
                 godot_error!(
@@ -2319,19 +2315,28 @@ impl VoxelLodTerrainGD {
         }
     }
 
-    /// Returns the normalmap generator override resource (or null).
+    /// The generator the normalmaps are made with instead of the terrain's
+    /// own, or null.
     #[func]
-    fn get_normalmap_generator_override(&self) -> Variant {
-        match &self.normalmap_generator_override_resource {
-            Some(g) => g.to_variant(),
-            None => Variant::nil(),
-        }
+    fn get_normalmap_generator_override(&self) -> Option<Gd<Resource>> {
+        self.normalmap_generator_override_resource.clone()
     }
 
-    /// Sets the normalmap generator override resource.
+    /// The generator the normalmaps are made with instead of the terrain's
+    /// own. It must be one of the generators a terrain takes; a null clears
+    /// it. The port makes no normalmaps yet, so it keeps the generator
+    /// without using it.
     #[func]
-    fn set_normalmap_generator_override(&mut self, generator_override: Gd<Resource>) {
-        self.normalmap_generator_override_resource = Some(generator_override);
+    fn set_normalmap_generator_override(&mut self, generator_override: Option<Gd<Resource>>) {
+        if let Some(generator) = &generator_override {
+            if !crate::terrain::is_generator_resource(generator) {
+                godot_error!(
+                    "VoxelLodTerrain.normalmap_generator_override: the resource must be a generator"
+                );
+                return;
+            }
+        }
+        self.normalmap_generator_override_resource = generator_override;
     }
 
     /// Returns the LOD index from which normalmaps begin.
@@ -4347,11 +4352,12 @@ impl VoxelGraphFunctionGD {
 // VoxelMeshSDFGD — Signed distance field of a mesh
 // ---------------------------------------------------------------------------
 
-/// A bake running on another thread. Keeps the resource alive until the
-/// result is collected.
+/// A bake running on another thread, and the tree whose frames poll it. It
+/// holds no reference to the resource: one nobody keeps is freed while its
+/// bake runs, and the bake's result is then dropped with it.
 struct PendingBake {
     handle: std::thread::JoinHandle<Result<Arc<MeshSdf>, MeshSdfError>>,
-    _owner: Gd<VoxelMeshSDFGD>,
+    scene_tree: Gd<SceneTree>,
 }
 
 type Vector3iGd = godot::builtin::Vector3i;
@@ -4616,8 +4622,8 @@ impl VoxelMeshSDFGD {
 
     /// Bakes the SDF on a separate thread, using the first surface of the
     /// assigned `mesh`. The result is taken over on the main thread, which
-    /// emits `baked`; until then `is_baking` is true. `scene_tree` is
-    /// accepted for the upstream signature: the bake uses its own thread.
+    /// emits `baked`; until then `is_baking` is true. The bake is polled
+    /// once a frame of `scene_tree`, so the game keeps running meanwhile.
     #[func]
     fn bake_async(&mut self, scene_tree: Gd<SceneTree>) {
         if !scene_tree.is_instance_valid() {
@@ -4638,11 +4644,8 @@ impl VoxelMeshSDFGD {
             .spawn(move || bake_mesh_sdf(&geometry, settings).map(Arc::new));
         match spawned {
             Ok(handle) => {
-                *locked_mutex(&self.pending) = Some(PendingBake {
-                    handle,
-                    _owner: self.to_gd(),
-                });
-                self.to_gd().call_deferred("_poll_bake", &[]);
+                *locked_mutex(&self.pending) = Some(PendingBake { handle, scene_tree });
+                self.poll_next_frame();
             }
             Err(error) => {
                 godot_error!("VoxelMeshSDF.bake_async: cannot start a thread: {error}");
@@ -4651,15 +4654,41 @@ impl VoxelMeshSDFGD {
     }
 
     /// Takes over a finished asynchronous bake on the main thread, or asks
-    /// to be called again until it is. Called through `call_deferred` by
-    /// `bake_async`.
+    /// to be called again on the next frame until it is. Connected to
+    /// `process_frame` by `bake_async` and by itself.
     #[func]
     fn _poll_bake(&self) {
         if self.collect_bake() {
             return;
         }
         if self.is_baking() {
-            self.to_gd().call_deferred("_poll_bake", &[]);
+            self.poll_next_frame();
+        }
+    }
+
+    /// Asks for [`Self::_poll_bake`] on the next frame of the tree a bake
+    /// was started with, if there is a bake and the tree is still there.
+    /// Not `call_deferred`: a deferred call made while deferred calls are
+    /// run is run at once, in the same idle time, so a method that defers
+    /// itself spins there until it is done.
+    fn poll_next_frame(&self) {
+        let Some(tree) = locked_mutex(&self.pending)
+            .as_ref()
+            .map(|pending| pending.scene_tree.clone())
+        else {
+            return;
+        };
+        if !tree.is_instance_valid() {
+            return;
+        }
+        let callable = Callable::from_object_method(&self.to_gd(), "_poll_bake");
+        let frame = tree.signals().process_frame().to_untyped();
+        if frame.connect_flags(&callable, godot::classes::object::ConnectFlags::ONE_SHOT)
+            != godot::global::Error::OK
+        {
+            godot_warn!(
+                "VoxelMeshSDF.bake_async: the bake cannot be polled on the next frame; `is_baked` takes its result over"
+            );
         }
     }
 

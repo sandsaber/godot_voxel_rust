@@ -3046,25 +3046,55 @@ impl VoxelTerrainDataView {
             .with_lod_map(lod_index, |map| map.block_positions().collect())
     }
 
+    /// How many times the blocks of a LOD of the terrain changed since it
+    /// was made, for a reader that keeps a picture of them and needs to know
+    /// whether to look again. Equal to itself only while nothing changed.
+    pub fn data_change_stamp(&self, lod_index: usize) -> u64 {
+        self.data.map_change_stamp(lod_index)
+    }
+
     /// Visit every resident EDITED block with data-block position and its
     /// revision, without cloning block payloads (server replication scan).
     pub fn for_each_edited_block(
         &self,
         lod_index: usize,
-        mut visit: impl FnMut(Vector3i, u64, &crate::storage::VoxelBuffer),
+        visit: impl FnMut(Vector3i, u64, &crate::storage::VoxelBuffer),
     ) {
+        self.data
+            .with_lod_map(lod_index, |map| map.for_each_edited_block(visit));
+    }
+
+    /// Whether the terrain holds the block at a position with its edited
+    /// flag.
+    pub fn block_is_edited(&self, position_in_blocks: Vector3i, lod_index: usize) -> bool {
         self.data.with_lod_map(lod_index, |map| {
-            for position in map.block_positions() {
-                let Some(block) = map.get_block(position) else {
-                    continue;
-                };
-                if !block.is_edited() || !block.has_voxels() {
-                    continue;
-                }
-                let revision = map.key_revision_public(position);
-                visit(position, revision, block.voxels());
-            }
-        });
+            map.get_block(position_in_blocks)
+                .is_some_and(|block| block.is_edited())
+        })
+    }
+
+    /// The block at a position in the v4 serializer bytes, compressed the
+    /// way region files are, copied out under the one read of the map it
+    /// takes. `None` when the terrain does not hold the block with voxels,
+    /// or the bytes cannot be made.
+    pub fn compressed_block(
+        &self,
+        position_in_blocks: Vector3i,
+        lod_index: usize,
+    ) -> Option<Vec<u8>> {
+        self.data.with_lod_map(lod_index, |map| {
+            let block = map
+                .get_block(position_in_blocks)
+                .filter(|block| block.has_voxels())?;
+            let mut payload = Vec::new();
+            crate::streams::block_serializer::serialize_and_compress(
+                block.voxels(),
+                &mut payload,
+                crate::streams::compressed_data::Compression::Lz4,
+            )
+            .ok()?;
+            Some(payload)
+        })
     }
 }
 
@@ -3443,6 +3473,18 @@ impl VoxelTerrainCore {
     pub fn new_generator_only(data: VoxelData, meshing_dependency: Arc<MeshingDependency>) -> Self {
         let stream: Arc<dyn VoxelStream> = Arc::new(MemoryStream::new());
         Self::new(data, stream, meshing_dependency)
+    }
+
+    /// The stream later loads and saves go to.
+    pub fn stream(&self) -> &Arc<dyn VoxelStream> {
+        &self.stream
+    }
+
+    /// Gives the terrain another stream, which later loads and saves go to.
+    /// A load or a save already running finishes on the stream it began
+    /// with.
+    pub fn set_stream(&mut self, stream: Arc<dyn VoxelStream>) {
+        self.stream = stream;
     }
 
     /// Returns a cloneable read-only view of the terrain's shared storage.
@@ -4246,10 +4288,15 @@ impl VoxelTerrainCore {
     }
 
     /// Install a block received over replication (doc/source/multiplayer.md,
-    /// client side). Mirrors the load-response insert: the block becomes
-    /// resident with `edited` set (never-generated state must survive
-    /// save-on-unload), replacing any resident copy. Returns `false` when
-    /// the core is shutting down or the storage rejects the insert.
+    /// client side). A block the terrain holds takes the snapshot as an edit:
+    /// in place, with the tracking, the remeshing and the saving on unload of
+    /// any edit. Only a block the terrain can edit is changed, never one it
+    /// does not track: a block put in the storage of a paging terrain behind
+    /// its back is one it finds tracked and absent when it loads or unloads
+    /// it. A block the terrain does not hold is the caller's to keep until it
+    /// loads, as the stream of [`crate::terrain::replication::ReplicationClient`]
+    /// does. Returns `false` when the core is shutting down, the block is
+    /// not one of this terrain's or the terrain cannot edit it yet.
     pub fn try_install_remote_block(
         &mut self,
         position_in_blocks: Vector3i,
@@ -4260,53 +4307,17 @@ impl VoxelTerrainCore {
             return false;
         }
         let block_size = self.data().block_size() as i32;
-        if block_size <= 0 || voxels.size() != Vector3i::splat(block_size) {
+        if block_size <= 0 || lod_index != 0 || voxels.size() != Vector3i::splat(block_size) {
             return false;
         }
-        let mut block = crate::storage::VoxelDataBlock::with_voxels(voxels, lod_index);
-        block.set_edited(true);
-        block.set_modified(true);
-        let replaced = self
-            .data
-            .replace_or_insert_remote_block(position_in_blocks, block)
-            .is_ok();
-        if replaced {
-            self.stats.blocks_loaded = self.stats.blocks_loaded.saturating_add(1);
-            // Storage alone never refreshes geometry: queue the covering
-            // mesh blocks so the next try_process remeshes them (same
-            // mechanism edit publication uses via blocks_pending_update).
-            // mesh_block_size == data_block_size in the minimum supported
-            // clipbox configuration (lod_clipbox docs); divide positions in
-            // voxels by the block size to get mesh-block coordinates. Pad by
-            // the mesher's minimum so neighbours that sample across the
-            // boundary remesh too (no seams).
-            let padding = self.meshing_dependency.mesher().minimum_padding() as i32;
-            let divisor = block_size.max(1);
-            let min = (position_in_blocks * block_size) - Vector3i::splat(padding);
-            let max = (position_in_blocks * block_size)
-                + Vector3i::splat(block_size)
-                + Vector3i::splat(padding);
-            let x0 = min.x.div_euclid(divisor);
-            let y0 = min.y.div_euclid(divisor);
-            let z0 = min.z.div_euclid(divisor);
-            let x1 = (max.x - 1).div_euclid(divisor);
-            let y1 = (max.y - 1).div_euclid(divisor);
-            let z1 = (max.z - 1).div_euclid(divisor);
-            for mz in z0..=z1 {
-                for my in y0..=y1 {
-                    for mx in x0..=x1 {
-                        let position = Vector3i::new(mx, my, mz);
-                        if let Some(entry) = self.mesh_maps[0].get_mut(&position) {
-                            if !entry.is_in_update_list {
-                                entry.is_in_update_list = true;
-                                self.blocks_pending_update[0].push(position);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        replaced
+        // A held block is edited in place: replacing its entry loses the
+        // views its viewers hold on it, and the terrain then finds it
+        // tracked and absent when it unloads. A terrain whose blocks can be
+        // made up for an edit makes this one up the same way.
+        matches!(
+            self.try_edit_lod0_block(position_in_blocks, |buffer, _origin| voxels.copy_to(buffer)),
+            Ok(Some(_))
+        )
     }
 
     /// Set or clear per-voxel metadata at a world-space position. The write
@@ -6673,6 +6684,14 @@ impl VoxelTerrainCore {
                                                 else {
                                                     continue;
                                                 };
+                                                // A block no viewer asks a mesh of is not
+                                                // meshed for its data arriving: the data is
+                                                // what they asked for. A server keeps such a
+                                                // viewer over each of its players.
+                                                if !entry.needs_visual() && !entry.needs_collision()
+                                                {
+                                                    continue;
+                                                }
                                                 if !self.fixed_draft_mesh_data_is_ready(
                                                     &data_preview,
                                                     mesh_position,
@@ -7547,12 +7566,6 @@ impl VoxelTerrainCore {
             .try_reserve_exact(pending_mesh_positions.len())
             .map_err(|_| VoxelTerrainRuntimeError::CompletionDrainCapacityFailed)?;
         for position in pending_mesh_positions {
-            let data_is_ready = self.fixed_draft_mesh_data_is_ready(
-                &data_preview,
-                position,
-                &mut data_presence,
-                &mut data_snapshots,
-            )?;
             let diff_index = mesh_diff_indices.get(&position).copied();
             let entry = match diff_index.map(|index| &mut mesh_diffs[index].action) {
                 Some(PreparedMapAction::Insert(entry) | PreparedMapAction::Replace(entry)) => entry,
@@ -7565,6 +7578,21 @@ impl VoxelTerrainCore {
                 entry.is_in_update_list = false;
                 continue;
             }
+            // Whoever asked for this mesh, a block no viewer wants a mesh of
+            // is not meshed: an edit under a viewer that only wanted the
+            // data of its area included. The mesh is asked for again when a
+            // viewer comes that wants it.
+            if !entry.needs_visual() && !entry.needs_collision() {
+                entry.is_in_update_list = false;
+                entry.physical_request = None;
+                continue;
+            }
+            let data_is_ready = self.fixed_draft_mesh_data_is_ready(
+                &data_preview,
+                position,
+                &mut data_presence,
+                &mut data_snapshots,
+            )?;
             if !data_is_ready {
                 entry.is_in_update_list = true;
                 final_pending_mesh.push(position);

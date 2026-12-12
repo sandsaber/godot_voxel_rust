@@ -24,16 +24,7 @@ pub struct VoxImporterPlugin {
 #[godot_api]
 impl IEditorPlugin for VoxImporterPlugin {
     fn init(base: Base<EditorPlugin>) -> Self {
-        godot_print!("VoxImporterPlugin: initialised");
         Self { base }
-    }
-
-    fn enter_tree(&mut self) {
-        godot_print!("VoxImporterPlugin: entered tree — .vox import available");
-    }
-
-    fn exit_tree(&mut self) {
-        godot_print!("VoxImporterPlugin: exited tree");
     }
 }
 
@@ -81,7 +72,7 @@ impl VoxImporterPlugin {
                 PackedFloat32Array::from(result.as_slice())
             }
             Err(e) => {
-                godot_print!("VoxImporterPlugin: parse error: {e:?}");
+                godot_error!("VoxImporterPlugin: cannot parse the .vox file: {e:?}");
                 PackedFloat32Array::new()
             }
         }
@@ -209,15 +200,10 @@ impl VoxImporterPlugin {
                     }
                     arrays.push(&PackedInt32Array::from(indices.as_slice()));
                     mesh.add_surface_from_arrays(PrimitiveType::TRIANGLES, &arrays);
-                    let voxel_count = positions.len() / 24;
-                    godot_print!(
-                        "VoxImporterPlugin: parsed {voxel_count} voxels → {} vertices",
-                        positions.len()
-                    );
                 }
             }
             Err(e) => {
-                godot_print!("VoxImporterPlugin: parse error: {e:?}");
+                godot_error!("VoxImporterPlugin: cannot parse the .vox file: {e:?}");
             }
         }
         mesh
@@ -247,7 +233,6 @@ pub struct VoxelGraphEditorPlugin {
 #[godot_api]
 impl IEditorPlugin for VoxelGraphEditorPlugin {
     fn init(base: Base<EditorPlugin>) -> Self {
-        godot_print!("VoxelGraphEditorPlugin: initialised");
         Self { base, panel: None }
     }
 
@@ -260,14 +245,12 @@ impl IEditorPlugin for VoxelGraphEditorPlugin {
         self.base_mut()
             .add_control_to_bottom_panel(&panel, "Voxel Graph");
         self.panel = Some(panel);
-        godot_print!("VoxelGraphEditorPlugin: entered tree — graph view added");
     }
 
     fn exit_tree(&mut self) {
         if let Some(panel) = self.panel.take() {
             self.base_mut().remove_control_from_bottom_panel(&panel);
             panel.free();
-            godot_print!("VoxelGraphEditorPlugin: exited tree — graph view removed");
         }
     }
 }
@@ -357,7 +340,6 @@ pub struct VoxelInstancerEditorPlugin {
 #[godot_api]
 impl IEditorPlugin for VoxelInstancerEditorPlugin {
     fn init(base: Base<EditorPlugin>) -> Self {
-        godot_print!("VoxelInstancerEditorPlugin: initialised");
         Self { base, panel: None }
     }
 
@@ -366,14 +348,12 @@ impl IEditorPlugin for VoxelInstancerEditorPlugin {
         self.base_mut()
             .add_control_to_bottom_panel(&panel, "Voxel Instancer");
         self.panel = Some(panel);
-        godot_print!("VoxelInstancerEditorPlugin: entered tree — instancer view added");
     }
 
     fn exit_tree(&mut self) {
         if let Some(panel) = self.panel.take() {
             self.base_mut().remove_control_from_bottom_panel(&panel);
             panel.free();
-            godot_print!("VoxelInstancerEditorPlugin: exited tree — instancer view removed");
         }
     }
 }
@@ -429,7 +409,6 @@ pub struct VoxelTerrainEditorPlugin {
 #[godot_api]
 impl IEditorPlugin for VoxelTerrainEditorPlugin {
     fn init(base: Base<EditorPlugin>) -> Self {
-        godot_print!("VoxelTerrainEditorPlugin: initialised");
         Self { base, panel: None }
     }
 
@@ -438,14 +417,12 @@ impl IEditorPlugin for VoxelTerrainEditorPlugin {
         self.base_mut()
             .add_control_to_bottom_panel(&panel, "Voxel Terrain");
         self.panel = Some(panel);
-        godot_print!("VoxelTerrainEditorPlugin: entered tree — terrain view added");
     }
 
     fn exit_tree(&mut self) {
         if let Some(panel) = self.panel.take() {
             self.base_mut().remove_control_from_bottom_panel(&panel);
             panel.free();
-            godot_print!("VoxelTerrainEditorPlugin: exited tree");
         }
     }
 }
@@ -495,7 +472,6 @@ pub struct VoxelLodTerrainEditorPlugin {
 #[godot_api]
 impl IEditorPlugin for VoxelLodTerrainEditorPlugin {
     fn init(base: Base<EditorPlugin>) -> Self {
-        godot_print!("VoxelLodTerrainEditorPlugin: initialised");
         Self { base, panel: None }
     }
 
@@ -504,14 +480,12 @@ impl IEditorPlugin for VoxelLodTerrainEditorPlugin {
         self.base_mut()
             .add_control_to_bottom_panel(&panel, "Voxel LOD Terrain");
         self.panel = Some(panel);
-        godot_print!("VoxelLodTerrainEditorPlugin: entered tree — LOD terrain view added");
     }
 
     fn exit_tree(&mut self) {
         if let Some(panel) = self.panel.take() {
             self.base_mut().remove_control_from_bottom_panel(&panel);
             panel.free();
-            godot_print!("VoxelLodTerrainEditorPlugin: exited tree");
         }
     }
 }

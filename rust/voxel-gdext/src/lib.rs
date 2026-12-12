@@ -14,6 +14,7 @@ mod blocky_types;
 mod debug_draw;
 mod editor;
 mod generators;
+mod instancer_body;
 mod resources;
 mod resources2;
 mod resources3;
@@ -24,24 +25,19 @@ mod terrain;
 mod voxel_buffer;
 mod voxel_tool;
 
-use godot::init::{gdextension, ExtensionLibrary, InitStage};
-use godot::prelude::*;
+#[cfg(feature = "script-callbacks")]
+use godot::init::InitStage;
+use godot::init::{gdextension, ExtensionLibrary};
 
 /// The GDExtension entry point. Exactly one `ExtensionLibrary` impl per library;
 /// `#[gdextension]` generates the four FFI symbols Godot looks for.
+///
+/// The extension prints nothing on its own, only errors: a game's console is
+/// the game's.
 struct VoxelGdExt;
 
 #[gdextension]
 unsafe impl ExtensionLibrary for VoxelGdExt {
-    fn on_stage_init(stage: InitStage) {
-        if stage == InitStage::Scene {
-            godot_print!(
-                "voxel-gdext: Scene stage initialized (voxel-core v{})",
-                voxel_core::VERSION
-            );
-        }
-    }
-
     /// Script generators and streams outlive, on the main thread, the engine
     /// objects that call them from the paging threads (see `script_callbacks`).
     #[cfg(feature = "script-callbacks")]

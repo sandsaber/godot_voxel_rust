@@ -124,36 +124,52 @@ checkout build it first via the driver:
 
 ```sh
 cd rust
-./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 16 checks
+./voxel-gdext/smoke_test/run_smoke_test.sh          # builds library + runs all 18 checks
 # (api_test, runtime paging, smoke scene, runtime correctness,
 #  3-LOD variable LOD, blocky terrain, voxel tools, instancer streaming,
-#  instancer library, mesher API, modifiers, LOD terrain API, blocky parity,
-#  type library, script classes, persistence)
+#  instancer library, instancer collision, mesher API, modifiers,
+#  LOD terrain API, blocky parity, type library, script classes,
+#  replication, persistence)
+./voxel-gdext/smoke_test/run_smoke_test.sh --script-callbacks   # the build with the two script classes
 ```
+
+A plain build leaves out the script classes (a cargo feature, see the
+conventions below) and the driver skips their check; `--script-callbacks`
+builds with the feature and runs all eighteen. A check fails when a terrain
+of the scene could not shut down, besides the failures the scene reports.
 
 It runs `api_test.gd` (class registration, the `#[func]` surface, and that
 every declared property is shown in the inspector or saved, with its hint),
 `runtime_scene.tscn` (terrain + generator + viewer paging), `smoke_test.tscn`,
 `runtime_correctness.tscn` (remesh, unload, invalid-input safety and
-persistence), `voxel_tool.tscn` (buffer/terrain/LOD tools, the baked mesh SDF
-and A*), `mesher_api.tscn` (mesher build/material/palette behavior and
+persistence), `voxel_tool.tscn` (buffer/terrain/LOD tools, the baked mesh SDF on either
+thread and A*), `mesher_api.tscn` (mesher build/material/palette behavior and
 `VoxelRaycastResult` members), `instancer_library.tscn` (an instancer taking
 its items from a `VoxelInstanceLibrary`: mesh levels of detail, removals,
 edits under the instances, its debug draw and scene dump),
+`instancer_collision.tscn` (the colliders an instancer gives its instances:
+the body node per instance, its shapes, layers and groups, what freeing one
+does, the colliders limited to a distance from the viewer, where "up" is on
+the terrain, fading, and the typed normalmap generator override),
 `modifiers.tscn` (sphere and mesh modifiers changing a `VoxelLodTerrain`),
 `lod_terrain_api.tscn` (the look of a `VoxelLodTerrain`, collision by level,
-its region extent, debug draw and scene dump), `blocky_parity.tscn` (cube
+its region extent, debug draw and scene dump, and that nothing loads until a
+viewer is there), `blocky_parity.tscn` (cube
 tiles through the terrain, the blocky library, a model's save and load,
 rays against collision boxes, surface materials and the box mover),
 `type_library.tscn` (blocky attributes, the ids and lookups of a
 `VoxelBlockyTypeLibrary`, the rotations of its types, a save and a load, the
 id map text and a terrain meshed with it), `script_classes.tscn` (a generator
 and a stream written in GDScript, whose callbacks the engine calls on its
-paging threads, and the base surface every stream answers) and
-`persistence.tscn` (every stored property of every registered Resource and
-Node class survives a save and a load). A permanent check is a `.tscn` with
-its `.gd` in the smoke project, listed in `run_smoke_test.sh`; a throwaway
-probe lives outside the repository.
+paging threads, and the base surface every stream answers; only in a build
+with the `script-callbacks` feature), `replication.tscn` (the edited blocks
+of a server's terrain reaching a client as byte frames through a
+`VoxelTerrainReplicator`: only edited blocks, each revision once, a server
+with no player of its own that holds nothing without a viewer, a client
+keeping the frames of blocks it does not hold) and `persistence.tscn` (every stored property of every registered
+Resource and Node class survives a save and a load). A permanent check is a
+`.tscn` with its `.gd` in the smoke project, listed in `run_smoke_test.sh`; a
+throwaway probe lives outside the repository.
 Requires `godot` (4.7+) on `PATH`.
 
 The registered surface is checked against the pinned upstream and renders
@@ -207,17 +223,18 @@ driver runs.
   `is_area_editable` reports). Do not switch a paging terrain to the
   non-streaming flags in the binding: they make every block in bounds
   materializable, and the bounds are infinite by default.
-- **Script callbacks are a cargo feature.** `VoxelGeneratorScript` and
+- **Script callbacks are an opt-in cargo feature.** `VoxelGeneratorScript` and
   `VoxelStreamScript` (in `src/script_callbacks.rs`) need
-  `godot/experimental-threads` to call GDScript on the paging threads. The
-  default feature `script-callbacks` turns it on. Its price is gdext's: every
-  call into the extension then goes through a mutex-guarded instance storage,
-  about 0.1 µs more per call. Measured in release, the smallest calls
-  (`VoxelBuffer.get_voxel`, `set_voxel`) go from 0.04 µs to about 0.15 µs and
-  a script filling a 16³ block voxel by voxel from 0.13 ms to 0.7 ms, while
-  the brushes and the array APIs, which do their work in Rust, stay within
-  15%. `--no-default-features` builds without the two classes and without
-  that price, and the smoke driver then skips their check.
+  `godot/experimental-threads` to call GDScript on the paging threads. That
+  guards every call into the extension with a mutex-guarded instance
+  storage, so the two classes are not in a default build:
+  `cargo build -p voxel-gdext --features script-callbacks` has them. Measured
+  in release, the feature makes the smallest calls (`VoxelBuffer.get_voxel`,
+  `set_voxel`) go from 0.04 µs to about 0.15 µs and a script filling a 16³
+  block voxel by voxel from 0.13 ms to 0.7 ms, while the brushes and the
+  array APIs, which do their work in Rust, stay within 15%. Code under the
+  feature is built, linted and tested by CI with the feature on, and the
+  smoke driver runs its scene with `--script-callbacks`.
 
 - **No `unsafe`** in `voxel-core` production code (`#![deny(unsafe_op_in_unsafe_fn)]`;
   the only `unsafe` is in test helpers and `voxel-gdext`'s required

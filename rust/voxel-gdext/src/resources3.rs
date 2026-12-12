@@ -3,7 +3,8 @@
 //! Presence in this module does not imply canonical upstream API completeness;
 //! see `../api/port_status.json` for the audited compatibility status.
 
-use godot::classes::{Material, Mesh, MeshInstance3D};
+use godot::builtin::{StringName, VarArray};
+use godot::classes::{CollisionShape3D, Material, Mesh, MeshInstance3D, PhysicsBody3D, Shape3D};
 use godot::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -3023,6 +3024,16 @@ pub struct VoxelInstanceLibraryMultiMeshItemGD {
     pub(crate) removal_scene_value: Option<Gd<PackedScene>>,
     /// The scene the item was set up from, when it was.
     pub(crate) scene_value: Option<Gd<PackedScene>>,
+    /// How far from a viewer the instances have colliders: within that
+    /// distance, at every distance when negative, never when zero.
+    pub(crate) collision_distance_value: f32,
+    pub(crate) collision_layer_value: i64,
+    pub(crate) collision_mask_value: i64,
+    /// Each collision shape of an instance, and its transform on the
+    /// instance.
+    pub(crate) collision_shape_list: Vec<(Gd<Shape3D>, Transform3D)>,
+    /// The groups the collider nodes of the instances join.
+    pub(crate) collider_group_names: Vec<StringName>,
     /// Name of the item, by which the library finds it.
     #[export]
     #[var(get = get_item_name, set = set_item_name)]
@@ -3056,6 +3067,11 @@ pub struct VoxelInstanceLibraryMultiMeshItemGD {
     #[export]
     #[var(hint = RESOURCE_TYPE, hint_string = "PackedScene", get = get_scene, set = set_scene)]
     scene: PhantomVar<Option<Gd<PackedScene>>>,
+    /// How far from a viewer the instances have colliders: within that
+    /// distance, at every distance when negative, never when zero.
+    #[export]
+    #[var(get = get_collision_distance, set = set_collision_distance)]
+    collision_distance: PhantomVar<f32>,
     /// The mesh of the finest level of detail.
     #[export_group(name = "Manual settings")]
     #[export]
@@ -3090,6 +3106,21 @@ pub struct VoxelInstanceLibraryMultiMeshItemGD {
     #[export]
     #[var(hint = ENUM, hint_string = "Disabled,Static (VoxelGI/SDFGI/LightmapGI),Dynamic (VoxelGI only)", get = get_gi_mode, set = set_gi_mode)]
     gi_mode: PhantomVar<i64>,
+    /// The physics layers the colliders of the instances are on, as a bitmask.
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_collision_layer, set = set_collision_layer)]
+    collision_layer: PhantomVar<i64>,
+    /// The physics layers the colliders of the instances collide with, as a
+    /// bitmask.
+    #[export]
+    #[var(hint = LAYERS_3D_PHYSICS, get = get_collision_mask, set = set_collision_mask)]
+    collision_mask: PhantomVar<i64>,
+    /// The collision shapes of an instance and where each sits on it: a
+    /// shape, then its transform relative to the instance. An instance whose
+    /// item has none gets no collider.
+    #[export]
+    #[var(get = get_collision_shapes, set = set_collision_shapes)]
+    collision_shapes: PhantomVar<VarArray>,
     /// How far the finest mesh stays, as a share of the view distance.
     #[export_group(name = "Mesh LOD settings")]
     #[export]
@@ -3164,6 +3195,11 @@ impl IResource for VoxelInstanceLibraryMultiMeshItemGD {
             removal_behavior_value: 0,
             removal_scene_value: None,
             scene_value: None,
+            collision_distance_value: -1.0,
+            collision_layer_value: 1,
+            collision_mask_value: 1,
+            collision_shape_list: Vec::new(),
+            collider_group_names: Vec::new(),
             density: PhantomVar::default(),
             min_scale: PhantomVar::default(),
             max_scale: PhantomVar::default(),
@@ -3191,6 +3227,10 @@ impl IResource for VoxelInstanceLibraryMultiMeshItemGD {
             removal_behavior: PhantomVar::default(),
             removal_scene: PhantomVar::default(),
             scene: PhantomVar::default(),
+            collision_distance: PhantomVar::default(),
+            collision_layer: PhantomVar::default(),
+            collision_mask: PhantomVar::default(),
+            collision_shapes: PhantomVar::default(),
         }
     }
 }
@@ -3399,6 +3439,86 @@ crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, commo
         }
     }
 
+    /// How far from a viewer the instances have colliders: within that
+    /// distance, at every distance when negative, never when zero.
+    #[func]
+    fn get_collision_distance(&self) -> f32 {
+        self.collision_distance_value
+    }
+
+    /// Decide how far from a viewer the instances have colliders: within
+    /// `distance`, at every distance when it is negative, never when zero.
+    /// Colliders are made and removed per block, from the distance of the
+    /// block's box, so there are fewer of them while the instances can still
+    /// be seen far away.
+    #[func]
+    fn set_collision_distance(&mut self, distance: f32) {
+        self.collision_distance_value = distance;
+    }
+
+    /// The physics layers the colliders of the instances are on, as a bitmask.
+    #[func]
+    fn get_collision_layer(&self) -> i64 {
+        self.collision_layer_value
+    }
+
+    #[func]
+    fn set_collision_layer(&mut self, collision_layer: i64) {
+        self.collision_layer_value = collision_layer;
+    }
+
+    /// The physics layers the colliders of the instances collide with, as a
+    /// bitmask.
+    #[func]
+    fn get_collision_mask(&self) -> i64 {
+        self.collision_mask_value
+    }
+
+    #[func]
+    fn set_collision_mask(&mut self, collision_mask: i64) {
+        self.collision_mask_value = collision_mask;
+    }
+
+    /// The collision shapes of an instance and where each sits on it: a
+    /// shape, then its transform relative to the instance.
+    #[func]
+    fn get_collision_shapes(&self) -> VarArray {
+        let mut shape_infos = VarArray::new();
+        for (shape, transform) in &self.collision_shape_list {
+            shape_infos.push(&shape.to_variant());
+            shape_infos.push(&transform.to_variant());
+        }
+        shape_infos
+    }
+
+    /// Take the collision shapes of an instance and where each sits on it: a
+    /// shape, then its transform relative to the instance. A list of odd
+    /// length, or with an entry that is neither, is refused as a whole.
+    #[func]
+    fn set_collision_shapes(&mut self, shape_infos: VarArray) {
+        let entries: Vec<Variant> = shape_infos.iter_shared().collect();
+        if let Some(shapes) = parse_collision_shapes(&entries) {
+            self.collision_shape_list = shapes;
+        } else {
+            godot_error!(
+                "VoxelInstanceLibraryMultiMeshItem.set_collision_shapes: the list must alternate a Shape3D and the Transform3D of that shape on the instance"
+            );
+        }
+    }
+
+    /// The groups the collider nodes of the instances join.
+    #[func]
+    fn get_collider_group_names(&self) -> Array<StringName> {
+        Array::from_iter(self.collider_group_names.iter().cloned())
+    }
+
+    /// The groups the collider nodes of the instances join. An empty name is
+    /// left out.
+    #[func]
+    fn set_collider_group_names(&mut self, names: VarArray) {
+        self.collider_group_names = group_names(&names.iter_shared().collect::<Vec<_>>());
+    }
+
     #[func]
     fn get_hide_beyond_max_lod(&self) -> bool {
         self.hide_beyond_max_lod_value
@@ -3464,6 +3584,25 @@ crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, commo
     /// gives its material, render layer, shadows and global illumination.
     #[func]
     fn setup_from_template(&mut self, node: Gd<Node>) {
+        // A physics body for a root gives what the colliders use: its layers,
+        // a shape per `CollisionShape3D` child of it, and its groups.
+        self.collision_shape_list.clear();
+        self.collider_group_names.clear();
+        if let Ok(body) = node.clone().try_cast::<PhysicsBody3D>() {
+            self.collision_layer_value = i64::from(body.get_collision_layer());
+            self.collision_mask_value = i64::from(body.get_collision_mask());
+            for group in node.get_groups().iter_shared() {
+                self.collider_group_names.push(group);
+            }
+            for child in node.get_children().iter_shared() {
+                if let Ok(shape) = child.clone().try_cast::<CollisionShape3D>() {
+                    if let Some(resource) = shape.get_shape() {
+                        self.collision_shape_list
+                            .push((resource, shape.get_transform()));
+                    }
+                }
+            }
+        }
         for child in node.get_children().iter_shared() {
             let Ok(instance) = child.clone().try_cast::<MeshInstance3D>() else {
                 continue;
@@ -3494,6 +3633,42 @@ crate::resources::instance_item_impl!(VoxelInstanceLibraryMultiMeshItemGD, commo
         }
     }
 });
+
+/// The group names in `entries`: strings and string names. An empty name,
+/// or an entry of another type, is left out.
+fn group_names(entries: &[Variant]) -> Vec<StringName> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if let Ok(name) = entry.try_to::<StringName>() {
+                return Some(name);
+            }
+            entry
+                .try_to::<GString>()
+                .ok()
+                .map(|text| StringName::from(text.to_string().as_str()))
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The collision shapes in `entries`: a `Shape3D` and the `Transform3D` of
+/// it on an instance, alternating. `None` when the list has an odd length, or
+/// an entry of another type.
+fn parse_collision_shapes(entries: &[Variant]) -> Option<Vec<(Gd<Shape3D>, Transform3D)>> {
+    if !entries.len().is_multiple_of(2) {
+        return None;
+    }
+    entries
+        .chunks_exact(2)
+        .map(|pair| {
+            Some((
+                pair[0].try_to::<Gd<Shape3D>>().ok()?,
+                pair[1].try_to::<Transform3D>().ok()?,
+            ))
+        })
+        .collect()
+}
 
 // A virtual method cannot come out of the macro above: the dispatch it
 // needs is built by the `#[godot_api]` attribute itself, so it has a block

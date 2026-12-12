@@ -7,7 +7,10 @@ use crate::math::Vector3f;
 use crate::tasks::TaskPriority;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-const INITIAL_CLOSEST_DISTANCE_SQUARED: f32 = 99_999.0;
+/// The squared distance a task starts from, and keeps with no viewer: about a
+/// thousand voxels. A task that far is as far as one gets, so a task that may
+/// drop for distance, drops.
+const INITIAL_CLOSEST_DISTANCE_SQUARED: f32 = 999_999.0;
 
 /// Shared viewer positions used by streaming tasks to re-evaluate priority.
 pub struct PriorityViewersData {
@@ -152,10 +155,8 @@ impl PriorityDependency {
 
     fn closest_distance_squared(&self) -> f32 {
         let viewers = self.viewers.read_state();
-        if viewers.viewers_count == 0 {
-            return v3::length_squared(self.world_position);
-        }
-
+        // When there are no viewers, we can't really prioritize by distance.
+        // For some tasks (meshing) it will likely cancel them.
         viewers
             .viewers
             .iter()
@@ -176,23 +177,31 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn no_viewers_prioritizes_against_world_origin() {
+    fn no_viewers_is_as_far_as_a_task_gets() {
+        // A terrain with no viewer is not a terrain with one at the origin.
         let viewers = Arc::new(PriorityViewersData::new(Vec::new()));
         let dependency =
-            PriorityDependency::new(viewers, Vector3f::new(32.0, 0.0, 0.0), 1_000_000.0);
+            PriorityDependency::new(viewers.clone(), Vector3f::new(32.0, 0.0, 0.0), 100_000.0);
 
         let evaluation = dependency.evaluate(0, TASK_PRIORITY_LOAD_BAND2);
 
-        assert_eq!(evaluation.closest_distance_squared, 1024.0);
+        assert_eq!(evaluation.closest_distance_squared, 999_999.0);
         assert_eq!(
             evaluation.priority,
             TaskPriority::new(
-                TaskPriority::BAND_MAX - 2,
+                TaskPriority::BAND_MAX - 62,
                 MAX_LOD as u8,
                 TASK_PRIORITY_LOAD_BAND2,
                 TASK_PRIORITY_BAND3_DEFAULT,
             )
         );
+        assert!(dependency.is_too_far(evaluation.closest_distance_squared));
+
+        viewers.set_viewers(vec![Vector3f::new(32.0, 0.0, 0.0)]);
+        let evaluation = dependency.evaluate(0, TASK_PRIORITY_LOAD_BAND2);
+        assert_eq!(evaluation.closest_distance_squared, 0.0);
+        assert_eq!(evaluation.priority.band0(), TaskPriority::BAND_MAX);
+        assert!(!dependency.is_too_far(evaluation.closest_distance_squared));
     }
 
     #[test]
@@ -223,7 +232,7 @@ mod tests {
 
         let evaluation = dependency.evaluate(0, TASK_PRIORITY_LOAD_BAND2);
 
-        assert_eq!(evaluation.closest_distance_squared, 99_999.0);
+        assert_eq!(evaluation.closest_distance_squared, 999_999.0);
     }
 
     #[test]
@@ -261,7 +270,7 @@ mod tests {
 
     #[test]
     fn too_far_uses_strict_distance_threshold() {
-        let viewers = Arc::new(PriorityViewersData::new(Vec::new()));
+        let viewers = Arc::new(PriorityViewersData::new(vec![Vector3f::default()]));
         let dependency = PriorityDependency::new(viewers, Vector3f::new(5.0, 0.0, 0.0), 25.0);
 
         let evaluation = dependency.evaluate(0, TASK_PRIORITY_LOAD_BAND2);

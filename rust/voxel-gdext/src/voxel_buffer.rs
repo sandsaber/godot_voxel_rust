@@ -6,15 +6,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::instancer_body::{Attachment, VoxelInstancerRigidBodyGD};
 use crate::resources3::MAX_MESH_LODS;
+use godot::builtin::StringName;
 use godot::classes::image::Format as ImageFormat;
 use godot::classes::multi_mesh::TransformFormat;
 use godot::classes::{
-    BoxMesh, Image, Material, Mesh, MeshInstance3D, MultiMesh, MultiMeshInstance3D, Node, Node3D,
+    BoxMesh, CollisionShape3D, Image, Material, Mesh, MeshInstance3D, MultiMesh,
+    MultiMeshInstance3D, Node, Node3D, Shape3D,
 };
 use godot::prelude::*;
 use voxel_core::edition::voxel_tool::SdfRayHit;
-use voxel_core::instancing::scatter::{InstanceGenerator, RandomScatterGenerator};
+use voxel_core::instancing::collision::{
+    collider_range, colliders_wanted, distance_squared_to_block, ColliderRange,
+};
+use voxel_core::instancing::scatter::{InstanceGenerator, RandomScatterGenerator, UpMode};
 use voxel_core::instancing::{BlockInstanceData, InstanceLibrary, InstanceMeshType, ScatterConfig};
 use voxel_core::math::vector3::math as v3;
 use voxel_core::math::{Box3i, Vector3f, Vector3i};
@@ -1562,6 +1568,68 @@ struct MultiMeshLook {
     removal_scene: Option<Gd<PackedScene>>,
     /// The item resource, which a removal callback is called on.
     resource: Option<Gd<Resource>>,
+    /// How the instances collide.
+    collision: CollisionLook,
+}
+
+/// How the instances of an item collide, read from a
+/// `VoxelInstanceLibraryMultiMeshItem`.
+struct CollisionLook {
+    /// How far from a viewer the colliders exist: at every distance when
+    /// negative, never when zero.
+    distance: f32,
+    /// The physics layers the colliders are on, and those they collide with.
+    layer: u32,
+    mask: u32,
+    /// Each collision shape of an instance, and its transform on the
+    /// instance.
+    shapes: Arc<[(Gd<Shape3D>, Transform3D)]>,
+    /// The groups the collider nodes join.
+    groups: Arc<[StringName]>,
+}
+
+impl CollisionLook {
+    /// No colliders.
+    fn none() -> Self {
+        Self {
+            distance: -1.0,
+            layer: 1,
+            mask: 1,
+            shapes: Vec::new().into(),
+            groups: Vec::new().into(),
+        }
+    }
+
+    /// When the item has colliders at all: it needs a shape to collide with,
+    /// then its distance says where.
+    fn range(&self) -> ColliderRange {
+        if self.shapes.is_empty() {
+            ColliderRange::Never
+        } else {
+            collider_range(self.distance)
+        }
+    }
+
+    fn identity(&self) -> CollisionIdentity {
+        CollisionIdentity {
+            distance: self.distance.to_bits(),
+            layer: self.layer,
+            mask: self.mask,
+            shapes: self.shapes.iter().cloned().collect(),
+            groups: self.groups.to_vec(),
+        }
+    }
+}
+
+/// What tells two collider setups apart: the instancer takes the library
+/// again when it changes.
+#[derive(Debug, PartialEq)]
+struct CollisionIdentity {
+    distance: u32,
+    layer: u32,
+    mask: u32,
+    shapes: Vec<(Gd<Shape3D>, Transform3D)>,
+    groups: Vec<StringName>,
 }
 
 impl MultiMeshLook {
@@ -1578,6 +1646,7 @@ impl MultiMeshLook {
             removal_behavior: 0,
             removal_scene: None,
             resource: None,
+            collision: CollisionLook::none(),
         }
     }
 
@@ -1603,6 +1672,7 @@ impl MultiMeshLook {
             removal_behavior: self.removal_behavior,
             removal_scene: self.removal_scene.as_ref().map(Gd::instance_id),
             resource: self.resource.as_ref().map(Gd::instance_id),
+            collision: self.collision.identity(),
         }
     }
 }
@@ -1621,6 +1691,7 @@ struct MultiMeshIdentity {
     removal_behavior: i64,
     removal_scene: Option<InstanceId>,
     resource: Option<InstanceId>,
+    collision: CollisionIdentity,
 }
 
 /// A block of the node, in units of its blocks: `(x, y, z, lod)`.
@@ -1735,6 +1806,13 @@ fn read_look(resource: &Gd<Resource>) -> ItemLook {
             removal_behavior: bound.removal_behavior_value,
             removal_scene: bound.removal_scene_value.clone(),
             resource: Some(resource.clone()),
+            collision: CollisionLook {
+                distance: bound.collision_distance_value,
+                layer: bound.collision_layer_value as u32,
+                mask: bound.collision_mask_value as u32,
+                shapes: bound.collision_shape_list.clone().into(),
+                groups: bound.collider_group_names.clone().into(),
+            },
         });
     }
     if let Ok(item) = resource
@@ -1845,10 +1923,28 @@ pub struct VoxelInstancerGD {
     /// How far the last update of the mesh levels went over the sorted block
     /// keys: the next one resumes there.
     lod_update_cursor: usize,
+    /// How long one update of the colliders limited to a distance may take,
+    /// in microseconds, and where the last one stopped over the sorted block
+    /// keys.
+    collision_update_budget: i64,
+    collision_cursor: usize,
+    /// The blocks and items whose colliders, limited to a distance, are on.
+    colliders_on: HashSet<(BlockKey, usize)>,
+    /// The MultiMeshes fading in or out while fading is enabled, how long a
+    /// fade takes, and whether it is.
+    fading: Vec<FadingNode>,
+    fading_enabled_value: bool,
+    fading_duration_value: f32,
     /// The library the items come from.
     #[export]
     #[var(hint = RESOURCE_TYPE, hint_string = "VoxelInstanceLibrary", get = get_library, set = set_library)]
     library: PhantomVar<Option<Gd<crate::resources::VoxelInstanceLibraryGD>>>,
+    /// Where "up" is on the terrain: towards the positive Y axis, as on a
+    /// plane, or away from the origin, as on a planet. It turns the instances
+    /// that do not snap to the normal of their surface.
+    #[export]
+    #[var(hint = ENUM, hint_string = "PositiveY,Sphere", get = get_up_mode, set = set_up_mode)]
+    up_mode: PhantomVar<i64>,
     /// How long one update of the mesh levels may take, in microseconds.
     mesh_lod_update_budget: i64,
     /// The pinned `mesh_lod_update_budget_microseconds` property.
@@ -1858,6 +1954,27 @@ pub struct VoxelInstancerGD {
         set = set_mesh_lod_update_budget_microseconds
     )]
     mesh_lod_update_budget_microseconds: PhantomVar<i64>,
+    /// How long one update of the colliders an item limits to a distance may
+    /// take, in microseconds. An update that runs out of it goes on at the
+    /// next block on the next one.
+    #[export]
+    #[var(
+        get = get_collision_update_budget_microseconds,
+        set = set_collision_update_budget_microseconds
+    )]
+    collision_update_budget_microseconds: PhantomVar<i64>,
+    /// Whether each MultiMesh fades in when its block loads and out when it
+    /// unloads. The material of its instances must fade them with the value
+    /// the instancer writes to `u_lod_fade`: an `instance uniform vec2` whose
+    /// X goes from 0 to 1 over the fade, and whose Y says whether the
+    /// instances appear (1) or vanish (0).
+    #[export]
+    #[var(get = get_fading_enabled, set = set_fading_enabled)]
+    fading_enabled: PhantomVar<bool>,
+    /// How long a fade takes, in seconds, between 0 and 5.
+    #[export]
+    #[var(get = get_fading_duration, set = set_fading_duration)]
+    fading_duration: PhantomVar<f32>,
     /// Density multiplier.
     #[export]
     density_multiplier: f32,
@@ -1906,20 +2023,19 @@ enum StreamedInstanceNode {
         item_index: usize,
         root: Gd<Node3D>,
     },
+    /// A collider node for one instance, of an item with collision shapes.
+    Body {
+        item_index: usize,
+        body: Gd<VoxelInstancerRigidBodyGD>,
+    },
 }
 
 impl StreamedInstanceNode {
     fn item_index(&self) -> usize {
         match self {
-            Self::MultiMesh { item_index, .. } | Self::Scene { item_index, .. } => *item_index,
-        }
-    }
-
-    /// The node itself, to take it out of the tree.
-    fn into_node(self) -> Gd<Node3D> {
-        match self {
-            Self::MultiMesh { instance, .. } => instance.upcast(),
-            Self::Scene { root, .. } => root,
+            Self::MultiMesh { item_index, .. }
+            | Self::Scene { item_index, .. }
+            | Self::Body { item_index, .. } => *item_index,
         }
     }
 }
@@ -1944,7 +2060,17 @@ impl INode3D for VoxelInstancerGD {
             density_multiplier: 1.0,
             mesh_lod_update_budget: 500,
             mesh_lod_update_budget_microseconds: PhantomVar::default(),
+            collision_update_budget: 500,
+            collision_cursor: 0,
+            colliders_on: HashSet::new(),
+            fading: Vec::new(),
+            fading_enabled_value: false,
+            fading_duration_value: 0.3,
             library: PhantomVar::default(),
+            up_mode: PhantomVar::default(),
+            collision_update_budget_microseconds: PhantomVar::default(),
+            fading_enabled: PhantomVar::default(),
+            fading_duration: PhantomVar::default(),
             warned_no_surface: false,
             mesh_revision_seen: -1,
             block_mesh_revisions: HashMap::new(),
@@ -1961,17 +2087,17 @@ impl INode3D for VoxelInstancerGD {
     }
 
     fn ready(&mut self) {
-        godot_print!("VoxelInstancerGD ready");
         self.base_mut().set_process(true);
     }
 
-    fn process(&mut self, _delta: f64) {
+    fn process(&mut self, delta: f64) {
         // Editor hint: no streaming work unless the scene is running (the
         // parent terrain is likewise gated by `run_stream_in_editor`).
         if godot::classes::Engine::singleton().is_editor_hint() {
             return;
         }
         let _ = self.sync_stream();
+        self.advance_fading(delta);
     }
 }
 
@@ -2033,6 +2159,104 @@ impl VoxelInstancerGD {
     #[func]
     fn set_mesh_lod_update_budget_microseconds(&mut self, micros: i64) {
         self.mesh_lod_update_budget = micros.max(0);
+    }
+
+    /// Where "up" is on the terrain: `UP_MODE_POSITIVE_Y` or `UP_MODE_SPHERE`.
+    #[func]
+    fn get_up_mode(&self) -> i64 {
+        match self.config.up_mode {
+            UpMode::PositiveY => Self::UP_MODE_POSITIVE_Y,
+            UpMode::Sphere => Self::UP_MODE_SPHERE,
+        }
+    }
+
+    /// Decide where "up" is on the terrain: `UP_MODE_POSITIVE_Y` upright
+    /// towards +Y, as on a plane, or `UP_MODE_SPHERE` upright away from the
+    /// origin, as on a planet. The instances that do not snap to the normal
+    /// of their surface turn accordingly, at the next update; the others, and
+    /// the ones removed on purpose, stay as they are. Another value is
+    /// refused.
+    #[func]
+    fn set_up_mode(&mut self, mode: i64) {
+        let up_mode = match mode {
+            Self::UP_MODE_POSITIVE_Y => UpMode::PositiveY,
+            Self::UP_MODE_SPHERE => UpMode::Sphere,
+            _ => {
+                godot_error!("VoxelInstancer.set_up_mode: the mode must be UP_MODE_POSITIVE_Y or UP_MODE_SPHERE");
+                return;
+            }
+        };
+        if self.config.up_mode == up_mode {
+            return;
+        }
+        self.config.up_mode = up_mode;
+        let block_size = self.parent_block_size();
+        for (position, lod) in self.instance_blocks.keys().collect::<Vec<_>>() {
+            self.scatter_block_again(position, lod, block_size);
+        }
+    }
+
+    /// How long one update of the colliders an item limits to a distance may
+    /// take, in microseconds.
+    #[func]
+    fn get_collision_update_budget_microseconds(&self) -> i64 {
+        self.collision_update_budget
+    }
+
+    #[func]
+    fn set_collision_update_budget_microseconds(&mut self, micros: i64) {
+        self.collision_update_budget = micros.max(0);
+    }
+
+    /// Whether each MultiMesh fades in when its block loads and out when it
+    /// unloads.
+    #[func]
+    fn get_fading_enabled(&self) -> bool {
+        self.fading_enabled_value
+    }
+
+    #[func]
+    fn set_fading_enabled(&mut self, enabled: bool) {
+        self.fading_enabled_value = enabled;
+    }
+
+    /// How long a fade takes, in seconds.
+    #[func]
+    fn get_fading_duration(&self) -> f32 {
+        self.fading_duration_value
+    }
+
+    /// Decide how long a fade takes, in seconds, between 0 and 5. A fade can
+    /// still not be shorter than one ten-thousandth of a second.
+    #[func]
+    fn set_fading_duration(&mut self, duration: f32) {
+        if !duration.is_finite() {
+            godot_error!("VoxelInstancer.set_fading_duration: the duration must be a finite number of seconds");
+            return;
+        }
+        self.fading_duration_value = duration.clamp(0.0, 5.0);
+    }
+
+    /// The instancer calls this at the end of the frame in which the body of
+    /// an instance left its tree: the instance went with it.
+    #[func]
+    fn _body_released(
+        &mut self,
+        block: godot::builtin::Vector3i,
+        lod: i64,
+        item_index: i64,
+        position: Vector3,
+    ) {
+        let block = Vector3i::new(block.x, block.y, block.z);
+        let (Ok(lod), Ok(item_index)) = (u8::try_from(lod), usize::try_from(item_index)) else {
+            return;
+        };
+        self.release_instance(
+            block,
+            lod,
+            item_index,
+            Vector3f::new(position.x, position.y, position.z),
+        );
     }
 
     /// Add a scatter item (returns its index). Not while the node has a
@@ -2304,6 +2528,7 @@ impl VoxelInstancerGD {
             }
         }
         self.update_mesh_lods();
+        self.update_collision_distances();
         self.redraw_debug();
         self.resident_count()
     }
@@ -2435,7 +2660,25 @@ impl VoxelInstancerGD {
                     .collect()
             })
             .unwrap_or_default();
-        dict.set("bodies", &VarArray::new());
+        // The collider nodes of the item in the block.
+        let bodies: VarArray = self
+            .streamed_nodes
+            .get(&key)
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter(|node| node.item_index() == item_index)
+                    .filter_map(|node| match node {
+                        // One freed by the user has left already.
+                        StreamedInstanceNode::Body { body, .. } => {
+                            body.is_instance_valid().then(|| body.to_variant())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        dict.set("bodies", &bodies);
         dict.set("scenes", &scenes);
         dict
     }
@@ -2546,13 +2789,13 @@ impl VoxelInstancerGD {
         for (position, lod) in changed {
             let key = (position.x, position.y, position.z, lod);
             if let Some(nodes) = self.streamed_nodes.remove(&key) {
-                self.free_streamed_nodes(nodes);
+                self.free_streamed_nodes(nodes, false);
             }
             let Some(block) = self.instance_blocks.get(position, lod) else {
                 continue;
             };
             let by_item = bucket_instances_by_item(&block.instances, self.items.len());
-            let nodes = self.upload_block_instances(position, lod, &by_item);
+            let nodes = self.upload_block_instances(position, lod, &by_item, false);
             self.streamed_nodes.insert(key, nodes);
         }
         for item_index in 0..self.items.len() {
@@ -2690,13 +2933,8 @@ impl VoxelInstancerGD {
     /// the item accepts. `None` when the terrain holds no distances to tell.
     fn still_grounded(&self, instance: &BlockInstanceData) -> Option<bool> {
         let ground = self.item_ground.get(instance.item_index as usize)?;
-        let [x, y, z, w] = instance.rotation;
         // Where the instance's up axis points.
-        let up = Vector3f::new(
-            2.0 * (x * y + w * z),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - w * x),
-        );
+        let up = instance.up_axis();
         let position = Vector3f::new(
             instance.position.x + up.x * ground.offset,
             instance.position.y + up.y * ground.offset,
@@ -2852,7 +3090,7 @@ impl VoxelInstancerGD {
             .drain()
             .flat_map(|(_, nodes)| nodes)
             .collect();
-        self.free_streamed_nodes(leftover);
+        self.free_streamed_nodes(leftover, true);
         // A fresh start: the next update takes the wanted blocks and loads
         // everything as if new.
         self.wanted_revision = -1;
@@ -2947,7 +3185,7 @@ impl VoxelInstancerGD {
     fn load_instance_block(&mut self, position: Vector3i, lod_index: u8, block_size: i32) {
         let instances = self.scatter_block(position, block_size);
         let by_item = bucket_instances_by_item(&instances, self.items.len());
-        let nodes = self.upload_block_instances(position, lod_index, &by_item);
+        let nodes = self.upload_block_instances(position, lod_index, &by_item, true);
         self.streamed_nodes
             .insert((position.x, position.y, position.z, lod_index), nodes);
         self.block_mesh_revisions.insert(
@@ -3031,13 +3269,13 @@ impl VoxelInstancerGD {
             return;
         }
         if let Some(nodes) = self.streamed_nodes.remove(&key) {
-            self.free_streamed_nodes(nodes);
+            self.free_streamed_nodes(nodes, false);
         }
         for (item_index, removed) in removed.iter().enumerate() {
             self.announce_removals(item_index, removed);
         }
         let by_item = bucket_instances_by_item(&instances, self.items.len());
-        let nodes = self.upload_block_instances(position, lod_index, &by_item);
+        let nodes = self.upload_block_instances(position, lod_index, &by_item, false);
         self.streamed_nodes.insert(key, nodes);
         self.instance_blocks
             .upsert(voxel_core::instancing::InstanceBlock::new(
@@ -3050,8 +3288,9 @@ impl VoxelInstancerGD {
     fn unload_instance_block(&mut self, position: Vector3i, lod_index: u8) {
         self.instance_blocks.remove(position, lod_index);
         let key = (position.x, position.y, position.z, lod_index);
+        self.colliders_on.retain(|(block, _)| *block != key);
         if let Some(nodes) = self.streamed_nodes.remove(&key) {
-            self.free_streamed_nodes(nodes);
+            self.free_streamed_nodes(nodes, true);
         }
         self.removed_instances.remove(&key);
         self.block_mesh_revisions.remove(&key);
@@ -3350,9 +3589,29 @@ impl VoxelInstancerGD {
 
     /// Take `nodes` out of the tree and free them. Removing them first keeps
     /// two generations of the same block from being siblings for a frame.
-    fn free_streamed_nodes(&mut self, nodes: Vec<StreamedInstanceNode>) {
+    /// Take `nodes` out of the tree and free them. With `fading` and a
+    /// MultiMesh that shows, the node stays until it faded out instead. A
+    /// collider is untied from the instancer first, so its going does not
+    /// take its instance along.
+    fn free_streamed_nodes(&mut self, nodes: Vec<StreamedInstanceNode>, fading: bool) {
         for node in nodes {
-            let mut old = node.into_node();
+            let mut old = match node {
+                StreamedInstanceNode::MultiMesh { instance, .. } => {
+                    if fading && self.fading_enabled_value && instance.is_visible_in_tree() {
+                        self.fade_out(instance);
+                        continue;
+                    }
+                    instance.upcast()
+                }
+                StreamedInstanceNode::Scene { root, .. } => root,
+                // One freed by the user is gone already: nothing is left to
+                // untie, and the instance went with it.
+                StreamedInstanceNode::Body { body, .. } if !body.is_instance_valid() => continue,
+                StreamedInstanceNode::Body { mut body, .. } => {
+                    body.bind_mut().detach();
+                    body.upcast()
+                }
+            };
             self.base_mut().remove_child(&old);
             old.queue_free();
         }
@@ -3363,7 +3622,9 @@ impl VoxelInstancerGD {
         position: Vector3i,
         lod_index: u8,
         by_item: &[Vec<BlockInstanceData>],
+        loading: bool,
     ) -> Vec<StreamedInstanceNode> {
+        let key = (position.x, position.y, position.z, lod_index);
         let mut nodes = Vec::new();
         // Where the viewers stand, for the items with levels of detail. Read
         // once, and only when there are any.
@@ -3418,6 +3679,28 @@ impl VoxelInstancerGD {
             self.apply_look(item_index, &mut node);
             if let Some(ItemLook::MultiMesh(look)) = self.item_looks.get(item_index) {
                 show_level(look, level, &mut node);
+                // The colliders an item has at every distance, or that it
+                // keeps on near a viewer: a block scattered again keeps them.
+                let colliders = match look.collision.range() {
+                    ColliderRange::Always => true,
+                    ColliderRange::Within(_) => self.colliders_on.contains(&(key, item_index)),
+                    ColliderRange::Never => false,
+                };
+                if colliders {
+                    for (ordinal, instance) in instances.iter().enumerate() {
+                        if let Some(body) =
+                            self.make_body(item_index, instance, position, lod_index, ordinal)
+                        {
+                            self.base_mut().add_child(&body);
+                            nodes.push(StreamedInstanceNode::Body { item_index, body });
+                        }
+                    }
+                }
+                // A block that loads fades in. One that was scattered again
+                // is as visible as it was.
+                if loading && self.fading_enabled_value {
+                    self.fade_in(node.clone());
+                }
             }
             self.base_mut().add_child(&node);
             nodes.push(StreamedInstanceNode::MultiMesh {
@@ -3428,6 +3711,266 @@ impl VoxelInstancerGD {
         }
         nodes
     }
+
+    /// A collider node for `instance` of the item `item_index`, where the
+    /// instance stands: a rigid body held still, with a `CollisionShape3D`
+    /// per shape of the item on the layers and in the groups it says. `None`
+    /// when the item has no shape.
+    fn make_body(
+        &self,
+        item_index: usize,
+        instance: &BlockInstanceData,
+        position: Vector3i,
+        lod_index: u8,
+        ordinal: usize,
+    ) -> Option<Gd<VoxelInstancerRigidBodyGD>> {
+        let ItemLook::MultiMesh(look) = self.item_looks.get(item_index)? else {
+            return None;
+        };
+        if look.collision.shapes.is_empty() {
+            return None;
+        }
+        let mut body = VoxelInstancerRigidBodyGD::new_alloc();
+        body.set_collision_layer(look.collision.layer);
+        body.set_collision_mask(look.collision.mask);
+        for (shape, local) in look.collision.shapes.iter() {
+            let mut node = CollisionShape3D::new_alloc();
+            node.set_shape(shape);
+            node.set_transform(*local);
+            body.add_child(&node);
+        }
+        for group in look.collision.groups.iter() {
+            body.add_to_group(group);
+        }
+        body.set_transform(instance_transform(instance));
+        body.set_name(&format!(
+            "body_lod{lod_index}_{}_{}_{}_{item_index}_{ordinal}",
+            position.x, position.y, position.z
+        ));
+        body.bind_mut().attach(Attachment {
+            instancer: self.to_gd(),
+            block: position,
+            lod: lod_index,
+            item_index,
+            position: instance.position,
+            item_id: i64::from(self.item_ids.get(item_index).copied().unwrap_or(-1)),
+        });
+        Some(body)
+    }
+
+    /// Give the instances of an item in a block their colliders.
+    fn give_block_colliders(&mut self, key: BlockKey, item_index: usize) {
+        let position = Vector3i::new(key.0, key.1, key.2);
+        let instances: Vec<BlockInstanceData> = self
+            .instance_blocks
+            .get(position, key.3)
+            .map(|block| {
+                block
+                    .instances
+                    .iter()
+                    .filter(|instance| instance.item_index as usize == item_index)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (ordinal, instance) in instances.iter().enumerate() {
+            if let Some(body) = self.make_body(item_index, instance, position, key.3, ordinal) {
+                self.base_mut().add_child(&body);
+                if let Some(nodes) = self.streamed_nodes.get_mut(&key) {
+                    nodes.push(StreamedInstanceNode::Body { item_index, body });
+                }
+            }
+        }
+    }
+
+    /// Take the colliders of an item in a block away.
+    fn take_block_colliders(&mut self, key: BlockKey, item_index: usize) {
+        let Some(nodes) = self.streamed_nodes.get_mut(&key) else {
+            return;
+        };
+        let bodies: Vec<StreamedInstanceNode> = nodes
+            .extract_if(.., |node| {
+                matches!(node, StreamedInstanceNode::Body { item_index: of, .. } if *of == item_index)
+            })
+            .collect();
+        self.free_streamed_nodes(bodies, false);
+    }
+
+    /// Give the blocks near a viewer the colliders their items limit to a
+    /// distance, and take them from the others, a few blocks at a time so
+    /// one update stays within its budget. The distance is from the box of a
+    /// block, and a block keeps its colliders a little further than it got
+    /// them.
+    fn update_collision_distances(&mut self) {
+        let limited: Vec<(usize, f32)> = self
+            .item_looks
+            .iter()
+            .enumerate()
+            .filter_map(|(item_index, look)| match look {
+                ItemLook::MultiMesh(look) => match look.collision.range() {
+                    ColliderRange::Within(distance) => Some((item_index, distance)),
+                    _ => None,
+                },
+                ItemLook::Scene(_) => None,
+            })
+            .collect();
+        if limited.is_empty() {
+            self.collision_cursor = 0;
+            return;
+        }
+        let unit = self.parent_block_size().max(1) as f32;
+        let (viewers, _) = self.parent_viewers();
+        let budget = self.collision_update_budget.max(0);
+        let started = std::time::Instant::now();
+        let mut keys: Vec<BlockKey> = self
+            .instance_blocks
+            .keys()
+            .map(|(position, lod)| (position.x, position.y, position.z, lod))
+            .collect();
+        keys.sort_unstable();
+        if keys.is_empty() {
+            self.collision_cursor = 0;
+            return;
+        }
+        let start = self.collision_cursor.min(keys.len() - 1);
+        let mut index = start;
+        loop {
+            let key = keys[index];
+            let size = unit * (1u32 << key.3) as f32;
+            let origin = Vector3f::new(
+                key.0 as f32 * size,
+                key.1 as f32 * size,
+                key.2 as f32 * size,
+            );
+            let distance_squared = viewers
+                .iter()
+                .map(|viewer| distance_squared_to_block(origin, size, *viewer))
+                .fold(f32::INFINITY, f32::min);
+            for (item_index, distance) in &limited {
+                let active = self.colliders_on.contains(&(key, *item_index));
+                let wanted = colliders_wanted(distance_squared, *distance, active);
+                if wanted == active {
+                    continue;
+                }
+                if wanted {
+                    self.give_block_colliders(key, *item_index);
+                    self.colliders_on.insert((key, *item_index));
+                } else {
+                    self.take_block_colliders(key, *item_index);
+                    self.colliders_on.remove(&(key, *item_index));
+                }
+            }
+            index = (index + 1) % keys.len();
+            if index == start || started.elapsed().as_micros() > budget as u128 {
+                break;
+            }
+        }
+        self.collision_cursor = index;
+    }
+
+    /// The body of an instance left the tree: the instance goes with it, and
+    /// what its item asks of a removed instance happens to it. The instance
+    /// does not come back while the block stays loaded.
+    fn release_instance(
+        &mut self,
+        block: Vector3i,
+        lod: u8,
+        item_index: usize,
+        position: Vector3f,
+    ) {
+        let key = (block.x, block.y, block.z, lod);
+        let Some(mut instances) = self.instance_blocks.remove(block, lod) else {
+            return;
+        };
+        let Some(index) = instances.instances.iter().position(|instance| {
+            instance.item_index as usize == item_index && instance.position == position
+        }) else {
+            // The instance is gone already, or moved: nothing to release.
+            self.instance_blocks.upsert(instances);
+            return;
+        };
+        let removed = instances.instances.remove(index);
+        self.removed_instances
+            .entry(key)
+            .or_default()
+            .insert(instance_key(&removed));
+        self.instance_blocks.upsert(instances);
+        if let Some(nodes) = self.streamed_nodes.remove(&key) {
+            self.free_streamed_nodes(nodes, false);
+        }
+        self.announce_removals(item_index, std::slice::from_ref(&removed));
+        let Some(held) = self.instance_blocks.get(block, lod) else {
+            return;
+        };
+        let by_item = bucket_instances_by_item(&held.instances, self.items.len());
+        let nodes = self.upload_block_instances(block, lod, &by_item, false);
+        self.streamed_nodes.insert(key, nodes);
+        self.debug_draw_stale = true;
+    }
+
+    /// A block loaded: its MultiMesh fades in, over the duration.
+    fn fade_in(&mut self, mut node: Gd<MultiMeshInstance3D>) {
+        crate::instancer_body::set_lod_fade(&mut node, 0.0, true);
+        self.fading.push(FadingNode {
+            node,
+            progress: 0.0,
+            appearing: true,
+        });
+    }
+
+    /// A block unloaded: its MultiMesh fades out where it stands, and leaves
+    /// the tree when it has. One still fading in fades out from how far it
+    /// had come, so what is on screen does not jump.
+    fn fade_out(&mut self, mut node: Gd<MultiMeshInstance3D>) {
+        let progress = self
+            .fading
+            .iter()
+            .position(|fading| fading.appearing && fading.node == node)
+            .map(|index| 1.0 - self.fading.remove(index).progress)
+            .unwrap_or(0.0);
+        crate::instancer_body::set_lod_fade(&mut node, progress, false);
+        self.fading.push(FadingNode {
+            node,
+            progress,
+            appearing: false,
+        });
+    }
+
+    /// Bring the fading MultiMeshes one frame further. One fading in is done
+    /// when it shows in full; one fading out leaves the tree then.
+    fn advance_fading(&mut self, delta: f64) {
+        if self.fading.is_empty() {
+            return;
+        }
+        let step = (delta / f64::from(self.fading_duration_value.max(0.0001))) as f32;
+        let mut done = Vec::new();
+        for (index, fading) in self.fading.iter_mut().enumerate() {
+            fading.progress = (fading.progress + step).min(1.0);
+            crate::instancer_body::set_lod_fade(
+                &mut fading.node,
+                fading.progress,
+                fading.appearing,
+            );
+            if fading.progress >= 1.0 {
+                done.push(index);
+            }
+        }
+        for index in done.into_iter().rev() {
+            let mut fading = self.fading.remove(index);
+            if !fading.appearing {
+                self.base_mut().remove_child(&fading.node);
+                fading.node.queue_free();
+            }
+        }
+    }
+}
+
+/// A MultiMesh fading in or out. `u_lod_fade` on it goes from 0 to 1 over
+/// the fade; the node appears with its block or vanishes with it.
+struct FadingNode {
+    node: Gd<MultiMeshInstance3D>,
+    progress: f32,
+    appearing: bool,
 }
 
 /// The level of detail a block at `center` shows, coming from `level`: the

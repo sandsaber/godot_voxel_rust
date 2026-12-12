@@ -11,7 +11,8 @@ reloadable = true
 # first with `cargo build -p voxel-gdext` (debug) or `--release`, then either
 # copy it next to this file or point the paths at target/.
 #
-# Godot 4.7 uses plain "<os>.<arch>" keys (no .debug/.release suffix).
+# Each key is a list of Godot's feature tags (`linux`, `x86_64`, `android`...),
+# which must all match for the line to be the one used.
 # Linux x86_64:
 linux.x86_64 = "res://rust/target/debug/libvoxel_gdext.so"
 # macOS (universal arm64+x86_64 if you lipo them; here arm64):

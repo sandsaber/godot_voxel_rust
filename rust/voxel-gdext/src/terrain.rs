@@ -1218,7 +1218,6 @@ impl INode3D for VoxelTerrain {
 
     fn ready(&mut self) {
         if self.core.is_some() {
-            godot_print!("VoxelTerrain ready — reusing retained terrain core");
             return;
         }
         self.surface_materials = resolve_surface_materials(self.mesher_resource.as_ref());
@@ -1268,10 +1267,6 @@ impl INode3D for VoxelTerrain {
         core.max_view_distance_voxels = self.max_view_distance_value;
         self.mesh_block_size_value = core.data().block_size() as i32;
         self.core = Some(core);
-        godot_print!(
-            "VoxelTerrain ready — terrain core initialised (lod_count={})",
-            self.lod_count
-        );
     }
 
     fn process(&mut self, _delta: f64) {
@@ -1348,18 +1343,10 @@ impl INode3D for VoxelTerrain {
                                 let p = loc.position_in_blocks;
                                 self.signals().mesh_block_exited().emit(godot::builtin::Vector3i::new(p.x, p.y, p.z));
                             }
-                            voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::RenderTopologyChanged(batch) => {
-                                // C2: log the topology change so it is never
-                                // consumed silently. The reducer advances the
-                                // stored topology revision and refreshes
-                                // transition masks separately.
-                                godot_print!(
-                                    "VoxelTerrain topology changed: revision={} groups={} transition_masks={}",
-                                    batch.revision,
-                                    batch.groups.len(),
-                                    batch.transition_masks.len()
-                                );
-                            }
+                            // The reducer advanced the stored topology revision and
+                            // refreshed the transition masks. Nothing here shows a
+                            // change of topology, so there is nothing to apply.
+                            voxel_core::terrain::voxel_terrain_core::VoxelTerrainEvent::RenderTopologyChanged(_) => {}
                             _ => {}
                         }
                     }
@@ -3694,6 +3681,38 @@ pub(crate) fn infinite_bounds() -> Box3i {
     )
 }
 
+/// Whether `resource` is one of the generators a terrain resolves.
+pub(crate) fn is_generator_resource(resource: &Gd<Resource>) -> bool {
+    use crate::generators::{
+        VoxelGeneratorFlat, VoxelGeneratorHeightmap, VoxelGeneratorImage, VoxelGeneratorNoise,
+        VoxelGeneratorNoise2D, VoxelGeneratorWaves,
+    };
+    resource.clone().try_cast::<VoxelGeneratorWaves>().is_ok()
+        || resource.clone().try_cast::<VoxelGeneratorFlat>().is_ok()
+        || resource.clone().try_cast::<VoxelGeneratorNoise>().is_ok()
+        || resource
+            .clone()
+            .try_cast::<VoxelGeneratorHeightmap>()
+            .is_ok()
+        || resource.clone().try_cast::<VoxelGeneratorImage>().is_ok()
+        || resource
+            .clone()
+            .try_cast::<crate::voxel_buffer::VoxelGeneratorGraphGD>()
+            .is_ok()
+        || resource.clone().try_cast::<VoxelGeneratorNoise2D>().is_ok()
+        || {
+            #[cfg(feature = "script-callbacks")]
+            if resource
+                .clone()
+                .try_cast::<crate::script_callbacks::VoxelGeneratorScript>()
+                .is_ok()
+            {
+                return true;
+            }
+            false
+        }
+}
+
 /// Resolve a Godot generator resource into a voxel-core generator shared
 /// handle. Shared between `VoxelTerrain` and `VoxelLodTerrain`. If no resource
 /// is set, defaults to Waves(60, 128). An assigned but unrecognised type logs
@@ -4656,10 +4675,6 @@ impl INode3D for VoxelViewer {
             requires_data_block_notifications: false,
         }
     }
-
-    fn ready(&mut self) {
-        godot_print!("VoxelViewer ready — view_distance={}", self.view_distance);
-    }
 }
 
 #[godot_api]
@@ -4751,39 +4766,47 @@ impl VoxelViewer {
 }
 
 // ---------------------------------------------------------------------------
-// VoxelTerrainReplicatorGD — R3 transport-agnostic replication bridge
+// VoxelTerrainReplicatorGD — the edits of a terrain, to the other players
 // ---------------------------------------------------------------------------
 
-/// A `Node` bridging the voxel-core replication protocol (see
-/// `doc/source/multiplayer.md`) to any Godot transport. It owns **no
-/// sockets**: scripts move byte frames between peers using whatever they
-/// prefer (MultiplayerAPI RPCs, ENet, WebSocket, UDP…).
+/// A `Node` under a `VoxelTerrain` that carries the edits of that terrain to
+/// the terrains of the other players of a game. It owns no connection: the
+/// frames are bytes, and a script moves them with whatever the game uses.
+/// The server is the only one that writes; a client never sends a voxel.
+/// See `doc/source/multiplayer.md`.
 ///
-/// Server role (child of the authoritative `VoxelTerrain`):
+/// Server role, under the terrain every player edits:
 /// ```gdscript
-/// var replicator := VoxelTerrainReplicator.new()
-/// replicator.role = replicator.ROLE_SERVER
-/// terrain.add_child(replicator)
-/// replicator.set_peer_area(peer_id, center, radius_blocks)
-/// # every frame / tick:
-/// for frame in replicator.poll_outbound(peer_id):
-///     rpc_id(peer_id, receive_frame.bind(frame))
+/// extends VoxelTerrainReplicator
+///
+/// func _process(_delta: float) -> void:
+///     for peer_id in multiplayer.get_peers():
+///         set_peer_area(peer_id, players[peer_id].global_position, 8)
+///         for frame in poll_outbound(peer_id):
+///             receive_frame.rpc_id(peer_id, frame)
 /// ```
 ///
-/// Client role (child of the local `VoxelTerrain`):
+/// Client role, under the terrain of the local player, at the same path:
 /// ```gdscript
-/// func receive_frame(frame: PackedByteArray) -> void:
-///     replicator.receive_frame(frame)
+/// extends VoxelTerrainReplicator
+///
+/// func _ready() -> void:
+///     role = ROLE_CLIENT
 /// ```
 #[derive(GodotClass)]
 #[class(base = Node, tool, rename = VoxelTerrainReplicator)]
 pub struct VoxelTerrainReplicatorGD {
     base: Base<Node>,
-    /// 0 = server, 1 = client.
+    /// [`Self::ROLE_SERVER`] or [`Self::ROLE_CLIENT`].
     #[export]
+    #[var(get = get_role, set = set_role)]
     role: u32,
     server: voxel_core::terrain::replication::ReplicationServer,
     client: voxel_core::terrain::replication::ReplicationClient,
+    /// The viewer the server keeps on its terrain for each peer. It makes the
+    /// terrain load the blocks of the peer's area, edited or not, so a server
+    /// without a player of its own has them to send. It asks for no mesh.
+    peer_viewers: Vec<(u32, Gd<VoxelViewer>)>,
 }
 
 #[godot_api]
@@ -4794,65 +4817,120 @@ impl INode for VoxelTerrainReplicatorGD {
             role: Self::ROLE_SERVER as u32,
             server: voxel_core::terrain::replication::ReplicationServer::new(8),
             client: voxel_core::terrain::replication::ReplicationClient::new(),
+            peer_viewers: Vec::new(),
+        }
+    }
+
+    /// A client writes the snapshots that came for blocks its terrain did not
+    /// hold yet, once it holds them.
+    fn process(&mut self, _delta: f64) {
+        self.catch_up();
+    }
+
+    /// The viewers a server made for its peers go with it.
+    fn exit_tree(&mut self) {
+        for (_, mut viewer) in self.peer_viewers.drain(..) {
+            if viewer.is_instance_valid() {
+                viewer.queue_free();
+            }
         }
     }
 }
 
 #[godot_api]
 impl VoxelTerrainReplicatorGD {
-    /// Server role: produce snapshots for the authoritative parent terrain.
+    /// The terrain under this node is the one every player edits.
     #[constant]
     const ROLE_SERVER: i64 = 0;
-    /// Client role: apply received snapshots to the local parent terrain.
+    /// The terrain under this node shows one player what the server edits.
     #[constant]
     const ROLE_CLIENT: i64 = 1;
 
-    /// Server: set (or move) a peer's interest box. `center` is in world
-    /// voxels; `radius_blocks` is half the box extent in data blocks.
     #[func]
-    fn set_peer_area(&mut self, peer_id: i64, center: Vector3, radius_blocks: i32) {
-        let Ok(peer) = u32::try_from(peer_id.max(0)) else {
-            godot_error!("VoxelTerrainReplicator.set_peer_area: peer id must fit u32");
-            return;
-        };
-        let Some(terrain) = self.parent_terrain() else {
-            godot_error!("VoxelTerrainReplicator.set_peer_area: parent must be a VoxelTerrain");
-            return;
-        };
-        let bound = terrain.bind();
-        let block_size = bound.get_data_block_size().max(1);
-        drop(bound);
-        let center_blocks = Vector3i::new(
-            (center.x as i32).div_euclid(block_size),
-            (center.y as i32).div_euclid(block_size),
-            (center.z as i32).div_euclid(block_size),
-        );
-        let radius = radius_blocks.clamp(0, 1 << 20);
-        let area = voxel_core::math::Box3i::new(
-            center_blocks - Vector3i::splat(radius),
-            Vector3i::splat(2 * radius + 1),
-        );
-        if let Err(error) = self.server.set_peer_area(peer, area) {
-            godot_error!("VoxelTerrainReplicator.set_peer_area: rejected ({error:?})");
-        }
+    fn get_role(&self) -> u32 {
+        self.role
     }
 
-    /// Server: forget a peer (on disconnect).
+    /// `ROLE_SERVER` or `ROLE_CLIENT`. Anything else is refused.
+    #[func]
+    fn set_role(&mut self, role: u32) {
+        if role != Self::ROLE_SERVER as u32 && role != Self::ROLE_CLIENT as u32 {
+            godot_error!(
+                "VoxelTerrainReplicator.set_role: {role} is neither ROLE_SERVER nor ROLE_CLIENT"
+            );
+            return;
+        }
+        self.role = role;
+    }
+
+    /// Server. Where a peer watches: `center` in world space, and the radius
+    /// of its area in data blocks. The server loads the blocks of the area,
+    /// and sends the peer each edited block in it, at each revision. A peer
+    /// that leaves an area is not sent its edits, and is sent them again when
+    /// it comes back. The area is as wide as the terrain loads around a
+    /// viewer there, so it stops at `max_view_distance`.
+    #[func]
+    fn set_peer_area(&mut self, peer_id: i64, center: Vector3, radius_blocks: i32) {
+        if !self.is_server("set_peer_area") {
+            return;
+        }
+        let Ok(peer) = u32::try_from(peer_id) else {
+            godot_error!(
+                "VoxelTerrainReplicator.set_peer_area: the id of a peer is a whole number between 0 and 4294967295, not {peer_id}"
+            );
+            return;
+        };
+        let Some(mut terrain) = self.parent_terrain() else {
+            godot_error!("VoxelTerrainReplicator.set_peer_area: the parent must be a VoxelTerrain");
+            return;
+        };
+        // The area is found from the terrain's transform in the world, which a
+        // node has only in the tree.
+        if !terrain.is_inside_tree() {
+            godot_error!(
+                "VoxelTerrainReplicator.set_peer_area: the terrain must be in the scene tree"
+            );
+            return;
+        }
+        let Some((area, view_distance)) = peer_area(&terrain, center, radius_blocks) else {
+            godot_error!("VoxelTerrainReplicator.set_peer_area: the terrain transform and the center must be finite, and the center within the coordinate range");
+            return;
+        };
+        if let Err(error) = self.server.set_peer_area(peer, area) {
+            godot_error!("VoxelTerrainReplicator.set_peer_area: the area was rejected ({error:?})");
+            return;
+        }
+        self.place_peer_viewer(peer, &mut terrain, center, view_distance);
+    }
+
+    /// Server. Forget a peer, when it leaves the game.
     #[func]
     fn remove_peer(&mut self, peer_id: i64) {
-        let Ok(peer) = u32::try_from(peer_id.max(0)) else {
+        if !self.is_server("remove_peer") {
+            return;
+        }
+        let Ok(peer) = u32::try_from(peer_id) else {
             return;
         };
         self.server.remove_peer(peer);
+        if let Some(index) = self.peer_viewers.iter().position(|(id, _)| *id == peer) {
+            let (_, mut viewer) = self.peer_viewers.remove(index);
+            if viewer.is_instance_valid() {
+                viewer.queue_free();
+            }
+        }
     }
 
-    /// Server: poll the parent terrain and return outbound frames for the
-    /// given peer as an array of byte arrays. Call periodically (e.g. every
-    /// `_process`); only newly-changed edited blocks are produced.
+    /// Server. The frames for one peer, to send it. Call every frame or every
+    /// network tick, for each peer in turn: at most 128 frames each time, the
+    /// rest at the next call.
     #[func]
     fn poll_outbound(&mut self, peer_id: i64) -> Array<PackedByteArray> {
         let mut out = Array::new();
-        let Ok(peer) = u32::try_from(peer_id.max(0)) else {
+        if !self.is_server("poll_outbound") {
+            return out;
+        }
+        let Ok(peer) = u32::try_from(peer_id) else {
             return out;
         };
         let Some(terrain) = self.parent_terrain() else {
@@ -4862,45 +4940,172 @@ impl VoxelTerrainReplicatorGD {
         let Some(core) = bound.core() else {
             return out;
         };
-        // Per-peer computation: the all-peers poll marks every peer's
-        // frames sent on the first call, starving everyone else.
         for snapshot in self.server.poll_outbound_for_peer(core, peer) {
             let mut frame = Vec::new();
             snapshot.encode(&mut frame);
-            let packed = PackedByteArray::from(frame.as_slice());
-            out.push(&packed);
+            out.push(&PackedByteArray::from(frame.as_slice()));
         }
         out
     }
 
-    /// Client: drop the revision table. MUST be called on rejoin or server
-    /// restart — server revisions are per-process (see multiplayer.md), so
-    /// stale table entries would silently drop every snapshot of the new
-    /// session.
-    #[func]
-    fn reset_client(&mut self) {
-        self.client.reset();
-    }
-
-    /// Client: apply one received frame to the local parent terrain.
-    /// Returns `true` when the snapshot was installed (newer revision).
+    /// Client. One frame the server sent. `true` when the snapshot was taken:
+    /// written into the block, or kept for when the terrain loads it. A frame
+    /// the client has the like of already, an older one, or one that is not a
+    /// snapshot, changes nothing and gives `false`.
     #[func]
     fn receive_frame(&mut self, frame: PackedByteArray) -> bool {
+        if !self.is_client("receive_frame") {
+            return false;
+        }
         let Some(mut terrain) = self.parent_terrain() else {
-            godot_error!("VoxelTerrainReplicator.receive_frame: parent must be a VoxelTerrain");
+            godot_error!("VoxelTerrainReplicator.receive_frame: the parent must be a VoxelTerrain");
             return false;
         };
         let mut bound = terrain.bind_mut();
         let Some(core) = bound.core_mut() else {
+            godot_error!("VoxelTerrainReplicator.receive_frame: the terrain is not ready");
             return false;
         };
         self.client.apply_frame(core, frame.as_slice())
+    }
+
+    /// Client. Forget every snapshot. For a client that joins again, or whose
+    /// server started again: the revisions of that server begin anew, and
+    /// nothing kept from before describes its world.
+    #[func]
+    fn reset_client(&mut self) {
+        if !self.is_client("reset_client") {
+            return;
+        }
+        self.client.reset();
+    }
+
+    fn is_server(&self, method: &str) -> bool {
+        if u64::from(self.role) == Self::ROLE_SERVER as u64 {
+            true
+        } else {
+            godot_error!("VoxelTerrainReplicator.{method}: only a server does that, and this one has role {}", self.role);
+            false
+        }
+    }
+
+    fn is_client(&self, method: &str) -> bool {
+        if u64::from(self.role) == Self::ROLE_CLIENT as u64 {
+            true
+        } else {
+            godot_error!("VoxelTerrainReplicator.{method}: only a client does that, and this one has role {}", self.role);
+            false
+        }
+    }
+
+    fn catch_up(&mut self) {
+        if u64::from(self.role) != Self::ROLE_CLIENT as u64
+            || !self.client.has_unwritten_snapshots()
+        {
+            return;
+        }
+        let Some(mut terrain) = self.parent_terrain() else {
+            return;
+        };
+        let mut bound = terrain.bind_mut();
+        let Some(core) = bound.core_mut() else {
+            return;
+        };
+        self.client.catch_up(core);
+    }
+
+    /// Keeps a viewer of the terrain for `peer`, at `center`, asking for no
+    /// mesh: the terrain then loads the blocks of the peer's area.
+    fn place_peer_viewer(
+        &mut self,
+        peer: u32,
+        terrain: &mut Gd<VoxelTerrain>,
+        center: Vector3,
+        view_distance: i32,
+    ) {
+        let existing = self.peer_viewers.iter().position(|(id, _)| *id == peer);
+        let viewer = match existing {
+            // A game may free what it finds under its terrain.
+            Some(index) if self.peer_viewers[index].1.is_instance_valid() => {
+                self.peer_viewers[index].1.clone()
+            }
+            Some(index) => {
+                self.peer_viewers.remove(index);
+                self.new_peer_viewer(peer, terrain)
+            }
+            None => self.new_peer_viewer(peer, terrain),
+        };
+        let mut viewer = viewer;
+        viewer.set_global_position(center);
+        let mut bound = viewer.bind_mut();
+        bound.set_view_distance(view_distance);
+        bound.set_view_distance_vertical_ratio(1.0);
+        bound.set_requires_visuals(false);
+        bound.set_requires_collisions(false);
+        bound.set_network_peer_id(i32::try_from(peer).unwrap_or(0));
+    }
+
+    fn new_peer_viewer(&mut self, peer: u32, terrain: &mut Gd<VoxelTerrain>) -> Gd<VoxelViewer> {
+        let mut viewer = VoxelViewer::new_alloc();
+        let name = format!("ReplicatorPeer{peer}");
+        viewer.set_name(&StringName::from(name.as_str()));
+        // Not the owner's: a scene saved at runtime does not keep it.
+        terrain.add_child(&viewer);
+        self.peer_viewers.push((peer, viewer.clone()));
+        viewer
     }
 
     fn parent_terrain(&self) -> Option<Gd<VoxelTerrain>> {
         let parent = self.base().get_parent()?;
         parent.try_cast::<VoxelTerrain>().ok()
     }
+}
+
+/// The area of a peer, in data blocks of the terrain, and the view distance
+/// that makes the terrain load exactly that area around a viewer at `center`:
+/// the terrain loads as far around a viewer on each side as its view
+/// distance, so the area reaches half a block more than the radius on each
+/// side of the block of the center, and stops where the terrain stops
+/// loading. `None` when the terrain or the center cannot be placed.
+fn peer_area(
+    terrain: &Gd<VoxelTerrain>,
+    center: Vector3,
+    radius_blocks: i32,
+) -> Option<(voxel_core::math::Box3i, i32)> {
+    let bound = terrain.bind();
+    let block_size = i64::from(bound.get_data_block_size().max(1));
+    let max_distance = i64::from(bound.max_view_distance_value.max(0));
+    let transform = terrain.get_global_transform();
+    drop(bound);
+    let reach = (i64::from(radius_blocks.max(0)) * block_size + block_size / 2).min(max_distance);
+    let wanted = i32::try_from(reach).unwrap_or(i32::MAX);
+    let (middle, horizontal, vertical) =
+        viewer_in_terrain_space(transform, center, wanted, wanted).ok()?;
+    // As the terrain narrows the reach of any viewer.
+    let horizontal = i64::from(clamp_view_distance(i64::from(horizontal).min(max_distance)));
+    let vertical = i64::from(clamp_view_distance(i64::from(vertical).min(max_distance)));
+    let to_i32 =
+        |value: i64| i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX });
+    // The voxels the terrain loads: from `middle - reach` up to
+    // `middle + reach`, the end left out.
+    let lows = [
+        (i64::from(middle.x) - horizontal).div_euclid(block_size),
+        (i64::from(middle.y) - vertical).div_euclid(block_size),
+        (i64::from(middle.z) - horizontal).div_euclid(block_size),
+    ];
+    let highs = [
+        (i64::from(middle.x) + horizontal - 1).div_euclid(block_size),
+        (i64::from(middle.y) + vertical - 1).div_euclid(block_size),
+        (i64::from(middle.z) + horizontal - 1).div_euclid(block_size),
+    ];
+    let minimum =
+        voxel_core::math::Vector3i::new(to_i32(lows[0]), to_i32(lows[1]), to_i32(lows[2]));
+    let size = voxel_core::math::Vector3i::new(
+        to_i32(highs[0] - lows[0] + 1),
+        to_i32(highs[1] - lows[1] + 1),
+        to_i32(highs[2] - lows[2] + 1),
+    );
+    Some((voxel_core::math::Box3i::new(minimum, size), wanted))
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@ extends Node3D
 ## region extent around a viewer, the look upstream `VoxelNode` gives it,
 ## collision by level of detail, the debug draw of voxels with metadata and
 ## of edited blocks, the debug flags that linger, the collider update delay,
-## the process callback, the settings this port refuses, and the scene dump.
+## the process callback, the settings this port refuses, the scene dump, and
+## that nothing loads until a viewer is there.
 ## Exits with code 0 on success, 1 on any failure.
 
 const SETTLE_FRAMES := 120
@@ -327,9 +328,56 @@ func _ready() -> void:
 
 	await check_collider_update_delay()
 	await check_process_callback()
+	await check_late_viewer()
 
 	print("=== result: %d failure(s) ===" % failures)
 	get_tree().quit(1 if failures > 0 else 0)
+
+
+## A LOD terrain loads nothing while there is no viewer. One that comes long
+## after the terrain began processing brings the blocks of every level, with
+## none stuck coarse, and its leaving takes them (upstream 5c13111d, #917).
+func check_late_viewer() -> void:
+	print("=== LOD terrain: a viewer that comes late ===")
+	var late := ClassDB.instantiate("VoxelLodTerrain") as Node3D
+	var generator := ClassDB.instantiate("VoxelGeneratorFlat") as Resource
+	generator.set("height", 10)
+	late.set_lod_count(3)
+	late.set_generator(generator)
+	add_child(late)
+	await settle()
+	_ok(
+		int(late.get_mesh_block_count()) == 0 and late.get_child_count() == 0,
+		"nothing loads while there is no viewer"
+	)
+	var late_viewer := ClassDB.instantiate("VoxelViewer") as Node3D
+	late_viewer.set_view_distance(96)
+	late_viewer.position = Vector3(100.0, 34.0, 100.0)
+	late.add_child(late_viewer)
+	# Until the meshes stop coming: a quarter of a second without a new one.
+	var started := Time.get_ticks_msec()
+	var changed_at := started
+	var count := -1
+	while Time.get_ticks_msec() - started < WAIT_TIMEOUT_MSEC + 5_000:
+		await get_tree().process_frame
+		var now := int(late.get_mesh_block_count())
+		if now != count:
+			count = now
+			changed_at = Time.get_ticks_msec()
+		elif now > 0 and Time.get_ticks_msec() - changed_at >= 250:
+			break
+	# The block of ground under the viewer, 16 voxels a mesh block: the flat
+	# ground is at y = 10, in the first row of blocks.
+	var home := block_instance(late, Vector3i(6, 0, 6))
+	_ok(
+		count > 0 and home != null,
+		"a viewer that comes late brings %d blocks, the finest under it" % count
+	)
+	late_viewer.queue_free()
+	await settle()
+	_ok(int(late.get_mesh_block_count()) == 0, "and they go when the viewer leaves")
+	late.queue_free()
+	await settle(10)
 
 
 ## A collider changes at once the first time a block is meshed after an edit,

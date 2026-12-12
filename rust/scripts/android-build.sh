@@ -3,7 +3,7 @@
 # rustc↔NDK LLVM skew.
 #
 # Context (Phase 0 finding, see REPORT.md): rustc 1.96.1 ships LLVM 22; NDK r29
-# ships LLVM 21. The NDK's bundled lld cannot read objects emitted by the newer
+# and r30 ship LLVM 21. The NDK's bundled lld cannot read objects emitted by the newer
 # rustc ("Unknown attribute kind (103)"), so linking a final .so fails. The .a
 # (static archive) is unaffected because archiving doesn't parse object attrs.
 #
@@ -11,8 +11,8 @@
 # and libc), but force it to link with rust's bundled lld (LLVM 22) via
 # `-fuse-ld=lld` plus a search-path symlink named `ld.lld` → rust-lld.
 #
-# The same clang is also exported as CC/CXX so the `godot` crate's build of
-# `godot-cpp` (C++) cross-compiles for the Android target under voxel-gdext.
+# The same clang is also exported as CC/CXX, so that any C a dependency
+# builds, and the link step, use the NDK for the Android target.
 #
 # Usage:
 #   ./android-build.sh                      # voxel-gdext release .so, aarch64 (device)
@@ -20,7 +20,8 @@
 #   ./android-build.sh --core               # voxel-core staticlib (.a) only
 #   ./android-build.sh --core --so          # voxel-core cdylib (.so)
 #   ./android-build.sh --debug
-#   ./android-build.sh --strip              # strip the produced .so
+#   ./android-build.sh --strip              # drop the symbol table of the .so
+#                                           # (14.0 MB to 11.4 MB on arm64)
 #   ANDROID_API=24 ./android-build.sh
 
 set -euo pipefail
@@ -117,8 +118,8 @@ export CARGO_TARGET_${TARGET_ENV}_LINKER="$CLANG"
 export CARGO_TARGET_${TARGET_ENV}_AR="$NDK_BIN/llvm-ar"
 # Force the NDK clang to link with rust's lld instead of its own (older) lld.
 export RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=-B$LLD_DIR"
-# godot-cpp is C++; point its `cc`/`cxx` crate builds at the NDK clang so the
-# binding layer cross-compiles for the same Android target.
+# Point any `cc`/`cxx` crate build at the NDK clang, so the binding links for
+# the same Android target.
 export CC_$TARGET_ENV="$CLANG"
 export CXX_$TARGET_ENV="$CLANGXX"
 
@@ -168,7 +169,10 @@ if [[ "$OUT_TYPE" == "cdylib" ]]; then
         exit 1
     fi
     if [[ "$STRIP" == "1" ]]; then
-        "$NDK_BIN/llvm-strip" --strip-debug "$SO"
+        # The whole symbol table, not only debug sections: a release build has
+        # no debug info to speak of, and almost all the bulk is the symbols.
+        # The dynamic symbols stay, `gdext_rust_init` among them.
+        "$NDK_BIN/llvm-strip" "$SO"
         echo "stripped:   $SO"
     fi
     echo "produced:   $SO"

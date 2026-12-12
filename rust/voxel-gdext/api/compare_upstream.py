@@ -78,6 +78,9 @@ UNTYPED_ARRAYS = {
     ("VoxelBlockyLibrary", "models"),
     ("VoxelBlockyType", "attributes"),
     ("VoxelBlockyTypeLibrary", "types"),
+    # So does the list of a multimesh item's collider groups; the getter
+    # answers a typed one.
+    ("VoxelInstanceLibraryMultiMeshItem", "set_collider_group_names"),
 }
 
 # Upstream members typed with a base class that registered subclasses cannot

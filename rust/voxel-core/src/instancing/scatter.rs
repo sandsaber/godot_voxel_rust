@@ -6,6 +6,18 @@
 
 use crate::math::Vector3f;
 
+/// Where "up" is on the terrain, for the instances that do not snap to the
+/// normal of the surface they stand on. Ports upstream's `UpMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpMode {
+    /// The world is a plane: up is towards the positive Y axis.
+    #[default]
+    PositiveY,
+    /// The world is a sphere: up is away from the origin of the terrain, so
+    /// an instance stands upright anywhere on a planet.
+    Sphere,
+}
+
 /// Configuration for scatter generation.
 #[derive(Debug, Clone)]
 pub struct ScatterConfig {
@@ -13,6 +25,9 @@ pub struct ScatterConfig {
     pub seed: u32,
     /// Maximum instances per block (safety cap).
     pub max_per_block: u32,
+    /// Where "up" is on the terrain, for the instances that do not snap to
+    /// the normal of the surface they stand on.
+    pub up_mode: UpMode,
 }
 
 impl Default for ScatterConfig {
@@ -20,6 +35,7 @@ impl Default for ScatterConfig {
         Self {
             seed: 0,
             max_per_block: 1000,
+            up_mode: UpMode::PositiveY,
         }
     }
 }
@@ -35,6 +51,20 @@ pub struct BlockInstanceData {
     pub scale: f32,
     /// Which library item this instance belongs to.
     pub item_index: u32,
+}
+
+impl BlockInstanceData {
+    /// Where the up axis of the instance points: its model's +Y, turned by
+    /// its rotation.
+    pub fn up_axis(&self) -> Vector3f {
+        // The second column of the rotation matrix of the quaternion.
+        let [x, y, z, w] = self.rotation;
+        Vector3f::new(
+            2.0 * (x * y - w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + w * x),
+        )
+    }
 }
 
 /// A scatter generator: produces instances from terrain surface data.
@@ -94,7 +124,12 @@ impl InstanceGenerator for RandomScatterGenerator {
             let rotation = if self.snap_to_normal {
                 look_at_yaw(normal, yaw)
             } else {
-                quat_yaw(yaw)
+                match config.up_mode {
+                    UpMode::PositiveY => quat_yaw(yaw),
+                    // Upright towards where the terrain is "up": away from
+                    // its origin, as on a planet.
+                    UpMode::Sphere => look_at_yaw(*pos, yaw),
+                }
             };
 
             accepted.push((
@@ -207,10 +242,18 @@ fn quat_from_vectors(from: Vector3f, to: Vector3f) -> [f32; 4] {
     if dot > 0.9999 {
         [0.0, 0.0, 0.0, 1.0] // identity
     } else if dot < -0.9999 {
-        // Antiparallel: 180 degrees about an axis perpendicular to `from`.
+        // Antiparallel: 180 degrees about an axis perpendicular to both.
         // The generic branch divides by sqrt(2(1+dot)) ~ 0 here and would
-        // produce NaN components.
-        [1.0, 0.0, 0.0, 0.0]
+        // produce NaN components. Any perpendicular axis turns one into the
+        // other; the one along the cross product with the coordinate axis
+        // `to` leans on least is never degenerate.
+        let helper = if to.x.abs() < 0.9 {
+            Vector3f::new(1.0, 0.0, 0.0)
+        } else {
+            Vector3f::new(0.0, 1.0, 0.0)
+        };
+        let axis = normalize(cross(to, helper));
+        [axis.x, axis.y, axis.z, 0.0]
     } else {
         let axis = cross(from, to);
         let s = ((2.0 * (1.0 + dot)).max(0.0)).sqrt();
@@ -236,12 +279,13 @@ mod tests {
         // Regression: the cross-product tilt frame pitched +Y-normal
         // instances exactly 90 degrees onto their sides.
         let q = look_at_yaw(Vector3f::new(0.0, 1.0, 0.0), 0.7);
-        let [x, y, z, w] = q;
-        let up_col = Vector3f::new(
-            2.0 * (x * y + w * z),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - w * x),
-        );
+        let up_col = (BlockInstanceData {
+            position: Vector3f::zero(),
+            rotation: q,
+            scale: 1.0,
+            item_index: 0,
+        })
+        .up_axis();
         assert!(
             up_col.x.abs() < 1e-6 && (up_col.y - 1.0).abs() < 1e-6 && up_col.z.abs() < 1e-6,
             "ground-normal snap must keep up upright, got {up_col:?}"
@@ -249,25 +293,134 @@ mod tests {
 
         // A 45-degree slope tilts up toward the slope but stays mostly up.
         let slope = look_at_yaw(normalize(Vector3f::new(0.0, 1.0, 1.0)), 0.0);
-        let [sx, sy, sz, sw] = slope;
-        let up = Vector3f::new(
-            2.0 * (sx * sy + sw * sz),
-            1.0 - 2.0 * (sx * sx + sz * sz),
-            2.0 * (sy * sz - sw * sx),
-        );
+        let up = (BlockInstanceData {
+            position: Vector3f::zero(),
+            rotation: slope,
+            scale: 1.0,
+            item_index: 0,
+        })
+        .up_axis();
+        // Up is the surface normal itself: a tilted instance reads the
+        // ground along the way it leans, which is also where it faces.
         assert!(
-            up.y > 0.7,
-            "45-degree slope should keep up mostly vertical, got {up:?}"
+            up.x.abs() < 1e-6
+                && (up.y - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5
+                && (up.z - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5,
+            "45-degree slope should lean up along its normal, got {up:?}"
         );
 
-        // Antiparallel (ceiling normal) must produce a finite unit
-        // quaternion, not NaN from the zero-length generic branch.
-        let ceil = quat_from_vectors(Vector3f::new(0.0, 1.0, 0.0), Vector3f::new(0.0, -1.0, 0.0));
-        let len: f32 = ceil.iter().map(|c| c * c).sum::<f32>().sqrt();
-        assert!(
-            (len - 1.0).abs() < 1e-6,
-            "antiparallel quat must be unit, len={len}"
+        // A ceiling normal, exactly opposite to up, must produce a finite
+        // unit quaternion, not NaN from the zero-length generic branch, and
+        // one that turns up into the normal. So must the other directions.
+        // The row formula read before turned out to be the inverse rotation's,
+        // giving the mirror image of where the instance leans.
+        for ceiling in [
+            Vector3f::new(0.0, -1.0, 0.0),
+            Vector3f::new(0.0, 0.0, -1.0),
+            Vector3f::new(-1.0, 0.0, 0.0),
+        ] {
+            let ceil = quat_from_vectors(Vector3f::new(0.0, 1.0, 0.0), ceiling);
+            let up = (BlockInstanceData {
+                position: Vector3f::zero(),
+                rotation: ceil,
+                scale: 1.0,
+                item_index: 0,
+            })
+            .up_axis();
+            let len: f32 = ceil.iter().map(|c| c * c).sum::<f32>().sqrt();
+            assert!(
+                (len - 1.0).abs() < 1e-6
+                    && (up.x - ceiling.x).abs() < 1e-6
+                    && (up.y - ceiling.y).abs() < 1e-6
+                    && (up.z - ceiling.z).abs() < 1e-6,
+                "antiparallel quat must be unit and turn up into {ceiling:?}, got len {len} and {up:?}"
+            );
+        }
+    }
+
+    fn scattered(
+        positions: &[Vector3f],
+        snap_to_normal: bool,
+        up_mode: UpMode,
+    ) -> Vec<BlockInstanceData> {
+        let gen = RandomScatterGenerator {
+            density: 1.0,
+            min_scale: 1.0,
+            max_scale: 1.0,
+            snap_to_normal,
+        };
+        let normals = vec![Vector3f::new(0.0, 1.0, 0.0); positions.len()];
+        gen.generate(
+            positions,
+            &normals,
+            0,
+            &ScatterConfig {
+                up_mode,
+                ..ScatterConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn sphere_up_turns_instances_away_from_the_origin() {
+        // Points on a sphere of radius 100: a pole, the equator and between.
+        let positions = [
+            Vector3f::new(100.0, 0.0, 0.0),
+            Vector3f::new(0.0, 100.0, 0.0),
+            Vector3f::new(0.0, 0.0, -100.0),
+            Vector3f::new(70.0, 70.0, 0.0),
+            Vector3f::new(-50.0, -50.0, 70.7),
+        ];
+        let plane = scattered(&positions, false, UpMode::PositiveY);
+        let sphere = scattered(&positions, false, UpMode::Sphere);
+        assert_eq!(plane.len(), positions.len());
+        assert_eq!(sphere.len(), positions.len());
+        // Which instances were drawn is the same in both modes.
+        for (plane, sphere) in plane.iter().zip(sphere.iter()) {
+            assert_eq!(plane.position, sphere.position);
+        }
+        for instance in &plane {
+            let up = instance.up_axis();
+            assert!(
+                up.x.abs() < 1e-4 && (up.y - 1.0).abs() < 1e-4 && up.z.abs() < 1e-4,
+                "a flat world keeps instances upright, got {up:?}"
+            );
+        }
+        for instance in &sphere {
+            let up = instance.up_axis();
+            let mut away = instance.position;
+            // The last point is not exactly on the sphere: only its direction counts.
+            let length = (away.x * away.x + away.y * away.y + away.z * away.z).sqrt();
+            away = Vector3f::new(away.x / length, away.y / length, away.z / length);
+            assert!(
+                (up.x - away.x).abs() < 1e-4
+                    && (up.y - away.y).abs() < 1e-4
+                    && (up.z - away.z).abs() < 1e-4,
+                "on a planet up is away from the origin, got {up:?} for {:?}",
+                instance.position
+            );
+        }
+    }
+
+    #[test]
+    fn sphere_up_leaves_snapped_instances_and_the_origin_alone() {
+        let positions = [
+            Vector3f::new(100.0, 0.0, 0.0),
+            Vector3f::new(0.0, 100.0, 0.0),
+            Vector3f::new(0.0, 0.0, -100.0),
+        ];
+        // An instance snapped to the normal of its surface follows that
+        // normal, whatever "up" is on the terrain.
+        assert_eq!(
+            scattered(&positions, true, UpMode::PositiveY),
+            scattered(&positions, true, UpMode::Sphere)
         );
+        // At the origin there is no direction to stand away from: the
+        // instance is upright and finite.
+        let center = scattered(&[Vector3f::zero()], false, UpMode::Sphere);
+        assert_eq!(center.len(), 1);
+        assert!(center[0].rotation.iter().all(|c| c.is_finite()));
+        assert_eq!(center[0].up_axis(), Vector3f::new(0.0, 1.0, 0.0));
     }
 
     #[test]
@@ -342,6 +495,7 @@ mod tests {
         let config = ScatterConfig {
             seed: 42,
             max_per_block: 100,
+            up_mode: UpMode::PositiveY,
         };
         let r1 = gen.generate(&positions, &normals, 0, &config);
         let r2 = gen.generate(&positions, &normals, 0, &config);

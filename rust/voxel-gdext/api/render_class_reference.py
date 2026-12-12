@@ -7,7 +7,9 @@ as a hand-written page did. Each class also tells how it stands against the
 pinned upstream: which members upstream gives it that this port lacks, and
 which members are this port's own.
 
-To regenerate, build the library (``run_smoke_test.sh`` does), then:
+To regenerate, build the library with the two script classes
+(``run_smoke_test.sh --script-callbacks`` does, and lists the whole surface),
+then:
 
     cd rust/voxel-gdext/smoke_test
     godot --headless --path . --script class_dump.gd -- /tmp/class_dump.json
@@ -44,10 +46,10 @@ GLOSSES = {
     "VoxelTaskIndicator": "Counts the tasks in flight; `is_busy()` is true while there are any.",
     "VoxelTerrain": "A terrain of one level of detail. It loads, generates, meshes and unloads the blocks around each viewer, and an edit remeshes the blocks it touches.",
     "VoxelLodTerrain": "A terrain of several levels of detail, split and joined as viewers move.",
-    "VoxelViewer": "What a terrain loads around: its distances set the box, and it says whether it wants meshes and colliders there.",
+    "VoxelViewer": "What a terrain loads around: its distances set the box, and it says whether it wants meshes and colliders there. A viewer that asks for neither only keeps the data of its box loaded, as a server wants around each of its players.",
     "VoxelNode": "The base upstream gives its terrain nodes. The terrains are its siblings here and carry its members themselves; on a `VoxelNode` of its own they are kept but do nothing.",
     "VoxelEngine": "The foundation under the terrains: the threads tasks run on, with their count, stats and pending work, and the version of the module. A plain `Object`.",
-    "VoxelTerrainReplicator": "Takes the edited blocks of an authoritative terrain and applies them on another, over a transport a script provides.",
+    "VoxelTerrainReplicator": "Carries the edited blocks of a server's terrain to the terrains of its players, as byte frames over a transport a script provides. A server says where each peer watches and polls for its frames; a client takes them.",
     "VoxelGenerator": "The base of the generators: `generate_block` on it does nothing.",
     "VoxelGeneratorFlat": "A flat ground: every voxel below `height` is solid.",
     "VoxelGeneratorWaves": "A ground of waves, by `pattern_size` and `pattern_offset`.",
@@ -84,10 +86,11 @@ GLOSSES = {
     "VoxelStreamMemory": "A stream that keeps its blocks in memory.",
     "VoxelStreamRegionFiles": "A stream that keeps its blocks in region files on disk.",
     "VoxelStreamSQLite": "Registered, but SQLite streams are deferred in this port: the path is kept and nothing is read or written.",
-    "VoxelInstancer": "Scatters the items of a `VoxelInstanceLibrary` over the meshes of a terrain: one `MultiMeshInstance3D` per block for a mesh item, a scene per instance for a scene item.",
+    "VoxelInstancer": "Scatters the items of a `VoxelInstanceLibrary` over the meshes of a terrain: one `MultiMeshInstance3D` per block for a mesh item, a scene per instance for a scene item, and a collider per instance of an item with collision shapes.",
+    "VoxelInstancerRigidBody": "The collider a `VoxelInstancer` makes for an instance whose item has collision shapes: a rigid body held still, with a `CollisionShape3D` per shape. Freeing it removes the instance.",
     "VoxelInstanceLibrary": "The items an instancer places, by id.",
     "VoxelInstanceLibraryItem": "The settings every item of a library has: how dense, how large, how it sits on the ground.",
-    "VoxelInstanceLibraryMultiMeshItem": "An item drawn as a `MultiMesh`, with meshes of several levels of detail.",
+    "VoxelInstanceLibraryMultiMeshItem": "An item drawn as a `MultiMesh`, with meshes of several levels of detail and the colliders of its instances.",
     "VoxelInstanceLibrarySceneItem": "An item that is a scene, instantiated once per instance.",
     "VoxelInstanceComponent": "A component of a spawned instance. Upstream gives it no members; here it keeps whether the instance is visible.",
     "VoxelModifier": "The base of the modifiers: `operation` and `smoothness`. The kinds are its siblings here and carry both themselves.",
@@ -145,7 +148,7 @@ GROUPS = [
     ("Instancing", [
         "VoxelInstancer", "VoxelInstanceLibrary", "VoxelInstanceLibraryItem",
         "VoxelInstanceLibraryMultiMeshItem", "VoxelInstanceLibrarySceneItem",
-        "VoxelInstanceComponent",
+        "VoxelInstancerRigidBody", "VoxelInstanceComponent",
     ]),
     ("Modifiers", [
         "VoxelModifier", "VoxelModifierSphere", "VoxelModifierMesh", "VoxelMeshSDF",
@@ -193,6 +196,15 @@ def upstream_method_line(name: str, method: dict) -> str:
     return f"`{name}({arguments})`" if result == VOID else f"`{name}({arguments}) -> {result}`"
 
 
+# Classes a plain build leaves out: they need the cargo feature
+# `script-callbacks`, which guards every call from a script. This page is
+# rendered from a build that has them, so it lists the whole surface.
+FEATURE_CLASSES = {
+    "VoxelGeneratorScript",
+    "VoxelStreamScript",
+}
+
+
 def short(text: str, limit: int = 48) -> str:
     return text if len(text) <= limit else f"{text[:limit - 3]}..."
 
@@ -221,6 +233,12 @@ def render_class(name: str, registered: dict, classes: dict, statuses: dict) -> 
         lines[-1] += " **Partial**: some of what upstream gives it is not here yet."
     else:
         lines[-1] += " **Deferred**: upstream's class is intentionally not available here."
+    if name in FEATURE_CLASSES:
+        lines[-1] += (
+            " Only in a build with the cargo feature `script-callbacks`,"
+            " `cargo build -p voxel-gdext --features script-callbacks`: the"
+            " feature guards every call from a script, so a plain build leaves it out."
+        )
     lines.append("")
     if name in GLOSSES:
         lines += [GLOSSES[name], ""]
@@ -239,6 +257,9 @@ def render_class(name: str, registered: dict, classes: dict, statuses: dict) -> 
         lines += ["**Properties**", ""]
         for key, value in properties.items():
             default = short(value["default"]) if "default" in value else None
+            if default is not None and "[" in default:
+                # `Array[AABB]([])` reads as a link to a markdown parser.
+                default = f"`{default}`"
             suffix = f" = {default}" if default is not None else ""
             if value.get("saved") and not value.get("shown"):
                 suffix += " *(saved, not in the inspector)*"
@@ -328,6 +349,10 @@ def main() -> int:
         "each other: where upstream has a base class, the classes that extend it are its",
         "siblings here and each carries its members itself, and a node registers what",
         "upstream's gets from `GeometryInstance3D`.",
+        "",
+        "`VoxelGeneratorScript` and `VoxelStreamScript` are only in a build with the cargo",
+        "feature `script-callbacks` (`cargo build -p voxel-gdext --features script-callbacks`),",
+        "which guards every call from a script; this page is rendered from such a build.",
         "",
         "`rust/voxel-gdext/api/port_status.json` says per class what works and what does",
         "not, and names the test that shows it. `rust/voxel-gdext/api/render_class_reference.py`",

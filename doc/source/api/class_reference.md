@@ -1,15 +1,19 @@
 # Class reference
 
-Every class the extension registers (80), with the members Godot
+Every class the extension registers (81), with the members Godot
 sees. This page is rendered from the registered API, so it cannot drift from the
-code. Against upstream `44ef4bf1`: 36 classes are complete,
-29 partial, 1 deferred, and 14 exist
+code. Against upstream `44ef4bf1`: 38 classes are complete,
+28 partial, 1 deferred, and 14 exist
 only in this port.
 
 Classes have the names upstream gives them. Classes of the port cannot inherit
 each other: where upstream has a base class, the classes that extend it are its
 siblings here and each carries its members itself, and a node registers what
 upstream's gets from `GeometryInstance3D`.
+
+`VoxelGeneratorScript` and `VoxelStreamScript` are only in a build with the cargo
+feature `script-callbacks` (`cargo build -p voxel-gdext --features script-callbacks`),
+which guards every call from a script; this page is rendered from such a build.
 
 `rust/voxel-gdext/api/port_status.json` says per class what works and what does
 not, and names the test that shows it. `rust/voxel-gdext/api/render_class_reference.py`
@@ -115,7 +119,7 @@ The bit depth of each of the eight channels. `configure_buffer` and `create_buff
 
 **Properties**
 
-- `_data: Array` = [1, 1, 0, 1, 1, 0, 0, 0] *(saved, not in the inspector)*
+- `_data: Array` = `[1, 1, 0, 1, 1, 0, 0, 0]` *(saved, not in the inspector)*
 - `color_depth: int` = 0 *(inspector only, not saved)*
 - `indices_depth: int` = 1 *(inspector only, not saved)*
 - `sdf_depth: int` = 1 *(inspector only, not saved)*
@@ -516,7 +520,7 @@ A terrain of several levels of detail, split and joined as viewers move.
 - `get_mesh_revision() -> int`
 - `get_mesher() -> Resource`
 - `get_normalmap_begin_lod_index() -> int`
-- `get_normalmap_generator_override()`
+- `get_normalmap_generator_override() -> Resource`
 - `get_normalmap_generator_override_begin_lod_index() -> int`
 - `get_normalmap_max_deviation_degrees() -> int`
 - `get_normalmap_tile_resolution_max() -> int`
@@ -660,7 +664,7 @@ A terrain of several levels of detail, split and joined as viewers move.
 
 Inherits `Node3D`. **Complete**: it has every member upstream gives it.
 
-What a terrain loads around: its distances set the box, and it says whether it wants meshes and colliders there.
+What a terrain loads around: its distances set the box, and it says whether it wants meshes and colliders there. A viewer that asks for neither only keeps the data of its box loaded, as a server wants around each of its players.
 
 **Methods**
 
@@ -780,7 +784,7 @@ The foundation under the terrains: the threads tasks run on, with their count, s
 
 Inherits `Node`. This port's own class, with no counterpart upstream.
 
-Takes the edited blocks of an authoritative terrain and applies them on another, over a transport a script provides.
+Carries the edited blocks of a server's terrain to the terrains of its players, as byte frames over a transport a script provides. A server says where each peer watches and polls for its frames; a client takes them.
 
 **Methods**
 
@@ -1605,7 +1609,7 @@ A library of blocky models, one per voxel value: the first should be empty, so t
 **Properties**
 
 - `bake_tangents: bool` = true
-- `models: Array` = []
+- `models: Array` = `[]`
 
 **Constants**
 
@@ -1648,7 +1652,7 @@ A library of blocky types. A type has a model and attributes; each combination o
 
 - `_id_map_data: PackedStringArray` = PackedStringArray() *(saved, not in the inspector)*
 - `bake_tangents: bool` = true
-- `types: Array` = []
+- `types: Array` = `[]`
 
 **Constants**
 
@@ -1679,8 +1683,8 @@ One blocky type: a base model, the attributes that give it variants, and a model
 
 **Properties**
 
-- `_variant_models_data: Array` = []
-- `attributes: Array` = []
+- `_variant_models_data: Array` = `[]`
+- `attributes: Array` = `[]`
 - `base_model: Resource` = null
 - `unique_name: StringName` = &"unnamed"
 
@@ -1725,7 +1729,7 @@ The base of the blocky models: color, transparency, collision boxes and mask, an
 
 **Properties**
 
-- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_aabbs: Array` = `Array[AABB]([])`
 - `collision_mask: int` = 1
 - `color: Color` = Color(1, 1, 1, 1)
 - `culls_neighbors: bool` = true
@@ -1780,7 +1784,7 @@ A cube with a tile per face. `height` makes it shorter; the six tiles are also t
 **Properties**
 
 - `atlas_size_in_tiles: Vector2i` = Vector2i(16, 16)
-- `collision_aabbs: Array` = Array[AABB]([AABB(0, 0, 0, 1, 1, 1)])
+- `collision_aabbs: Array` = `Array[AABB]([AABB(0, 0, 0, 1, 1, 1)])`
 - `collision_mask: int` = 1
 - `color: Color` = Color(1, 1, 1, 1)
 - `culls_neighbors: bool` = true
@@ -1830,7 +1834,7 @@ An empty model: no block.
 
 **Properties**
 
-- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_aabbs: Array` = `Array[AABB]([])`
 - `collision_mask: int` = 1
 - `color: Color` = Color(1, 1, 1, 1)
 - `culls_neighbors: bool` = true
@@ -1884,7 +1888,7 @@ A model baked from a mesh. Build the mesh in the 0..1 box of its voxel, as upstr
 
 **Properties**
 
-- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_aabbs: Array` = `Array[AABB]([])`
 - `collision_mask: int` = 1
 - `color: Color` = Color(1, 1, 1, 1)
 - `culls_neighbors: bool` = true
@@ -1940,7 +1944,7 @@ A fluid at a level. Fluids are not meshed in this port, so it draws nothing yet.
 
 **Properties**
 
-- `collision_aabbs: Array` = Array[AABB]([])
+- `collision_aabbs: Array` = `Array[AABB]([])`
 - `collision_mask: int` = 1
 - `color: Color` = Color(1, 1, 1, 1)
 - `culls_neighbors: bool` = true
@@ -2230,12 +2234,13 @@ Registered, but SQLite streams are deferred in this port: the path is kept and n
 
 ### VoxelInstancer
 
-Inherits `Node3D`. **Partial**: some of what upstream gives it is not here yet.
+Inherits `Node3D`. **Complete**: it has every member upstream gives it.
 
-Scatters the items of a `VoxelInstanceLibrary` over the meshes of a terrain: one `MultiMeshInstance3D` per block for a mesh item, a scene per instance for a scene item.
+Scatters the items of a `VoxelInstanceLibrary` over the meshes of a terrain: one `MultiMeshInstance3D` per block for a mesh item, a scene per instance for a scene item, and a collider per instance of an item with collision shapes.
 
 **Methods**
 
+- `_body_released(block: Vector3i, lod: int, item_index: int, position: Vector3)`
 - `add_item(name: String, density: float, min_scale: float, max_scale: float) -> int`
 - `debug_dump_as_scene(fpath: String)`
 - `debug_get_block_count() -> int`
@@ -2245,37 +2250,47 @@ Scatters the items of a `VoxelInstanceLibrary` over the meshes of a terrain: one
 - `debug_is_draw_enabled() -> bool`
 - `debug_set_draw_enabled(enabled: bool)`
 - `debug_set_draw_flag(flag: int, enabled: bool)`
+- `get_collision_update_budget_microseconds() -> int`
 - `get_density_multiplier() -> float`
+- `get_fading_duration() -> float`
+- `get_fading_enabled() -> bool`
 - `get_item_count() -> int`
 - `get_item_scene(index: int) -> PackedScene`
 - `get_library() -> VoxelInstanceLibrary`
 - `get_mesh_lod_update_budget_microseconds() -> int`
 - `get_streamed_block_count() -> int`
 - `get_streamed_instance_count() -> int`
+- `get_up_mode() -> int`
 - `remove_instances_in_sphere(center: Vector3, radius: float)`
 - `scatter_from_buffer(buffer: VoxelBuffer) -> int`
 - `scatter_test(count: int) -> int`
+- `set_collision_update_budget_microseconds(micros: int)`
 - `set_density_multiplier(density_multiplier: float)`
+- `set_fading_duration(duration: float)`
+- `set_fading_enabled(enabled: bool)`
 - `set_item_mesh(index: int, mesh: Mesh)`
 - `set_item_scene(index: int, scene: PackedScene)`
 - `set_library(library: VoxelInstanceLibrary)`
 - `set_mesh_lod_update_budget_microseconds(micros: int)`
 - `set_seed(seed: int)`
+- `set_up_mode(mode: int)`
 - `sync_stream() -> int`
 
 **Properties**
 
+- `collision_update_budget_microseconds: int` = 500
 - `density_multiplier: float` = 1.0
+- `fading_duration: float` = 0.3
+- `fading_enabled: bool` = false
 - `library: VoxelInstanceLibrary` = null
 - `mesh_lod_update_budget_microseconds: int` = 500
+- `up_mode: int` = 0
 
 **Constants**
 
 `DEBUG_DRAW_ALL_BLOCKS = 0`, `DEBUG_DRAW_EDITED_BLOCKS = 1`, `DEBUG_DRAW_FLAGS_COUNT = 2`, `MAX_LOD = 8`, `UP_MODE_POSITIVE_Y = 0`, `UP_MODE_SPHERE = 1`
 
-**This port's own:** `add_item(name: String, density: float, min_scale: float, max_scale: float) -> int`, `get_density_multiplier() -> float`, `get_item_count() -> int`, `get_item_scene(index: int) -> PackedScene`, `get_streamed_block_count() -> int`, `get_streamed_instance_count() -> int`, `scatter_from_buffer(buffer: VoxelBuffer) -> int`, `scatter_test(count: int) -> int`, `set_density_multiplier(density_multiplier: float)`, `set_item_mesh(index: int, mesh: Mesh)`, `set_item_scene(index: int, scene: PackedScene)`, `set_seed(seed: int)`, `sync_stream() -> int`, `density_multiplier`
-
-**Not in this port yet:** `collision_update_budget_microseconds: int`, `fading_duration: float`, `fading_enabled: bool`, `up_mode: int`
+**This port's own:** `_body_released(block: Vector3i, lod: int, item_index: int, position: Vector3)`, `add_item(name: String, density: float, min_scale: float, max_scale: float) -> int`, `get_density_multiplier() -> float`, `get_item_count() -> int`, `get_item_scene(index: int) -> PackedScene`, `get_streamed_block_count() -> int`, `get_streamed_instance_count() -> int`, `scatter_from_buffer(buffer: VoxelBuffer) -> int`, `scatter_test(count: int) -> int`, `set_density_multiplier(density_multiplier: float)`, `set_item_mesh(index: int, mesh: Mesh)`, `set_item_scene(index: int, scene: PackedScene)`, `set_seed(seed: int)`, `sync_stream() -> int`, `density_multiplier`
 
 
 ### VoxelInstanceLibrary
@@ -2302,7 +2317,7 @@ The items an instancer places, by id.
 
 **Properties**
 
-- `_data: Array` = [0] *(saved, not in the inspector)*
+- `_data: Array` = `[0]` *(saved, not in the inspector)*
 - `_selected_item: Resource` = null *(inspector only, not saved)*
 
 **Constants**
@@ -2364,7 +2379,7 @@ The settings every item of a library has: how dense, how large, how it sits on t
 
 Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-An item drawn as a `MultiMesh`, with meshes of several levels of detail.
+An item drawn as a `MultiMesh`, with meshes of several levels of detail and the colliders of its instances.
 
 **Methods**
 
@@ -2389,6 +2404,11 @@ An item drawn as a `MultiMesh`, with meshes of several levels of detail.
 - `_set_mesh_lod_distance_ratios(ratios: PackedFloat32Array)`
 - `get_average_scale() -> float`
 - `get_cast_shadows_setting() -> int`
+- `get_collider_group_names() -> Array`
+- `get_collision_distance() -> float`
+- `get_collision_layer() -> int`
+- `get_collision_mask() -> int`
+- `get_collision_shapes() -> Array`
 - `get_density() -> float`
 - `get_floating_sdf_offset_along_normal() -> float`
 - `get_floating_sdf_threshold() -> float`
@@ -2411,6 +2431,11 @@ An item drawn as a `MultiMesh`, with meshes of several levels of detail.
 - `is_disabled() -> bool`
 - `is_persistent() -> bool`
 - `set_cast_shadows_setting(mode: int)`
+- `set_collider_group_names(names: Array)`
+- `set_collision_distance(distance: float)`
+- `set_collision_layer(collision_layer: int)`
+- `set_collision_mask(collision_mask: int)`
+- `set_collision_shapes(shape_infos: Array)`
 - `set_density(density: float)`
 - `set_floating_sdf_offset_along_normal(offset: float)`
 - `set_floating_sdf_threshold(threshold: float)`
@@ -2436,6 +2461,10 @@ An item drawn as a `MultiMesh`, with meshes of several levels of detail.
 
 - `_mesh_lod_distance_ratios: PackedFloat32Array` = PackedFloat32Array(0.2, 0.35, 0.6, 1) *(saved, not in the inspector)*
 - `cast_shadow: int` = 1
+- `collision_distance: float` = -1.0
+- `collision_layer: int` = 1
+- `collision_mask: int` = 1
+- `collision_shapes: Array` = `[]`
 - `density: float` = 0.1
 - `floating_sdf_offset_along_normal: float` = -0.1
 - `floating_sdf_threshold: float` = 0.0
@@ -2467,8 +2496,6 @@ An item drawn as a `MultiMesh`, with meshes of several levels of detail.
 `MAX_MESH_LODS = 4`, `REMOVAL_BEHAVIOR_CALLBACK = 2`, `REMOVAL_BEHAVIOR_INSTANTIATE = 1`, `REMOVAL_BEHAVIOR_NONE = 0`
 
 **This port's own:** `get_average_scale() -> float`, `get_density() -> float`, `get_max_scale() -> float`, `get_mesh_lod_distance_ratio(mesh_lod_index: int) -> float`, `get_min_scale() -> float`, `get_scale_range() -> float`, `get_snap_to_normal() -> bool`, `is_disabled() -> bool`, `set_density(density: float)`, `set_max_scale(scale: float)`, `set_mesh_lod_distance_ratio(mesh_lod_index: int, ratio: float)`, `set_min_scale(scale: float)`, `set_snap_to_normal(enabled: bool)`, `density`, `max_scale`, `min_scale`, `snap_to_normal`
-
-**Not in this port yet:** `get_collider_group_names() -> StringName[]`, `set_collider_group_names(names: StringName[])`, `collision_distance: float`, `collision_layer: int`, `collision_mask: int`, `collision_shapes: Array`
 
 
 ### VoxelInstanceLibrarySceneItem
@@ -2520,6 +2547,18 @@ An item that is a scene, instantiated once per instance.
 - `snap_to_normal: bool` = true
 
 **This port's own:** `get_average_scale() -> float`, `get_density() -> float`, `get_max_scale() -> float`, `get_min_scale() -> float`, `get_scale_range() -> float`, `get_snap_to_normal() -> bool`, `is_disabled() -> bool`, `set_density(density: float)`, `set_max_scale(scale: float)`, `set_min_scale(scale: float)`, `set_snap_to_normal(enabled: bool)`, `density`, `max_scale`, `min_scale`, `snap_to_normal`
+
+
+### VoxelInstancerRigidBody
+
+Inherits `RigidBody3D`. **Complete**: it has every member upstream gives it.
+
+The collider a `VoxelInstancer` makes for an instance whose item has collision shapes: a rigid body held still, with a `CollisionShape3D` per shape. Freeing it removes the instance.
+
+**Methods**
+
+- `get_library_item_id() -> int`
+- `queue_free_and_notify_instancer()`
 
 
 ### VoxelInstanceComponent
@@ -3182,7 +3221,7 @@ Remembers one camera position for the editor.
 
 ### VoxelGeneratorScript
 
-Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet. Only in a build with the cargo feature `script-callbacks`, `cargo build -p voxel-gdext --features script-callbacks`: the feature guards every call from a script, so a plain build leaves it out.
 
 (No description yet: `VoxelGeneratorScript`.)
 
@@ -3196,7 +3235,7 @@ Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet
 
 ### VoxelStreamScript
 
-Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet. Only in a build with the cargo feature `script-callbacks`, `cargo build -p voxel-gdext --features script-callbacks`: the feature guards every call from a script, so a plain build leaves it out.
 
 (No description yet: `VoxelStreamScript`.)
 

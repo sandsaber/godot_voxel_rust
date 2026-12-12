@@ -6,7 +6,12 @@
 # This script does that, copies the artifact next to the .gdextension, then runs
 # all checks. Requires `cargo` and `godot` on PATH.
 #
-# Usage:  ./voxel-gdext/smoke_test/run_smoke_test.sh [--release]
+# Usage:  ./voxel-gdext/smoke_test/run_smoke_test.sh [--release] [--script-callbacks]
+#
+# The two script classes of upstream, `VoxelGeneratorScript` and
+# `VoxelStreamScript`, are a cargo feature that costs every call from a script;
+# a plain build leaves it out and this driver skips their check. Build with the
+# feature and run every check with `--script-callbacks`.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -109,20 +114,30 @@ run_godot_check() {
 		echo "smoke check '$label' hit a GDScript error; later assertions were skipped" >&2
 		return 1
 	fi
+	# A terrain that fails to shut down leaves its bookkeeping inconsistent;
+	# scenes trigger other errors on purpose, which say what was refused.
+	if grep -E -q 'shutdown failed|residency mismatch' "$log_file"; then
+		echo "smoke check '$label' left a terrain that could not shut down" >&2
+		return 1
+	fi
 }
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--release) PROFILE="release"; shift;;
+		--script-callbacks) SCRIPT_CALLBACKS=1; shift;;
 		*) echo "unknown arg: $1" >&2; exit 2;;
 	esac
 done
 
 cd "$REPO_RUST"
-echo ">> building voxel-gdext ($PROFILE)..."
+echo ">> building voxel-gdext ($PROFILE${SCRIPT_CALLBACKS:+, script-callbacks})..."
 BUILD_ARGS=(-p voxel-gdext)
 if [[ "$PROFILE" == "release" ]]; then
 	BUILD_ARGS+=(--release)
+fi
+if [[ -n "${SCRIPT_CALLBACKS:-}" ]]; then
+	BUILD_ARGS+=(--features script-callbacks)
 fi
 cargo build "${BUILD_ARGS[@]}"
 
@@ -135,71 +150,76 @@ echo ">> copied $SRC -> $DST ($(wc -c < "$DST") bytes)"
 ls -l "$DST" "$SCRIPT_DIR/voxel_gdext.gdextension"
 
 echo
-echo ">> [1/16] API test (class registration, func surface, property usage, hints)..."
+echo ">> [1/18] API test (class registration, func surface, property usage, hints)..."
 run_godot_check "API" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" --verbose api_test.tscn
 
 echo
-echo ">> [2/16] runtime paging test (terrain + generator + viewer, real frames)..."
+echo ">> [2/18] runtime paging test (terrain + generator + viewer, real frames)..."
 run_godot_check "runtime paging" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_scene.tscn
 
 echo
-echo ">> [3/16] smoke scene (VoxelTerrain node in a scene)..."
+echo ">> [3/18] smoke scene (VoxelTerrain node in a scene)..."
 run_godot_check "smoke scene" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" smoke_test.tscn
 
 echo
-echo ">> [4/16] runtime correctness (remesh + unload + safety + persistence)..."
+echo ">> [4/18] runtime correctness (remesh + unload + safety + persistence)..."
 run_godot_check "runtime correctness" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" runtime_correctness.tscn
 
 echo
-echo ">> [5/16] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
+echo ">> [5/18] 3-LOD Variable LOD integration (multi-LOD paging, split/join, negatives)..."
 run_godot_check "variable lod 3" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" variable_lod_3.tscn
 
 echo
-echo ">> [6/16] blocky library on terrain (type channel + baked cube)..."
+echo ">> [6/18] blocky library on terrain (type channel + baked cube)..."
 run_godot_check "blocky terrain" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" blocky_terrain.tscn
 
 echo
-echo ">> [7/16] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
+echo ">> [7/18] voxel tools (buffer/terrain/LOD tools + blocky library terrain)..."
 run_godot_check "voxel tools" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" voxel_tool.tscn
 
 echo
-echo ">> [8/16] instancer streaming on terrain (per-block spawn + unload)..."
+echo ">> [8/18] instancer streaming on terrain (per-block spawn + unload)..."
 run_godot_check "instancer streaming" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_streaming.tscn
 
 echo
-echo ">> [9/16] instancer library (items, mesh levels, removals, edits)..."
+echo ">> [9/18] instancer library (items, mesh levels, removals, edits)..."
 run_godot_check "instancer library" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_library.tscn
 
 echo
-echo ">> [10/16] mesher API (base paddings, transvoxel, cubes, blocky, palette)..."
+echo
+echo ">> [10/18] instancer collision (collider bodies, distance limit, up_mode, fading)..."
+run_godot_check "instancer collision" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" instancer_collision.tscn
+
+echo ">> [11/18] mesher API (base paddings, transvoxel, cubes, blocky, palette)..."
 run_godot_check "mesher api" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" mesher_api.tscn
 
 echo
-echo ">> [11/16] modifiers (sphere and mesh shapes changing a LOD terrain)..."
+echo ">> [12/18] modifiers (sphere and mesh shapes changing a LOD terrain)..."
 run_godot_check "modifiers" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" modifiers.tscn
 
-echo ">> [12/16] LOD terrain API (region extent, look, collision by level, debug draw, scene dump)..."
+echo ">> [13/18] LOD terrain API (region extent, look, collision by level, debug draw, scene dump)..."
 run_godot_check "lod terrain api" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" lod_terrain_api.tscn
 
 echo
-echo ">> [13/16] blocky parity (cube tiles, library, model round trip, raycasts, materials, box mover)..."
+echo ">> [14/18] blocky parity (cube tiles, library, model round trip, raycasts, materials, box mover)..."
 run_godot_check "blocky parity" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" blocky_parity.tscn
 
 echo
-echo ">> [14/16] type library (attributes, ids, lookups, rotations, save and load, terrain)..."
+echo ">> [15/18] type library (attributes, ids, lookups, rotations, save and load, terrain)..."
 run_godot_check "type library" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" type_library.tscn
 
@@ -207,14 +227,19 @@ echo
 # A build without the feature `script-callbacks` has no script classes, and
 # that check cannot even parse: the driver skips it there.
 if "$GODOT" --headless --path "$SCRIPT_DIR" --script has_script_classes.gd 2>/dev/null | grep -q "script-classes: present"; then
-	echo ">> [15/16] script classes (a generator and a stream written in GDScript, called on the paging threads)..."
+	echo ">> [16/18] script classes (a generator and a stream written in GDScript, called on the paging threads)..."
 	run_godot_check "script classes" \
 		"$GODOT" --headless --path "$SCRIPT_DIR" script_classes.tscn
 else
-	echo ">> [15/16] script classes: skipped, this library was built without them (--no-default-features)"
+	echo ">> [16/18] script classes: skipped, this library was built without the script-callbacks feature"
 fi
 
-echo ">> [16/16] persistence (every stored property of every class survives a save and a load)..."
+echo
+echo ">> [17/18] replication (edited blocks of a terrain reach another as byte frames)..."
+run_godot_check "replication" \
+	"$GODOT" --headless --path "$SCRIPT_DIR" replication.tscn
+
+echo ">> [18/18] persistence (every stored property of every class survives a save and a load)..."
 run_godot_check "persistence" \
 	"$GODOT" --headless --path "$SCRIPT_DIR" persistence.tscn
 

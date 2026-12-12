@@ -14,6 +14,10 @@ pub struct VoxelDataMap {
     key_revisions: HashMap<Vector3i, u64>,
     lod_index: u8,
     format: VoxelFormat,
+    /// Counts the changes to the blocks and their flags. A reader that keeps
+    /// a picture of the map compares it to tell whether the map changed since
+    /// it looked, without walking the map.
+    change_stamp: u64,
 }
 
 impl VoxelDataMap {
@@ -31,7 +35,19 @@ impl VoxelDataMap {
             key_revisions: HashMap::new(),
             lod_index,
             format: VoxelFormat::new(),
+            change_stamp: 0,
         }
+    }
+
+    /// How many times the blocks of the map changed since it was made. Only
+    /// equal to itself when nothing changed: a block that came, went or was
+    /// written to each counts, whichever order they came in.
+    pub const fn change_stamp(&self) -> u64 {
+        self.change_stamp
+    }
+
+    fn note_change(&mut self) {
+        self.change_stamp = self.change_stamp.wrapping_add(1);
     }
 
     pub fn create(&mut self, lod_index: u8) {
@@ -61,6 +77,7 @@ impl VoxelDataMap {
 
     pub fn set_format(&mut self, format: VoxelFormat) {
         self.format = format;
+        self.note_change();
     }
 
     pub const fn format(&self) -> &VoxelFormat {
@@ -137,6 +154,9 @@ impl VoxelDataMap {
         voxels: VoxelBuffer,
         overwrite: bool,
     ) -> &mut VoxelDataBlock {
+        if !self.blocks.contains_key(&block_pos) || overwrite {
+            self.note_change();
+        }
         if !self.blocks.contains_key(&block_pos) {
             self.blocks.insert(
                 block_pos,
@@ -154,6 +174,9 @@ impl VoxelDataMap {
     }
 
     pub fn set_empty_block(&mut self, block_pos: Vector3i, overwrite: bool) -> &mut VoxelDataBlock {
+        if !self.blocks.contains_key(&block_pos) || overwrite {
+            self.note_change();
+        }
         if !self.blocks.contains_key(&block_pos) {
             self.blocks
                 .insert(block_pos, VoxelDataBlock::empty(self.lod_index));
@@ -181,6 +204,7 @@ impl VoxelDataMap {
         );
         if !self.blocks.contains_key(&block_pos) || overwrite {
             self.blocks.insert(block_pos, block);
+            self.note_change();
         }
         self.blocks
             .get_mut(&block_pos)
@@ -188,6 +212,9 @@ impl VoxelDataMap {
     }
 
     pub fn remove_block(&mut self, block_pos: Vector3i) -> Option<VoxelDataBlock> {
+        // The flags of the block may have changed while it was held, so its
+        // leaving is a change even where it was already gone.
+        self.note_change();
         self.blocks.remove(&block_pos)
     }
 
@@ -195,7 +222,10 @@ impl VoxelDataMap {
         self.blocks.get(&block_pos)
     }
 
+    /// The block to change. Whatever is done to it counts as a change: the
+    /// map cannot see which flags were set through the reference it gives.
     pub fn get_block_mut(&mut self, block_pos: Vector3i) -> Option<&mut VoxelDataBlock> {
+        self.note_change();
         self.blocks.get_mut(&block_pos)
     }
 
@@ -210,6 +240,7 @@ impl VoxelDataMap {
     }
 
     pub fn clear(&mut self) {
+        self.note_change();
         self.blocks.clear();
         self.key_revisions.clear();
     }
@@ -243,6 +274,7 @@ impl VoxelDataMap {
     }
 
     pub(crate) fn commit_key_revision(&mut self, block_pos: Vector3i, revision: u64) {
+        self.note_change();
         debug_assert_eq!(
             self.key_revision(block_pos).checked_add(1),
             Some(revision),
@@ -253,11 +285,24 @@ impl VoxelDataMap {
 
     #[cfg(test)]
     pub(crate) fn set_key_revision_for_test(&mut self, block_pos: Vector3i, revision: u64) {
+        self.note_change();
         self.key_revisions.insert(block_pos, revision);
     }
 
     pub fn block_positions(&self) -> impl Iterator<Item = Vector3i> + '_ {
         self.blocks.keys().copied()
+    }
+
+    /// Visits every block of the map that is edited and holds voxels, with
+    /// its revision, in one pass over the map.
+    pub fn for_each_edited_block(&self, mut visit: impl FnMut(Vector3i, u64, &VoxelBuffer)) {
+        for (position, block) in &self.blocks {
+            if !block.is_edited() || !block.has_voxels() {
+                continue;
+            }
+            let revision = self.key_revision(*position);
+            visit(*position, revision, block.voxels());
+        }
     }
 
     pub fn is_area_fully_loaded(&self, voxels_box: Box3i) -> bool {
@@ -539,6 +584,9 @@ impl VoxelDataMap {
     }
 
     fn get_or_create_block_at_voxel_pos(&mut self, pos: Vector3i) -> &mut VoxelDataBlock {
+        // Every paste and voxel write goes through here or through
+        // `get_block_mut`, so this is where their changes are counted.
+        self.note_change();
         let block_pos = self.voxel_to_block(pos);
         if !self.blocks.contains_key(&block_pos) {
             let block = self.create_default_block(block_pos);
@@ -648,6 +696,70 @@ mod tests {
     use crate::storage::{
         voxel_buffer::SDF_FAR_OUTSIDE, ChannelDepth, ChannelId, VoxelBuffer, VoxelFormat,
     };
+
+    #[test]
+    fn change_stamp_counts_changes_and_nothing_else() {
+        use crate::storage::VoxelDataBlock;
+        // A reader that keeps a picture of the map (the replication server)
+        // walks it again only when this moves.
+        let mut map = VoxelDataMap::new(0);
+        let start = map.change_stamp();
+        map.set_voxel(5, Vector3i::new(1, 1, 1), 1);
+        let written = map.change_stamp();
+        assert!(written > start);
+        // Reads of every kind leave it where it is.
+        let position = map.block_positions().next().unwrap();
+        let _ = map.get_voxel(Vector3i::new(1, 1, 1), 1);
+        let _ = map.get_voxel_f(Vector3i::new(1, 1, 1), 1);
+        let _ = map.get_block(position);
+        let _ = map.has_block(position);
+        let _ = map.is_area_fully_loaded(Box3i::new(Vector3i::zero(), Vector3i::splat(16)));
+        let _ = map.key_revision_public(position);
+        map.block_positions().for_each(drop);
+        let mut out = VoxelBuffer::with_size(Vector3i::splat(2));
+        map.copy(Vector3i::zero(), &mut out, 1);
+        assert_eq!(map.change_stamp(), written);
+        // A block taken to be changed counts as changed, whichever flag was
+        // set through the reference.
+        map.get_block_mut(position).unwrap();
+        assert!(map.change_stamp() > written);
+        let changed = map.change_stamp();
+        // So does a block that leaves, and one that is put or replaced.
+        map.remove_block(position);
+        assert!(map.change_stamp() > changed);
+        map.set_block(position, VoxelDataBlock::empty(0), false);
+        map.set_block_buffer(position, VoxelBuffer::with_size(Vector3i::splat(16)), true);
+        map.set_empty_block(Vector3i::new(4, 0, 0), false);
+        map.paste(Vector3i::zero(), &out, 1, true);
+        map.clear();
+        assert_eq!(map.block_count(), 0);
+    }
+
+    #[test]
+    fn edited_blocks_are_visited_in_one_pass_with_their_revisions() {
+        let mut map = VoxelDataMap::new(0);
+        let mut voxels = VoxelBuffer::with_size(Vector3i::splat(16));
+        voxels.set_voxel(3, 1, 1, 1, 1);
+        map.set_block_buffer(Vector3i::new(1, 0, 0), voxels.copy_to_owned(), false);
+        map.set_block_buffer(Vector3i::new(2, 0, 0), voxels, false);
+        map.get_block_mut(Vector3i::new(1, 0, 0))
+            .unwrap()
+            .set_edited(true);
+        map.set_key_revision_for_test(Vector3i::new(1, 0, 0), 7);
+        // A block without voxels is skipped, edited or not.
+        map.set_empty_block(Vector3i::new(3, 0, 0), false);
+        map.get_block_mut(Vector3i::new(3, 0, 0))
+            .unwrap()
+            .set_edited(true);
+        let mut visited = Vec::new();
+        map.for_each_edited_block(|position, revision, buffer| {
+            visited.push((position, revision, buffer.size()));
+        });
+        assert_eq!(
+            visited,
+            vec![(Vector3i::new(1, 0, 0), 7, Vector3i::splat(16))]
+        );
+    }
 
     #[test]
     fn block_coordinate_conversions_match_cpp_negative_arithmetic_shift() {

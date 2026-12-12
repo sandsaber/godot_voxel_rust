@@ -630,7 +630,6 @@ fn intentionally_omitted_subsystems_remain_deferred() {
         "VoxelGeneratorMultipassCB",
         "VoxelToolMultipassGenerator",
         "VoxelStreamSQLite",
-        "VoxelInstancerRigidBody",
     ] {
         assert_eq!(statuses.get(name), Some(&"deferred"), "{name}");
     }

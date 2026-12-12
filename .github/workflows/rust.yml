@@ -1,9 +1,11 @@
 name: Rust
 
-# In-dev: PRs only run the cheap workspace gate. Godot smoke and Android
-# are still flaky around GDExtension loading; run them from Actions →
-# "Rust" → Run workflow when you want the full check.
+# A push to a working branch, or a pull request, runs the cheap workspace
+# gate. The Godot smoke tests and the Android build run from Actions →
+# "Rust" → Run workflow.
 on:
+  push:
+    branches: [master, "hardening/**"]
   pull_request:
   workflow_dispatch:
 
@@ -17,7 +19,7 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  ANDROID_NDK_VERSION: 29.0.14206865
+  ANDROID_NDK_VERSION: 30.0.16248370
 
 jobs:
   verify:
@@ -49,6 +51,13 @@ jobs:
 
       - name: Run clippy (deny warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Script callbacks (opt-in feature)
+        # The script classes are left out of a default build; their code still
+        # has to build, lint and pass its tests with the feature on.
+        run: |
+          cargo clippy --locked -p voxel-gdext --all-targets --features script-callbacks -- -D warnings
+          cargo test --locked -p voxel-gdext --features script-callbacks
 
       - name: Release build
         run: cargo build --locked --workspace --release
@@ -86,7 +95,7 @@ jobs:
       - name: Install Godot 4.7 (headless)
         run: |
           set -euo pipefail
-          GODOT_VERSION="4.7.1"
+          GODOT_VERSION="4.7.2"
           ARCHIVE="Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
           wget -q "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/${ARCHIVE}"
           unzip -q "${ARCHIVE}" -d godot-bin
@@ -95,8 +104,10 @@ jobs:
           sudo mv "godot-bin/Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
           godot --version
 
-      - name: Run Godot smoke tests (7 scenes)
-        run: ./voxel-gdext/smoke_test/run_smoke_test.sh
+      - name: Run Godot smoke tests (18 checks)
+        # A plain build leaves out the two script classes; the driver skips
+        # their check. `--script-callbacks` builds with them and runs all 18.
+        run: ./voxel-gdext/smoke_test/run_smoke_test.sh --script-callbacks
 
   android-smoke:
     if: github.event_name == 'workflow_dispatch'
