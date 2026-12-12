@@ -455,16 +455,15 @@ fn validate_behavioral_reference(reference: &str) -> Result<(), String> {
 
 fn validate_complete_behavioral_tests(manifest: &Value) -> Result<(), String> {
     for class in array(field(manifest, "classes")) {
-        if string(field(class, "status")) != "complete" {
-            continue;
-        }
         let tests = array(field(class, "behavioral_tests"));
-        if tests.is_empty() {
+        if string(field(class, "status")) == "complete" && tests.is_empty() {
             return Err(format!(
                 "{} is complete but has no executable behavioral test",
                 string(field(class, "name"))
             ));
         }
+        // Every reference resolves, whatever the status of the class: a test
+        // that is named and is not there says nothing.
         for test in tests {
             let reference = string(test);
             validate_behavioral_reference(reference)?;

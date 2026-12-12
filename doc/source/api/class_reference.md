@@ -2,8 +2,8 @@
 
 Every class the extension registers (81), with the members Godot
 sees. This page is rendered from the registered API, so it cannot drift from the
-code. Against upstream `44ef4bf1`: 41 classes are complete,
-25 partial, 1 deferred, and 14 exist
+code. Against upstream `44ef4bf1`: 42 classes are complete,
+24 partial, 1 deferred, and 14 exist
 only in this port.
 
 Classes have the names upstream gives them. Classes of the port cannot inherit
@@ -1120,7 +1120,7 @@ A terrain from a graph of nodes: the main function `get_main_function` hands out
 
 ### VoxelGraphFunction
 
-Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+Inherits `Resource`. **Complete**: it has every member upstream gives it.
 
 The graph a script edits, node by node and wire by wire: typed nodes, their parameters, and function nodes calling other functions. A generator generates from its main one.
 
@@ -1183,9 +1183,9 @@ The graph a script edits, node by node and wire by wire: typed nodes, their para
 
 **Constants**
 
-`NODE_ABS = 11`, `NODE_ADD = 5`, `NODE_CLAMP = 20`, `NODE_COMMENT = 50`, `NODE_CONSTANT = 0`, `NODE_CURVE = 25`, `NODE_CUSTOM_INPUT = 52`, `NODE_CUSTOM_OUTPUT = 53`, `NODE_DISTANCE_2D = 18`, `NODE_DISTANCE_3D = 19`, `NODE_DIVIDE = 8`, `NODE_EXPRESSION = 46`, `NODE_FAST_NOISE_2D = 39`, `NODE_FAST_NOISE_2_2D = 57`, `NODE_FAST_NOISE_2_3D = 58`, `NODE_FAST_NOISE_3D = 40`, `NODE_FAST_NOISE_GRADIENT_2D = 41`, `NODE_FAST_NOISE_GRADIENT_3D = 42`, `NODE_FLOOR = 10`, `NODE_FRACT = 13`, `NODE_FUNCTION = 51`, `NODE_IMAGE_2D = 29`, `NODE_INPUT_SDF = 49`, `NODE_INPUT_X = 1`, `NODE_INPUT_Y = 2`, `NODE_INPUT_Z = 3`, `NODE_MAX = 17`, `NODE_MIN = 16`, `NODE_MIX = 22`, `NODE_MULTIPLY = 7`, `NODE_NOISE_2D = 27`, `NODE_NOISE_3D = 28`, `NODE_NORMALIZE_3D = 38`, `NODE_OUTPUT_SDF = 4`, `NODE_OUTPUT_SINGLE_TEXTURE = 45`, `NODE_OUTPUT_WEIGHT = 43`, `NODE_POW = 48`, `NODE_POWI = 47`, `NODE_RELAY = 54`, `NODE_REMAP = 23`, `NODE_SDF_BOX = 31`, `NODE_SDF_PLANE = 30`, `NODE_SDF_PREVIEW = 34`, `NODE_SDF_SMOOTH_SUBTRACT = 37`, `NODE_SDF_SMOOTH_UNION = 36`, `NODE_SDF_SPHERE = 32`, `NODE_SDF_SPHERE_HEIGHTMAP = 35`, `NODE_SDF_TORUS = 33`, `NODE_SELECT = 26`, `NODE_SIN = 9`, `NODE_SMOOTHSTEP = 24`, `NODE_SPOTS_2D = 55`, `NODE_SPOTS_3D = 56`, `NODE_SQRT = 12`, `NODE_STEPIFY = 14`, `NODE_SUBTRACT = 6`, `NODE_TYPE_COUNT = 59`, `NODE_WRAP = 15`
+`NODE_ABS = 11`, `NODE_ADD = 5`, `NODE_CLAMP = 20`, `NODE_CLAMP_C = 21`, `NODE_COMMENT = 50`, `NODE_CONSTANT = 0`, `NODE_CURVE = 25`, `NODE_CUSTOM_INPUT = 52`, `NODE_CUSTOM_OUTPUT = 53`, `NODE_DISTANCE_2D = 18`, `NODE_DISTANCE_3D = 19`, `NODE_DIVIDE = 8`, `NODE_EXPRESSION = 46`, `NODE_FAST_NOISE_2D = 39`, `NODE_FAST_NOISE_2_2D = 57`, `NODE_FAST_NOISE_2_3D = 58`, `NODE_FAST_NOISE_3D = 40`, `NODE_FAST_NOISE_GRADIENT_2D = 41`, `NODE_FAST_NOISE_GRADIENT_3D = 42`, `NODE_FLOOR = 10`, `NODE_FRACT = 13`, `NODE_FUNCTION = 51`, `NODE_IMAGE_2D = 29`, `NODE_INPUT_SDF = 49`, `NODE_INPUT_X = 1`, `NODE_INPUT_Y = 2`, `NODE_INPUT_Z = 3`, `NODE_MAX = 17`, `NODE_MIN = 16`, `NODE_MIX = 22`, `NODE_MULTIPLY = 7`, `NODE_NOISE_2D = 27`, `NODE_NOISE_3D = 28`, `NODE_NORMALIZE_3D = 38`, `NODE_OUTPUT_SDF = 4`, `NODE_OUTPUT_SINGLE_TEXTURE = 45`, `NODE_OUTPUT_TYPE = 44`, `NODE_OUTPUT_WEIGHT = 43`, `NODE_POW = 48`, `NODE_POWI = 47`, `NODE_RELAY = 54`, `NODE_REMAP = 23`, `NODE_SDF_BOX = 31`, `NODE_SDF_PLANE = 30`, `NODE_SDF_PREVIEW = 34`, `NODE_SDF_SMOOTH_SUBTRACT = 37`, `NODE_SDF_SMOOTH_UNION = 36`, `NODE_SDF_SPHERE = 32`, `NODE_SDF_SPHERE_HEIGHTMAP = 35`, `NODE_SDF_TORUS = 33`, `NODE_SELECT = 26`, `NODE_SIN = 9`, `NODE_SMOOTHSTEP = 24`, `NODE_SPOTS_2D = 55`, `NODE_SPOTS_3D = 56`, `NODE_SQRT = 12`, `NODE_STEPIFY = 14`, `NODE_SUBTRACT = 6`, `NODE_TYPE_COUNT = 59`, `NODE_WRAP = 15`
 
-**This port's own:** `compile_and_sample(x: float, y: float, z: float) -> float`
+**This port's own:** `compile_and_sample(x: float, y: float, z: float) -> float`, `NODE_CLAMP_C`, `NODE_OUTPUT_TYPE`
 
 
 ### VoxelGeneratorMultipass

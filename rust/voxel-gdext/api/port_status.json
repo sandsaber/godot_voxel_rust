@@ -12,8 +12,8 @@
   "deferred": "The canonical feature is intentionally unavailable or has no functional binding yet."
  },
  "status_counts": {
-  "complete": 41,
-  "partial": 25,
+  "complete": 42,
+  "partial": 24,
   "deferred": 7
  },
  "classes": [
@@ -29,8 +29,7 @@
    ],
    "behavioral_tests": [
     "rust/voxel-gdext/src/resources3.rs#fastnoise2_constants_match_pinned_enum_values",
-    "rust/voxel-gdext/src/resources3.rs#fastnoise2_remap_transforms_output_range",
-    "rust/voxel-gdext/src/resources3.rs#fastnoise2_terrace_smoothness_extremes",
+    "rust/voxel-gdext/src/resources3.rs#fastnoise2_generate_image_normalization_uses_observed_range",
     "rust/voxel-gdext/smoke_test/api_test.gd#fastnoise2_generate_image_writes_pixels",
     "rust/voxel-gdext/src/resources3.rs#fastnoise2_config_carries_every_setting_to_the_engine",
     "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes"
@@ -406,7 +405,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelGeneratorGraph",
-   "evidence": "Pinned surface registered: get_main_function, clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range through the core's interval analysis (which bounds a noise node over a box by what the noise can give there, not by its whole range), raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, the two sphere bakes (bake_sphere_bumpmap and bake_sphere_normalmap sample the SDF on a sphere in panorama projection, one row of the image as one graph slice, in voxel-core), the node_name_changed signal and the stored graph_data. The graph is the generator's main VoxelGraphFunction: what a script builds through get_main_function(), and what the port's first model builds (add_node, add_expression_node, add_image2d_node, get_graph_json, set_graph_json), are the same nodes. An empty graph generates a sphere of radius 32 at the origin; one that does not lower generates nothing and says which node. use_xz_caching is wired to the core XZ-prefix cache flag with output-equivalence tested. Honest partial: debug_block_clipping, sdf_clip_threshold, subdivision_size, texture_mode, use_optimized_execution_map and use_subdivision are stored with their pinned defaults but steer nothing, pending core block clipping, subdivision range analysis, texture outputs and the execution map.",
+   "evidence": "Pinned surface registered: get_main_function, clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range through the core's interval analysis (which bounds each node over a box by what it can give there), raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, the two sphere bakes, the node_name_changed signal and the stored graph_data. The graph is the generator's main VoxelGraphFunction: what a script builds through get_main_function(), and what the port's first model builds (add_node, add_expression_node, add_image2d_node, get_graph_json, set_graph_json), are the same nodes. An empty graph generates a sphere of radius 32 at the origin; one that does not lower generates nothing and says which node. The generator writes every output of a graph: the SDF, a type, a single texture or weights by layer, in Mixel4 or in Single mode. Upstream's performance tuning reaches it: a section of a block whose range lies beyond sdf_clip_threshold is filled without sampling, in sections of subdivision_size when use_subdivision is on, with the parts that read only X and Z cached when use_xz_caching is on, and debug_block_clipping fills them the other way round; the properties are shared with the generator a terrain holds, so one changed while the terrain runs holds from the next block on. Honest partial: use_optimized_execution_map is stored with its pinned default but steers nothing (the compiled graph leaves out the nodes no output reads, and skips none per area).",
    "source_paths": [
     "upstream:doc/classes/VoxelGeneratorGraph.xml",
     "rust/voxel-gdext/src/voxel_buffer.rs",
@@ -425,7 +424,11 @@
     "rust/voxel-gdext/smoke_test/graph_function.gd#terrain_generates_from_the_graph",
     "rust/voxel-gdext/smoke_test/graph_function.gd#first_model",
     "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_graph_sphere_bakes",
-    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes"
+    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#block_clipping",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#tuning_holds_for_the_terrain",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#other_outputs",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#blocky_terrain_from_a_graph"
    ]
   },
   {
@@ -531,10 +534,10 @@
   },
   {
    "name": "VoxelGraphFunction",
-   "status": "partial",
+   "status": "complete",
    "binding_state": "registered",
    "registered_name": "VoxelGraphFunction",
-   "evidence": "The pinned surface is registered and checked in Godot: 32 methods, the stored graph_data, input_definitions and output_definitions, the node_name_changed and compiled signals, and 58 node type constants. The graph is the core's typed node model (rust/voxel-core/src/generators/graph/function.rs): 59 node types in upstream's order with ids from 1, upstream's rules for wires, cycles and names, parameters, named expression inputs, custom IO definitions and function nodes calling other functions, lowered to the runtime graph that generates terrain. The noise nodes give what their resources give: the port's noise and Godot's, FastNoise2 with its terrace and remap, a gradient (the moved position, an axis at a time) and the spots, and the range a noise node has over a box is what the noise can give there. graph_data is upstream's format, version 2, and round-trips through a save and a load with the function a node calls as a sub-resource. A handler of either signal may read the function and its generator while the signal is emitted. Honest partial: one node type is listed but does not lower yet, SdfSphereHeightmap. Two differences are kept on purpose: a definition set by hand stays where upstream picks both anew from the nodes at every compile, with a side left empty picked from the nodes; and a parameter of another kind is refused and reported where upstream stores it and reads zero. compile_and_sample is a port extra: upstream binds no compile method.",
+   "evidence": "The pinned surface is registered and checked in Godot: 32 methods, the stored graph_data, input_definitions and output_definitions, the node_name_changed and compiled signals, and the 58 node type constants upstream binds. The graph is the core's typed node model (rust/voxel-core/src/generators/graph/function.rs): 59 node types in upstream's order with ids from 1, upstream's rules for wires, cycles and names, parameters, named expression inputs, custom IO definitions and function nodes calling other functions, lowered to the runtime graph that generates terrain. Every node type lowers and is computed: the noise nodes give what their resources give (the port's noise and Godot's, FastNoise2 with its terrace and remap, a gradient and the spots, each with a range over a box), the sphere heightmap lifts a sphere by an image, and the outputs other than the SDF (a type, a single texture, weights by layer) follow upstream's rules and are written in blocks and in a blocky terrain. graph_data is upstream's format, version 2, and round-trips through a save and a load with the function a node calls as a sub-resource. A handler of either signal may read the function and its generator while the signal is emitted. Differences kept on purpose: a definition set by hand stays where upstream picks both anew from the nodes at every compile, with a side left empty picked from the nodes; a parameter of another kind is refused and reported where upstream stores it and reads zero; a second OutputSingleTexture is reported with its own message where upstream repeats the type output's; two constants of upstream's enum that its binding leaves out are bound (NODE_OUTPUT_TYPE and NODE_CLAMP_C), so a script can name every node type; and compile_and_sample is a port extra: upstream binds no compile method.",
    "source_paths": [
     "upstream:doc/classes/VoxelGraphFunction.xml",
     "rust/voxel-gdext/src/graph_function.rs",
@@ -549,7 +552,10 @@
     "rust/voxel-gdext/smoke_test/graph_function.gd#graph_data_round_trips",
     "rust/voxel-gdext/smoke_test/graph_function.gd#terrain_generates_from_the_graph",
     "rust/voxel-gdext/smoke_test/graph_function.gd#first_model",
-    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes"
+    "rust/voxel-gdext/smoke_test/graph_function.gd#noise_nodes",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#sphere_heightmap",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#other_outputs",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#blocky_terrain_from_a_graph"
    ]
   },
   {
@@ -696,7 +702,7 @@
    "behavioral_tests": [
     "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_ready",
     "rust/voxel-gdext/smoke_test/variable_lod_3.gd#_process",
-    "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[variable_lod_3] building 3-LOD VoxelLodTerrain",
+    "rust/voxel-gdext/smoke_test/variable_lod_3.tscn#[node name=\"Root\" type=\"Node3D\"]",
     "rust/voxel-gdext/smoke_test/modifiers.gd#sphere_modifiers",
     "rust/voxel-gdext/smoke_test/modifiers.gd#large_modifier_spreads_over_frames",
     "rust/voxel-gdext/smoke_test/lod_terrain_api.gd#_ready",

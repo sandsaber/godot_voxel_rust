@@ -139,9 +139,12 @@ tasks.
 - [x] Wire `ExpressionNode` / `Image2D` into the graph runtime (`add_expression_node`, `add_image2d_node`)
 - [x] Visual GraphEdit addon: apply/compile against `add_node` / `compile_and_sample`
 - [x] `VoxelGraphFunction` with upstream's 32 methods, 3 properties, 2 signals and 58 constants, and `get_main_function()`: the graph is the generator's main function, in upstream's `graph_data` format
+- [x] Every node type is computed, the last being `SdfSphereHeightmap`; the outputs other than the SDF (type, single texture, weights by layer, in both texture modes); the performance tuning of the generator: a block far from the surface is filled without sampling, in sections, and the properties hold while a terrain runs
+- [x] Two node type constants upstream's enum has but its binding leaves out are bound (`NODE_OUTPUT_TYPE`, `NODE_CLAMP_C`)
 
-Leftover: one node type is listed but not computed (`SdfSphereHeightmap`); the
-generator's six performance properties are stored but steer nothing; the
+Leftover: `use_optimized_execution_map` is stored but steers nothing (the
+compiled graph leaves out the nodes no output reads, and skips none per
+area); the
 generator lowers its graph again on every call of `generate_block`,
 `compile_and_sample`, `raycast_sdf_approx`, `generate_image_from_sdf` and
 the bakes (about 25 µs a block and 3 µs a sample in a debug build, for a
@@ -232,11 +235,13 @@ the plan):
 - [x] **Stage 1 — Generators & noise** ✅ (7 of 11 flipped `complete`:
       VoxelGenerator, Flat, Noise, Heightmap, Image, Waves, ZN_SpotNoise —
       the latter with upstream-identical spot math. The 4 remaining
-      `partial` carried recorded structural blockers: VoxelGeneratorGraph (six
-      performance properties that steer nothing; its panorama bakes and
-      `get_main_function` came since), VoxelGraphFunction (node types not
-      computed; its typed node model and its noise nodes came since, one is
-      left), FastNoise2 (the FastNoiseLite engine stands in for the C++
+      `partial` carried recorded structural blockers: VoxelGeneratorGraph (its
+      performance properties were stored; its panorama bakes and
+      `get_main_function` came since, then every property but
+      `use_optimized_execution_map` reached the generator, and it writes
+      every output of a graph), VoxelGraphFunction (node types were not
+      computed; its typed node model, its noise nodes, the sphere heightmap
+      and the other outputs came since, and it is `complete` now), FastNoise2 (the FastNoiseLite engine stands in for the C++
       FastNoise2, and encoded node trees are stored), ZN_FastNoiseLite
       (`warp_noise` needed ZN_FastNoiseLiteGradient; both came `complete`
       since, with VoxelGeneratorNoise2D, their engine giving the bits of the

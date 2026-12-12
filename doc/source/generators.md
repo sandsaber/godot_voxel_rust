@@ -175,7 +175,81 @@ terrain.set_generator(graph)   # a sphere of radius 8 at the origin
   a node that cannot be lowered generates nothing, and `compile()` names the
   node.
 
-One node type is listed but not computed yet: `SdfSphereHeightmap`.
+### Every node type is computed
+
+The last node type the port listed without computing it is
+`SdfSphereHeightmap`: the distance to a sphere whose surface a heightmap
+lifts, read in panoramic projection, which is how a planet is made from an
+equirectangular map. Its `image` is an `Image`; `radius` is 10 and `factor`
+is 1 by default. Far enough from the surface the image is not read, as in
+upstream. An image node's range over a box is what its pixels hold over the
+area the box reaches, so a block over one flat part of a heightmap is filled
+without a sample.
+
+### The other outputs
+
+A graph writes more than its SDF:
+
+- `OutputType` writes its input, rounded, into the Type channel. A graph
+  with a type output and no SDF output is valid, and with
+  `VoxelMesherBlocky` it makes a blocky terrain from a graph.
+- `OutputSingleTexture` writes the index of the voxel's only texture.
+- Up to sixteen `OutputWeight` nodes write the weight of their `layer`.
+
+`texture_mode` says how the texture outputs are stored.
+`TEXTURE_MODE_MIXEL4`, the default, keeps four indices and four weights of 4
+bits in the Indices and Weights channels; `TEXTURE_MODE_SINGLE` keeps the
+layer of the highest weight. Where a block comes out air the texture outputs
+are skipped: there is no matter to give a texture to. The rules are
+upstream's: one SDF output, one type output, and either weight outputs, each
+on its own layer, or one single texture. An SDF or a type output is
+required, and `compile()` says so when there is none.
+
+```gdscript
+# A blocky planet: one type within 6 of the origin, another within 16, and
+# air around. A select gives its first input where the value tested is
+# below its threshold, and its second elsewhere.
+var small: int = function.create_node(function.NODE_SDF_SPHERE, Vector2.ZERO, 0)
+function.set_node_default_input_by_name(small, "radius", 6.0)
+var big: int = function.create_node(function.NODE_SDF_SPHERE, Vector2.ZERO, 0)
+function.set_node_default_input_by_name(big, "radius", 16.0)
+var shell: int = function.create_node(function.NODE_SELECT, Vector2.ZERO, 0)
+function.set_node_default_input(shell, 0, 2.0)
+function.set_node_default_input(shell, 1, 0.0)
+function.add_connection(big, 0, shell, 2)
+var core: int = function.create_node(function.NODE_SELECT, Vector2.ZERO, 0)
+function.set_node_default_input(core, 0, 1.0)
+function.add_connection(small, 0, core, 2)
+function.add_connection(shell, 0, core, 1)
+var output: int = function.create_node(function.NODE_OUTPUT_TYPE, Vector2.ZERO, 0)
+function.add_connection(core, 0, output, 0)
+```
+
+Two node type constants are bound that upstream's enum has but its binding
+leaves out: `NODE_OUTPUT_TYPE`, without which a script could not name the
+type output, and `NODE_CLAMP_C`.
+
+### Performance tuning
+
+The properties under "Performance Tuning" reach the generator, and one
+changed while a terrain runs holds from the next block on:
+
+- `sdf_clip_threshold` (1.5): a section of a block whose SDF range lies
+  entirely beyond it, times the LOD stride, is filled with one value, 100 or
+  -100, without a sample. The consequence is upstream's: a tool that assumes
+  a coherent SDF misbehaves where the clipping starts. A high value turns it
+  off.
+- `use_subdivision` and `subdivision_size` (on, 16): a block whose size is a
+  multiple of the size is analysed in sections of it, so that a block the
+  surface crosses still has its far parts filled.
+- `use_xz_caching` (on): the parts of the graph that read only X and Z are
+  computed on the first slice of a section and kept for the next ones.
+- `debug_block_clipping` (off): the clipped sections are filled the other
+  way round, so that they show.
+- `texture_mode`, above.
+
+`use_optimized_execution_map` is stored and steers nothing: the port leaves
+out the nodes no output reads, and skips none per area.
 
 ### The noise nodes
 

@@ -155,8 +155,11 @@ resources a node takes, function nodes calling sub-functions, the graph saved
 with its resource, the signals a handler may answer by reading the function,
 a terrain generated from it, the noise nodes giving what their resources
 give (the port's noise and Godot's, which are the same bits, a gradient,
-`FastNoise2` and the spots) with the range each has over a box, and the
-port's first model of a graph on the same nodes), `mesher_api.tscn` (mesher build/material/palette behavior and
+`FastNoise2` and the spots) with the range each has over a box, the sphere
+heightmap, the outputs other than the SDF (a type, a single texture, weights
+in both texture modes, and a blocky terrain from a graph), the performance
+tuning on a generator and changed while a terrain runs, and the port's first
+model of a graph on the same nodes), `mesher_api.tscn` (mesher build/material/palette behavior and
 `VoxelRaycastResult` members), `instancer_library.tscn` (an instancer taking
 its items from a `VoxelInstanceLibrary`: mesh levels of detail, removals,
 edits under the instances, its debug draw and scene dump),
