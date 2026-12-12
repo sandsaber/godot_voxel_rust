@@ -124,7 +124,10 @@ explicit port; the pilot branch is retired.
   check fails too when a terrain of its scene could not shut down.
 - Not verified: a run on an Android device, and the iOS, macOS and Windows
   builds. The checks run headless on Linux, in Godot 4.7.2. The Android
-  libraries build with NDK r30.
+  libraries build with NDK r30. CI on GitHub runs nothing: its four workflows
+  (`Rust`, `Rust TSan`, `Rust Fuzz`, `Rust Audit`) are disabled there since
+  2026-11-29, and a push starts none of them. What they would run is what was
+  run here.
 - Upstream's commits after the pin were reviewed on 2026-12-12. The one that
   changes the engine, `5c13111d` (nothing loads until a viewer is there; a
   task with no viewer is as far as one gets), is ported, and the first is

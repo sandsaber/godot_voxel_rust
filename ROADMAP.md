@@ -183,6 +183,11 @@ transforms) are skipped non-fatally, matching upstream's
 - [x] Delete leftover C++ scons workflows
 - [x] Make `verify` a required status check on `master`
 
+On GitHub the four workflows (`Rust`, `Rust TSan`, `Rust Fuzz`, `Rust
+Audit`) are disabled since 2026-11-29: none of the above runs on a push or a
+schedule there, and `master` still asks for `verify`, which only `Rust`
+gives. Enabling them is the owner's call.
+
 ## R9 — Canonical API completion (machine-checked) 🟡
 
 **The standing goal after the Wave 3 port.** The tracker is

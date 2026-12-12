@@ -232,9 +232,11 @@ driver runs.
   in release, the feature makes the smallest calls (`VoxelBuffer.get_voxel`,
   `set_voxel`) go from 0.04 µs to about 0.15 µs and a script filling a 16³
   block voxel by voxel from 0.13 ms to 0.7 ms, while the brushes and the
-  array APIs, which do their work in Rust, stay within 15%. Code under the
-  feature is built, linted and tested by CI with the feature on, and the
-  smoke driver runs its scene with `--script-callbacks`.
+  array APIs, which do their work in Rust, stay within 15%. The CI workflow
+  (`.github/workflows/rust.yml`) builds, lints and tests code under the
+  feature with it on, and the smoke driver runs its scene with
+  `--script-callbacks`. On GitHub the workflows are disabled (since
+  2026-11-29), so a push starts none of them: run the commands of this file.
 
 - **No `unsafe`** in `voxel-core` production code (`#![deny(unsafe_op_in_unsafe_fn)]`;
   the only `unsafe` is in test helpers and `voxel-gdext`'s required
