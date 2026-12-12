@@ -110,12 +110,21 @@ func _ready() -> void:
 
 	# 8. Name-like properties: `VoxelInstanceLibraryItem.name` is the
 	# upstream property (with `set_item_name`/`get_item_name` accessors) and
-	# `VoxelBlockyType.unique_name` its canonical counterpart.
+	# `VoxelBlockyType.unique_name` its canonical counterpart. A
+	# `VoxelGraphFunction` has no name of its own upstream; its nodes have.
 	var graph_function: Resource = ClassDB.instantiate("VoxelGraphFunction")
 	_ok(graph_function != null, "VoxelGraphFunction instantiated")
 	if graph_function:
-		graph_function.set_name("smoke_function")
-		_ok(graph_function.get_name() == "smoke_function", "VoxelGraphFunction name round-trips via class accessors")
+		var graph_node: int = graph_function.create_node(graph_function.NODE_INPUT_X, Vector2.ZERO, 0)
+		graph_function.set_node_name(graph_node, "smoke_node")
+		_ok(
+			graph_node == 1 and graph_function.get_node_name(graph_node) == "smoke_node",
+			"VoxelGraphFunction names a node it created"
+		)
+		_ok(
+			graph_function.has_method("get_main_function") == false and graph_function.has_signal("node_name_changed"),
+			"VoxelGraphFunction registers its signal, and no method of the generator"
+		)
 	var instance_item: Resource = ClassDB.instantiate("VoxelInstanceLibraryItem")
 	_ok(instance_item != null, "VoxelInstanceLibraryItem instantiated")
 	if instance_item:

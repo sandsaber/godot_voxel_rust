@@ -14,6 +14,7 @@ mod blocky_types;
 mod debug_draw;
 mod editor;
 mod generators;
+mod graph_function;
 mod instancer_body;
 mod resources;
 mod resources2;

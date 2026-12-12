@@ -57,7 +57,7 @@ GLOSSES = {
     "VoxelGeneratorNoise": "A terrain from a 3D noise: `height_start` and `height_range` pick an isosurface of it.",
     "VoxelGeneratorImage": "A terrain whose heights are the red channel of an image.",
     "VoxelGeneratorHeightmap": "A terrain from a heightmap a script provides.",
-    "VoxelGeneratorGraph": "A terrain from a graph of nodes, built by script or loaded from the graph editor.",
+    "VoxelGeneratorGraph": "A terrain from a graph of nodes: the main function `get_main_function` hands out, built node by node, or with the port's first model of a graph (`add_node`, `get_graph_json`).",
     "VoxelGeneratorMultipass": "Generators applied one after the other in passes. It is not the deferred `VoxelGeneratorMultipassCB` of upstream.",
     "FastNoise2": "The noise of FastNoise2, sampled in 2D and 3D and as an image.",
     "ZN_FastNoiseLite": "The noise of FastNoiseLite, with the settings of upstream's own copy of it.",
@@ -103,7 +103,7 @@ GLOSSES = {
     "VoxelToolLodTerrain": "The tool of a `VoxelLodTerrain`.",
     "VoxelBoxMover": "Tells how far a box-shaped character may move without crossing a voxel box.",
     "VoxelAStarGrid3D": "A* pathfinding for agents walking on blocky terrain.",
-    "VoxelGraphFunction": "A function of the graph editor: a name, and a graph that compiles and samples.",
+    "VoxelGraphFunction": "The graph a script edits, node by node and wire by wire: typed nodes, their parameters, and function nodes calling other functions. A generator generates from its main one.",
     "VoxelGraphNode": "The type of a node of a graph.",
     "VoxelGraphConnection": "A connection between two ports of a graph.",
     "VoxelGraphPreview": "The resolution of a preview of a graph.",
@@ -129,7 +129,7 @@ GROUPS = [
     ("Generators", [
         "VoxelGenerator", "VoxelGeneratorFlat", "VoxelGeneratorWaves", "VoxelGeneratorNoise2D",
         "VoxelGeneratorNoise", "VoxelGeneratorImage", "VoxelGeneratorHeightmap",
-        "VoxelGeneratorGraph", "VoxelGeneratorMultipass", "FastNoise2", "ZN_FastNoiseLite",
+        "VoxelGeneratorGraph", "VoxelGraphFunction", "VoxelGeneratorMultipass", "FastNoise2", "ZN_FastNoiseLite",
         "ZN_FastNoiseLiteGradient", "ZN_SpotNoise", "NoisePattern2D",
     ]),
     ("Meshers", [
@@ -158,7 +158,7 @@ GROUPS = [
         "VoxelBoxMover", "VoxelAStarGrid3D",
     ]),
     ("Graph and editor helpers", [
-        "VoxelGraphFunction", "VoxelGraphNode", "VoxelGraphConnection", "VoxelGraphPreview",
+        "VoxelGraphNode", "VoxelGraphConnection", "VoxelGraphPreview",
         "VoxelGraphNodesDocData", "VoxelGraphEditorWindow", "ZN_Curve", "VoxelVoxLoader",
         "VoxelAboutWindow", "VoxelEditorCameraCache",
     ]),
@@ -172,6 +172,14 @@ ENGINE_INHERITED = {
     "cast_shadow", "get_cast_shadow", "set_cast_shadow",
     "gi_mode", "get_gi_mode", "set_gi_mode",
     "render_layers_mask", "get_render_layers_mask", "set_render_layers_mask",
+}
+
+# `graph_data` and its accessors, which upstream registers on both graph
+# classes with `PROPERTY_USAGE_INTERNAL`. Godot's doc generator leaves such a
+# property out of the class XML, so the pinned reference lacks what is
+# upstream's.
+INTERNAL_UPSTREAM = {
+    "graph_data", "_get_graph_data", "_set_graph_data",
 }
 
 
@@ -288,11 +296,16 @@ def render_class(name: str, registered: dict, classes: dict, statuses: dict) -> 
     port_only = [
         method_line(key, value)
         for key, value in registered["methods"].items()
-        if key not in expected["methods"] and key not in upstream_accessors and key not in ENGINE_INHERITED
+        if key not in expected["methods"]
+        and key not in upstream_accessors
+        and key not in ENGINE_INHERITED
+        and key not in INTERNAL_UPSTREAM
     ]
     port_only += [
         f"`{key}`" for key in properties
-        if key not in expected["properties"] and key not in ENGINE_INHERITED
+        if key not in expected["properties"]
+        and key not in ENGINE_INHERITED
+        and key not in INTERNAL_UPSTREAM
     ]
     port_only += [f"`{key}(...)`" for key in registered["signals"] if key not in expected["signals"]]
     port_only += [f"`{key}`" for key in registered["constants"] if key not in expected["constants"]]

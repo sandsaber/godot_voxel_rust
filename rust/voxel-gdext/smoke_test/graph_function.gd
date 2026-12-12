@@ -1,0 +1,696 @@
+extends Node3D
+## A graph built the way upstream's `VoxelGraphFunction` builds one: typed
+## nodes, wires between their ports, parameters, and function nodes that call
+## other functions. The generator generates from that graph, the graph saves
+## with its resource, and the port's first model of a graph still works on the
+## same nodes.
+## Exits with code 0 on success, 1 on any failure.
+
+const DIRECTORY := "user://graph_function/"
+## Frames a terrain gets to load the area around its viewer.
+const SETTLE_FRAMES := 30
+const SETTLE_ROUNDS := 20
+
+var failures := 0
+
+
+func _ok(cond: bool, msg: String) -> void:
+	if cond:
+		print("  PASS: ", msg)
+	else:
+		print("  FAIL: ", msg)
+		failures += 1
+
+
+func _near(a: float, b: float, eps := 1e-4) -> bool:
+	return absf(a - b) <= eps
+
+
+## The `name` of every entry of an array of `{name: …}`.
+func _names(entries: Variant) -> PackedStringArray:
+	var out: PackedStringArray = []
+	for entry in entries:
+		out.append(str(entry.get("name")))
+	return out
+
+
+func _ready() -> void:
+	print("=== voxel-gdext graph function test ===")
+	node_types()
+	nodes_and_wires()
+	parameters()
+	resources()
+	function_nodes()
+	graph_data_round_trips()
+	await terrain_generates_from_the_graph()
+	first_model()
+	var left := DirAccess.get_files_at(DIRECTORY)
+	for file in left:
+		DirAccess.remove_absolute(DIRECTORY + file)
+	print("=== result: %d failure(s) ===" % failures)
+	get_tree().quit(1 if failures > 0 else 0)
+
+
+## What the node types are, as upstream lists them.
+func node_types() -> void:
+	var function := VoxelGraphFunction.new()
+	_ok(function.get_node_type_count() == 59, "59 node types are listed")
+	_ok(
+		function.NODE_CONSTANT == 0
+		and function.NODE_OUTPUT_SDF == 4
+		and function.NODE_INPUT_SDF == 49
+		and function.NODE_FUNCTION == 51
+		and function.NODE_FAST_NOISE_2_3D == 58
+		and function.NODE_TYPE_COUNT == 59,
+		"the node type ids are upstream's"
+	)
+	var sphere: Dictionary = function.get_node_type_info(function.NODE_SDF_SPHERE)
+	_ok(sphere.get("name") == "SdfSphere", "a type is known by its name")
+	_ok(
+		_names(sphere.get("inputs")) == PackedStringArray(["x", "y", "z", "radius"]),
+		"a sphere takes x, y, z and a radius"
+	)
+	_ok(_names(sphere.get("outputs")) == PackedStringArray(["sdf"]), "and gives an sdf")
+	var curve: Array = function.get_node_type_info(function.NODE_CURVE).get("params")
+	_ok(
+		curve.size() == 1
+		and curve[0].get("name") == "curve"
+		and int(curve[0].get("type")) == TYPE_OBJECT
+		and curve[0].get("class_name") == "Curve"
+		and curve[0].get("default_value") == null,
+		"a curve node takes a Curve resource, which it makes an instance of"
+	)
+	var remap: Array = function.get_node_type_info(function.NODE_REMAP).get("params")
+	_ok(
+		remap.size() == 4
+		and is_equal_approx(remap[0].get("default_value"), -1.0)
+		and is_equal_approx(remap[1].get("default_value"), 1.0)
+		and is_equal_approx(remap[2].get("default_value"), -1.0)
+		and is_equal_approx(remap[3].get("default_value"), 1.0),
+		"a remap starts from -1..1 to -1..1"
+	)
+	var call: Array = function.get_node_type_info(function.NODE_FUNCTION).get("params")
+	_ok(
+		call.size() == 1
+		and call[0].get("name") == "_function"
+		and call[0].get("class_name") == "VoxelGraphFunction",
+		"a function node takes a VoxelGraphFunction"
+	)
+	_ok(function.get_node_type_info(12345).is_empty(), "there is no type past the last")
+
+
+## Nodes, their names and places, and the rules of wires.
+func nodes_and_wires() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	_ok(function != null and function.get_class() == "VoxelGraphFunction", "a generator has a main function")
+	_ok(generator.get_main_function() == function, "and hands out the same one every time")
+	_ok(function.get_node_ids() == PackedInt32Array(), "which starts empty")
+
+	var x: int = function.create_node(function.NODE_INPUT_X, Vector2(10, 20), 0)
+	var y: int = function.create_node(function.NODE_INPUT_Y, Vector2.ZERO, 0)
+	var z: int = function.create_node(function.NODE_INPUT_Z, Vector2.ZERO, 0)
+	var sphere: int = function.create_node(function.NODE_SDF_SPHERE, Vector2(40, 20), 0)
+	_ok(x == 1 and y == 2 and z == 3 and sphere == 4, "node ids start at 1 (%d, %d, %d, %d)" % [x, y, z, sphere])
+	_ok(function.get_node_ids() == PackedInt32Array([1, 2, 3, 4]), "the ids of every node")
+	_ok(
+		function.get_node_type_id(sphere) == function.NODE_SDF_SPHERE
+		and function.get_node_type_id(999) == function.NODE_TYPE_COUNT,
+		"a node's type, and none for a node that is not there"
+	)
+	_ok(function.get_node_gui_position(x) == Vector2(10, 20), "a node sits where it was put")
+	function.set_node_gui_position(x, Vector2(1, 2))
+	function.set_node_gui_size(x, Vector2(80, 60))
+	_ok(
+		function.get_node_gui_position(x) == Vector2(1, 2) and function.get_node_gui_size(x) == Vector2(80, 60),
+		"and is moved and sized"
+	)
+
+	# A handler of either signal may read the function and the generator
+	# while the rename is announced.
+	var renamed: Array = []
+	function.node_name_changed.connect(
+		func(node_id: int) -> void: renamed.append(String(function.get_node_name(node_id)))
+	)
+	var generator_renamed: Array = []
+	generator.node_name_changed.connect(
+		func(node_id: int) -> void: generator_renamed.append([generator.get_node_count(), String(function.get_node_name(node_id))])
+	)
+	function.set_node_name(sphere, "ball")
+	_ok(
+		function.get_node_name(sphere) == "ball"
+		and function.find_node_by_name("ball") == sphere
+		and function.find_node_by_name("nope") == 0,
+		"a node is named, and found by its name"
+	)
+	_ok(renamed == ["ball"], "naming a node emits node_name_changed, whose handler may read the name")
+	_ok(generator_renamed == [[4, "ball"]], "and the generator whose main function it is says so too, and may be read")
+	function.set_node_name(sphere, "ball")
+	_ok(renamed.size() == 1, "the same name again emits nothing")
+
+	_ok(function.get_node_default_inputs_autoconnect(sphere), "the inputs of a sphere auto-connect")
+	_ok(not function.get_node_default_inputs_autoconnect(x), "an input node has none to connect")
+
+	_ok(function.can_connect(x, 0, sphere, 0), "x can feed a sphere")
+	_ok(not function.can_connect(sphere, 0, sphere, 0), "no node feeds itself")
+	_ok(
+		not function.can_connect(x, 1, sphere, 0) and not function.can_connect(x, 0, sphere, 4),
+		"nor does a port that is not there"
+	)
+	function.add_connection(x, 0, sphere, 0)
+	_ok(not function.can_connect(x, 0, sphere, 0), "a wire does not go in twice")
+	_ok(not function.can_connect(y, 0, sphere, 0), "and an input takes one wire")
+	_ok(function.can_connect(y, 0, sphere, 1), "while one output feeds many")
+
+	var first: int = function.create_node(function.NODE_ADD, Vector2.ZERO, 0)
+	var second: int = function.create_node(function.NODE_ADD, Vector2.ZERO, 0)
+	function.add_connection(first, 0, second, 0)
+	_ok(not function.can_connect(second, 0, first, 0), "a wire cannot make a loop")
+	_ok(not function.can_connect(second, 0, second, 1), "not even inside one node")
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	_ok(not function.can_connect(output, 0, second, 1), "an output node gives no value to another node")
+
+	var wires: Array = function.get_connections()
+	_ok(wires.size() == 2, "the wires are listed (%d)" % wires.size())
+	var wire: Dictionary = wires[0]
+	_ok(
+		int(wire.get("src_node_id")) == x
+		and int(wire.get("src_port_index")) == 0
+		and int(wire.get("dst_node_id")) == sphere
+		and int(wire.get("dst_port_index")) == 0,
+		"each by its two ends"
+	)
+	function.remove_connection(first, 0, second, 0)
+	_ok(function.get_connections().size() == 1 and function.can_connect(first, 0, second, 0), "a wire can be taken out")
+	function.add_connection(y, 0, second, 1)
+	function.remove_node(second)
+	var left: Array = function.get_connections()
+	_ok(
+		left.size() == 1 and int(left[0].get("src_node_id")) == x and int(left[0].get("dst_node_id")) == sphere,
+		"a removed node takes its wires along"
+	)
+	function.remove_node(999)
+	_ok(
+		function.get_node_ids() == PackedInt32Array([1, 2, 3, 4, 5, 7]),
+		"and one that is not there changes nothing (%s)" % str(function.get_node_ids())
+	)
+
+	# What the graph makes.
+	var compiled: Array = []
+	function.compiled.connect(func() -> void: compiled.append(function.get_node_ids().size()))
+	function.add_connection(sphere, 0, output, 0)
+	var report: Dictionary = generator.compile()
+	_ok(report.get("success") == true and int(report.get("node_id")) == -1, "the graph compiles")
+	_ok(_near(generator.compile_and_sample(3.0, 0.0, 0.0), 2.0), "wired to x: a unit sphere at the origin")
+	function.remove_connection(x, 0, sphere, 0)
+	# Nothing feeds the sphere now: its inputs take the coordinates they name.
+	_ok(_near(generator.compile_and_sample(3.0, 0.0, 0.0), 2.0), "a unit sphere at the origin, with inputs that auto-connect")
+	_ok(_near(function.compile_and_sample(0.0, 4.0, 0.0), 3.0), "the function samples on its own")
+	_ok(compiled == [6], "which emits compiled, whose handler may read the function")
+	function.set_node_default_input(sphere, 3, 5.0)
+	_ok(
+		is_equal_approx(function.get_node_default_input(sphere, 3), 5.0)
+		and _near(generator.compile_and_sample(3.0, 0.0, 0.0), -2.0),
+		"a default input is read in place of a wire"
+	)
+	function.set_node_default_input_by_name(sphere, "radius", 2.0)
+	_ok(_near(generator.compile_and_sample(3.0, 0.0, 0.0), 1.0), "and is set by the input's name")
+	function.set_node_default_inputs_autoconnect(sphere, false)
+	_ok(_near(generator.compile_and_sample(3.0, 0.0, 0.0), -2.0), "with auto-connect off, x is zero")
+
+
+## Parameters: expressions with named inputs, numbers, and what is refused.
+func parameters() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var expression: int = function.create_node(function.NODE_EXPRESSION, Vector2.ZERO, 0)
+	_ok(function.get_node_input_index(expression, "a") == -1, "an expression starts without inputs")
+	function.set_expression_node_inputs(expression, PackedStringArray(["a", "b"]))
+	_ok(
+		function.get_node_input_index(expression, "a") == 0
+		and function.get_node_input_index(expression, "b") == 1
+		and function.get_node_output_index(expression, "out") == 0
+		and function.get_node_output_index(expression, "nope") == -1,
+		"its inputs are the names it was given"
+	)
+	function.set_node_param(expression, 0, "a * b + 1")
+	_ok(function.get_node_param(expression, 0) == "a * b + 1", "a parameter is set by index")
+	function.set_node_param_by_name(expression, "expression", "a * b + 2")
+	_ok(function.get_node_param(expression, 0) == "a * b + 2", "and by name")
+	var three: int = function.create_node(function.NODE_CONSTANT, Vector2.ZERO, 0)
+	var four: int = function.create_node(function.NODE_CONSTANT, Vector2.ZERO, 0)
+	function.set_node_param(three, 0, 3)
+	function.set_node_param_by_name(four, "value", 4.0)
+	_ok(
+		is_equal_approx(function.get_node_param(three, 0), 3.0)
+		and is_equal_approx(function.get_node_param(four, 0), 4.0),
+		"a constant's value, an integer or a float"
+	)
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(three, 0, expression, 0)
+	function.add_connection(four, 0, expression, 1)
+	function.add_connection(expression, 0, output, 0)
+	function.set_node_param_null(three, 0)
+	_ok(function.get_node_param(three, 0) == null, "a parameter can be set to nothing")
+	_ok(_near(generator.compile_and_sample(0.0, 0.0, 0.0), 2.0), "and reads as zero where a number belongs")
+	function.set_node_param(three, 0, 3)
+	function.set_node_param(three, 0, "three")
+	_ok(
+		is_equal_approx(function.get_node_param(three, 0), 3.0)
+		and _near(generator.compile_and_sample(0.0, 0.0, 0.0), 14.0),
+		"and keeps its value when given another kind"
+	)
+	_ok(_near(generator.compile_and_sample(0.0, 0.0, 0.0), 14.0), "the expression reads its inputs: 3 * 4 + 2")
+	function.set_node_param_by_name(four, "value", true)
+	_ok(_near(generator.compile_and_sample(0.0, 0.0, 0.0), 5.0), "a bool where a number belongs is read as 0 or 1")
+	function.set_node_param_by_name(four, "value", 4.0)
+
+	# A name that is no identifier, or two of the same, change nothing.
+	var loose: int = function.create_node(function.NODE_EXPRESSION, Vector2.ZERO, 0)
+	function.set_expression_node_inputs(loose, PackedStringArray(["not ok"]))
+	_ok(function.get_node_input_index(loose, "not ok") == -1, "an input's name must be an identifier")
+	function.set_expression_node_inputs(loose, PackedStringArray(["same", "same"]))
+	_ok(function.get_node_input_index(loose, "same") == -1, "and no two are the same")
+	function.set_expression_node_inputs(expression, PackedStringArray(["c"]))
+	_ok(
+		function.get_node_input_index(expression, "a") == 0 and function.get_node_input_index(expression, "c") == -1,
+		"the inputs of a wired expression stay as they are"
+	)
+
+	# An expression that does not parse names its node.
+	function.set_node_param_by_name(expression, "expression", "a +* b")
+	var report: Dictionary = generator.compile()
+	_ok(
+		report.get("success") == false and int(report.get("node_id")) == expression and not str(report.get("message")).is_empty(),
+		"an expression that does not parse fails the graph, naming its node"
+	)
+	# Two SDF outputs do not lower either.
+	function.set_node_param_by_name(expression, "expression", "a * b + 2")
+	function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	_ok(generator.compile().get("success") == false, "two SDF outputs do not lower")
+	_ok(is_nan(generator.compile_and_sample(0.0, 0.0, 0.0)), "and sample nothing")
+
+
+## A curve, a noise and an image as parameters.
+func resources() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var x: int = function.create_node(function.NODE_INPUT_X, Vector2.ZERO, 0)
+	var curve_node: int = function.create_node(function.NODE_CURVE, Vector2.ZERO, 0)
+	var default_curve: Variant = function.get_node_param(curve_node, 0)
+	_ok(default_curve is Curve, "a curve node starts with a curve")
+	function.add_connection(x, 0, curve_node, 0)
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(curve_node, 0, output, 0)
+	_ok(_near(generator.compile_and_sample(0.25, 0.0, 0.0), 0.25), "the curve it starts with is a straight line")
+	var curve := Curve.new()
+	curve.add_point(Vector2(0, 1))
+	curve.add_point(Vector2(1, 0))
+	curve.set_point_right_mode(0, Curve.TANGENT_LINEAR)
+	curve.set_point_left_mode(1, Curve.TANGENT_LINEAR)
+	function.set_node_param(curve_node, 0, curve)
+	_ok(function.get_node_param(curve_node, 0) == curve, "the curve a script set is the one it reads back")
+	_ok(_near(generator.compile_and_sample(0.25, 0.0, 0.0), 0.75), "and the one the graph reads")
+	function.set_node_param_null(curve_node, 0)
+	_ok(
+		function.get_node_param(curve_node, 0) == null and generator.compile().get("success") == false,
+		"without a curve the graph does not lower"
+	)
+	function.set_node_param(curve_node, 0, curve)
+
+	var noise_node: int = function.create_node(function.NODE_FAST_NOISE_3D, Vector2.ZERO, 0)
+	var noise: Variant = function.get_node_param(noise_node, 0)
+	_ok(noise is Resource and noise.has_method("get_seed"), "a noise node starts with a noise resource")
+	var fast := FastNoiseLite.new()
+	fast.seed = 7
+	fast.frequency = 0.05
+	function.set_node_param_by_name(noise_node, "noise", fast)
+	function.remove_connection(curve_node, 0, output, 0)
+	function.add_connection(noise_node, 0, output, 0)
+	var value: float = generator.compile_and_sample(1.5, 2.5, 3.5)
+	_ok(
+		value == value and absf(value) <= 1.0 and is_equal_approx(value, generator.compile_and_sample(1.5, 2.5, 3.5)),
+		"a noise node reads the noise it is given (%f)" % value
+	)
+
+	var image_node: int = function.create_node(function.NODE_IMAGE_2D, Vector2.ZERO, 0)
+	var image := Image.create(2, 2, false, Image.FORMAT_RF)
+	image.set_pixel(0, 0, Color(0, 0, 0))
+	image.set_pixel(1, 0, Color(1, 1, 1))
+	image.set_pixel(0, 1, Color(2, 2, 2))
+	image.set_pixel(1, 1, Color(3, 3, 3))
+	function.set_node_param(image_node, 0, image)
+	_ok(function.get_node_param(image_node, 0) == image, "an image node holds the image it was given")
+	function.remove_connection(noise_node, 0, output, 0)
+	function.add_connection(image_node, 0, output, 0)
+	# The image's inputs name x and z, and connect to them.
+	_ok(
+		_near(generator.compile_and_sample(1.0, 0.0, 0.0), 1.0)
+		and _near(generator.compile_and_sample(0.0, 0.0, 1.0), 2.0)
+		and _near(generator.compile_and_sample(2.0, 0.0, 0.0), 0.0)
+		and _near(generator.compile_and_sample(-1.0, 0.0, -1.0), 3.0),
+		"an image is read in pixels, repeated past its edges"
+	)
+	function.set_node_param_by_name(image_node, "filter", 1)
+	_ok(
+		_near(generator.compile_and_sample(0.5, 0.0, 0.0), 0.5)
+		and _near(generator.compile_and_sample(1.5, 0.0, 0.5), 1.5),
+		"filtered between pixels with the filter set to 1"
+	)
+	# Another kind of resource where an image belongs is refused.
+	function.set_node_param(image_node, 0, curve)
+	_ok(function.get_node_param(image_node, 0) == image, "an image node keeps its image when given a curve")
+
+
+## Function nodes: a call takes the inputs and outputs of the function.
+func function_nodes() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+
+	# `inner`: twice its input `height`, out as an SDF and as a custom output.
+	var inner := VoxelGraphFunction.new()
+	inner.input_definitions = [["height", "CustomInput"], ["scale", "InputX"]]
+	_ok(
+		inner.input_definitions == [["height", "CustomInput", 0], ["scale", "InputX", 0]],
+		"a function declares its inputs, as [name, type, sub_index]"
+	)
+	var height: int = inner.create_node(inner.NODE_CUSTOM_INPUT, Vector2.ZERO, 0)
+	_ok(inner.get_node_name(height) == "height", "a custom input takes the name of the first definition")
+	var twice: int = inner.create_node(inner.NODE_ADD, Vector2.ZERO, 0)
+	inner.add_connection(height, 0, twice, 0)
+	inner.add_connection(height, 0, twice, 1)
+	inner.output_definitions = [["sdf", "OutputSDF"], ["double", "CustomOutput"]]
+	_ok(inner.output_definitions == [["sdf", "OutputSDF", 0], ["double", "CustomOutput", 0]], "and its outputs")
+	var out: int = inner.create_node(inner.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	var double_out: int = inner.create_node(inner.NODE_CUSTOM_OUTPUT, Vector2.ZERO, 0)
+	_ok(
+		inner.get_node_name(out).is_empty() and inner.get_node_name(double_out) == "double",
+		"a custom output takes the name of the first custom definition"
+	)
+	inner.add_connection(twice, 0, out, 0)
+	inner.add_connection(twice, 0, double_out, 0)
+
+	# `quad`: calls `inner` on its own input. It defines no output: the one its
+	# graph has is picked.
+	var quad := VoxelGraphFunction.new()
+	quad.input_definitions = [["height", "CustomInput"]]
+	var quad_height: int = quad.create_node(quad.NODE_CUSTOM_INPUT, Vector2.ZERO, 0)
+	var call_inner: int = quad.create_function_node(inner, Vector2.ZERO, 0)
+	_ok(call_inner != 0, "a function node is added to another function")
+	_ok(
+		quad.get_node_input_index(call_inner, "height") == 0
+		and quad.get_node_input_index(call_inner, "scale") == 1
+		and quad.get_node_output_index(call_inner, "sdf") == 0
+		and quad.get_node_output_index(call_inner, "double") == 1,
+		"the inputs and outputs of a call are the function's, in its order"
+	)
+	quad.add_connection(quad_height, 0, call_inner, 0)
+	var quad_out: int = quad.create_node(quad.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	quad.add_connection(call_inner, 0, quad_out, 0)
+
+	var call: int = function.create_function_node(quad, Vector2.ZERO, 0)
+	_ok(call != 0, "and to the main function")
+	_ok(
+		function.get_node_type_id(call) == function.NODE_FUNCTION and function.get_node_param(call, 0) == quad,
+		"a function node holds the function it calls"
+	)
+	_ok(
+		function.get_node_input_index(call, "height") == 0
+		and function.get_node_output_index(call, "sdf") == 0
+		and function.get_node_output_index(call, "double") == -1,
+		"the inputs and outputs of that call are the function's"
+	)
+	_ok(function.get_node_default_inputs_autoconnect(call), "the inputs of a call auto-connect")
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(call, 0, output, 0)
+	_ok(_near(generator.compile_and_sample(9.0, 9.0, 9.0), 0.0), "an input of a call that nothing feeds is zero inside")
+	function.set_node_default_input_by_name(call, "height", 7.0)
+	_ok(_near(generator.compile_and_sample(9.0, 9.0, 9.0), 14.0), "a default of the call goes in, through both functions")
+
+	# A function a call points to is followed, without adding it again:
+	# `inner` gains an input, and the call in `quad` shows it.
+	inner.input_definitions = [["height", "CustomInput"], ["offset", "CustomInput"], ["scale", "InputX"]]
+	_ok(
+		quad.get_node_input_index(call_inner, "offset") == 1,
+		"a call follows the function it calls when that one changes"
+	)
+	inner.input_definitions = [["height", "CustomInput"], ["scale", "InputX"]]
+	_ok(quad.get_node_input_index(call_inner, "scale") == 1 and quad.get_node_input_index(call_inner, "offset") == -1, "and back")
+
+	# No function calls itself, at any depth.
+	var before: Array = [inner.get_node_ids(), quad.get_node_ids(), function.get_node_ids()]
+	_ok(inner.create_function_node(inner, Vector2.ZERO, 0) == 0, "no function calls itself")
+	_ok(inner.create_function_node(quad, Vector2.ZERO, 0) == 0, "nor one that calls it")
+	_ok(quad.create_function_node(function, Vector2.ZERO, 0) == 0, "at any depth")
+	_ok(function.create_function_node(null, Vector2.ZERO, 0) == 0, "nor one that is not there")
+	_ok(
+		[inner.get_node_ids(), quad.get_node_ids(), function.get_node_ids()] == before,
+		"and none of them leaves a node behind"
+	)
+	# Through a parameter it can, and then the graph does not lower.
+	quad.set_node_param(call_inner, 0, quad)
+	_ok(generator.compile().get("success") == false, "a cycle made through a parameter does not lower")
+	quad.set_node_param(call_inner, 0, inner)
+	_ok(generator.compile().get("success") == true, "and is gone once the parameter is back")
+
+	# A node type the port lists but does not compute.
+	var spots: int = function.create_node(function.NODE_SPOTS_2D, Vector2.ZERO, 0)
+	function.remove_connection(call, 0, output, 0)
+	function.add_connection(spots, 0, output, 0)
+	_ok(
+		generator.compile().get("success") == false and int(generator.compile().get("node_id")) == spots,
+		"a node type the port does not compute fails the graph, naming its node"
+	)
+	function.remove_connection(spots, 0, output, 0)
+	function.add_connection(call, 0, output, 0)
+	_ok(generator.compile().get("success") == true, "taking it out compiles again")
+	_ok(function.get_node_ids().has(spots), "though the node is still there, feeding nothing")
+
+	# A paste copies nodes and wires, under given ids or free ones.
+	var target := VoxelGraphFunction.new()
+	target.paste_graph_with_pre_generated_ids(inner, PackedInt32Array(), Vector2(5, 5))
+	_ok(
+		target.get_node_ids() == PackedInt32Array([1, 2, 3, 4])
+		and target.get_connections().size() == 4
+		and target.get_node_gui_position(1) == Vector2(5, 5),
+		"a paste copies every node and wire, moved"
+	)
+	_ok(
+		target.get_node_type_id(1) == target.NODE_CUSTOM_INPUT
+		and target.get_node_name(1) == "height"
+		and target.get_node_type_id(4) == target.NODE_CUSTOM_OUTPUT,
+		"the copy is a function of its own"
+	)
+	target.paste_graph_with_pre_generated_ids(inner, PackedInt32Array([20, 21, 22, 23]), Vector2.ZERO)
+	_ok(target.get_node_ids() == PackedInt32Array([1, 2, 3, 4, 20, 21, 22, 23]), "or under the ids it is given")
+	target.paste_graph_with_pre_generated_ids(inner, PackedInt32Array([30, 31]), Vector2.ZERO)
+	_ok(target.get_node_ids().size() == 8, "with too few ids, nothing is pasted")
+	target.paste_graph_with_pre_generated_ids(inner, PackedInt32Array([1, 21, 22, 23]), Vector2.ZERO)
+	_ok(target.get_node_ids().size() == 8, "nor with an id a node has here")
+
+
+## The graph saves with the generator, and loads back the same.
+func graph_data_round_trips() -> void:
+	DirAccess.make_dir_recursive_absolute(DIRECTORY)
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var inner := VoxelGraphFunction.new()
+	inner.input_definitions = [["height", "CustomInput", 0]]
+	var height: int = inner.create_node(inner.NODE_CUSTOM_INPUT, Vector2.ZERO, 0)
+	var twice: int = inner.create_node(inner.NODE_ADD, Vector2.ZERO, 0)
+	inner.add_connection(height, 0, twice, 0)
+	inner.add_connection(height, 0, twice, 1)
+	var out: int = inner.create_node(inner.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	inner.add_connection(twice, 0, out, 0)
+	var x: int = function.create_node(function.NODE_INPUT_X, Vector2.ZERO, 0)
+	var call: int = function.create_function_node(inner, Vector2.ZERO, 0)
+	function.set_node_name(call, "twice")
+	function.set_node_default_input(call, 0, 3.5)
+	var smooth: int = function.create_node(function.NODE_SMOOTHSTEP, Vector2.ZERO, 0)
+	function.set_node_param_by_name(smooth, "edge0", 2.0)
+	function.set_node_param_by_name(smooth, "edge1", 8.0)
+	var expression: int = function.create_node(function.NODE_EXPRESSION, Vector2.ZERO, 0)
+	function.set_expression_node_inputs(expression, PackedStringArray(["v", "step"]))
+	function.set_node_param(expression, 0, "v + step")
+	function.add_connection(call, 0, expression, 0)
+	function.add_connection(x, 0, smooth, 0)
+	function.add_connection(smooth, 0, expression, 1)
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(expression, 0, output, 0)
+	var probes := [Vector3(0.0, 0.0, 0.0), Vector3(5.0, 1.0, -3.0), Vector3(100.0, 0.0, 0.0)]
+	var expected: Array = []
+	for probe in probes:
+		expected.append(generator.compile_and_sample(probe.x, probe.y, probe.z))
+	_ok(_near(expected[0], 7.0) and _near(expected[2], 8.0), "7 plus a smooth step from 2 to 8")
+
+	# `graph_data`: the whole graph in a dictionary.
+	var data: Dictionary = generator.graph_data
+	_ok(int(data.get("version")) == 2, "graph_data is upstream's format")
+	var nodes: Dictionary = data.get("nodes")
+	_ok(nodes.has(str(call)) and nodes.get(str(call)).get("type") == "Function", "with the call as a Function node")
+	_ok(nodes.get(str(smooth)).get("edge1") == 8.0, "a node's parameters")
+	_ok(nodes.get(str(expression)).get("dynamic_inputs") == [["v", 0.0], ["step", 0.0]], "an expression's named inputs")
+	var copy := VoxelGeneratorGraph.new()
+	copy.graph_data = data
+	_ok(copy.get_main_function().get_node_ids() == function.get_node_ids(), "another generator takes it, node for node")
+	var same := true
+	for index in probes.size():
+		var probe: Vector3 = probes[index]
+		same = same and _near(copy.compile_and_sample(probe.x, probe.y, probe.z), expected[index])
+	_ok(same, "and makes the same thing")
+	_ok(
+		copy.get_main_function().get_node_param(call, 0) is VoxelGraphFunction
+		and copy.get_main_function().get_node_name(call) == "twice",
+		"with the function it calls, and its node names"
+	)
+
+	# A file: the function a node calls goes along as a sub-resource.
+	var path := DIRECTORY + "generator.tres"
+	var saved := ResourceSaver.save(generator, path)
+	var loaded: Resource = load(path) if saved == OK else null
+	_ok(loaded != null, "a generator with a graph saves and loads")
+	if loaded != null:
+		same = true
+		for index in probes.size():
+			var probe: Vector3 = probes[index]
+			same = same and _near(loaded.compile_and_sample(probe.x, probe.y, probe.z), expected[index])
+		_ok(same, "and makes the same thing after")
+		_ok(
+			loaded.get_main_function().get_node_param(call, 0) is VoxelGraphFunction
+			and loaded.get_main_function().get_node_param(smooth, 1) == 8.0,
+			"with the function it calls and its parameters"
+		)
+	# A function of its own saves too, with its definitions.
+	inner.output_definitions = [["sdf", "OutputSDF", 0]]
+	path = DIRECTORY + "function.tres"
+	saved = ResourceSaver.save(inner, path)
+	var loaded_function: Resource = load(path) if saved == OK else null
+	_ok(
+		loaded_function != null
+		and loaded_function.input_definitions == [["height", "CustomInput", 0]]
+		and loaded_function.output_definitions == [["sdf", "OutputSDF", 0]]
+		and loaded_function.get_node_ids() == inner.get_node_ids(),
+		"a function saves with its definitions"
+	)
+	# What cannot be read leaves a function empty, as upstream does.
+	var broken := VoxelGraphFunction.new()
+	broken.create_node(broken.NODE_INPUT_X, Vector2.ZERO, 0)
+	broken.graph_data = {"version": 2, "nodes": {"1": {"type": "Nope"}}, "connections": []}
+	_ok(broken.get_node_ids() == PackedInt32Array(), "data that cannot be read leaves a function empty")
+
+
+## A terrain generates what the graph says, through the main function.
+func terrain_generates_from_the_graph() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var sphere: int = function.create_node(function.NODE_SDF_SPHERE, Vector2.ZERO, 0)
+	function.set_node_default_input_by_name(sphere, "radius", 8.0)
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	function.add_connection(sphere, 0, output, 0)
+
+	var terrain: Node3D = ClassDB.instantiate("VoxelTerrain")
+	terrain.set_generator(generator)
+	var viewer: Node3D = ClassDB.instantiate("VoxelViewer")
+	viewer.set("view_distance", 32)
+	terrain.add_child(viewer)
+	add_child(terrain)
+	var tool: VoxelToolTerrain = terrain.get_voxel_tool()
+	tool.channel = VoxelBuffer.CHANNEL_SDF
+	var loaded := false
+	for round in SETTLE_ROUNDS:
+		for frame in SETTLE_FRAMES:
+			await get_tree().process_frame
+		if tool.is_area_editable(AABB(Vector3(0, 0, 0), Vector3(4, 4, 4))):
+			loaded = true
+			break
+	_ok(loaded, "the terrain loads around its viewer")
+	if loaded:
+		var inside: float = tool.get_voxel_f(Vector3i(2, 0, 0))
+		var outside: float = tool.get_voxel_f(Vector3i(20, 0, 0))
+		var edge: float = tool.get_voxel_f(Vector3i(8, 0, 0))
+		_ok(
+			_near(inside, -6.0, 1e-3) and _near(outside, 12.0, 1e-3) and absf(edge) < 1e-3,
+			"the graph a script built shapes the terrain (%f, %f, %f)" % [inside, outside, edge]
+		)
+	# A graph that does not lower makes nothing, and says which node.
+	var broken := VoxelGeneratorGraph.new()
+	var broken_function: VoxelGraphFunction = broken.get_main_function()
+	var spots: int = broken_function.create_node(broken_function.NODE_SPOTS_2D, Vector2.ZERO, 0)
+	var broken_output: int = broken_function.create_node(broken_function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	broken_function.add_connection(spots, 0, broken_output, 0)
+	var broken_terrain: Node3D = ClassDB.instantiate("VoxelTerrain")
+	broken_terrain.set_generator(broken)
+	add_child(broken_terrain)
+	_ok(broken.compile().get("node_id") == spots, "a graph with a node the port does not compile names it")
+	terrain.queue_free()
+	broken_terrain.queue_free()
+	await get_tree().process_frame
+
+
+## The port's first model of a graph edits the same nodes.
+func first_model() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var sdf: int = generator.add_node("InputSdf", -1, -1, -1, -1, 0.0)
+	var x: int = generator.add_node("InputX", -1, -1, -1, -1, 0.0)
+	var y: int = generator.add_node("InputY", -1, -1, -1, -1, 0.0)
+	var z: int = generator.add_node("InputZ", -1, -1, -1, -1, 0.0)
+	var one: int = generator.add_node("Constant", -1, -1, -1, -1, 1.0)
+	var sphere: int = generator.add_node("SdfSphere", x, y, z, one, 0.0)
+	var union: int = generator.add_node("Min", sdf, sphere, -1, -1, 0.0)
+	var output: int = generator.add_node("OutputSdf", union, -1, -1, -1, 0.0)
+	_ok([sdf, x, y, z, one, sphere, union, output] == [0, 1, 2, 3, 4, 5, 6, 7], "add_node numbers its nodes from 0")
+	_ok(generator.get_graph_node_count() == 8 and generator.get_node_count() == 8, "eight nodes, by either count")
+	var function: VoxelGraphFunction = generator.get_main_function()
+	_ok(
+		function.get_node_ids() == PackedInt32Array([1, 2, 3, 4, 5, 6, 7, 8])
+		and function.get_node_type_id(1) == function.NODE_INPUT_SDF
+		and function.get_node_type_id(8) == function.NODE_OUTPUT_SDF
+		and function.get_connections().size() == 7,
+		"which are the nodes of the main function, one id later, with seven wires"
+	)
+	_ok(
+		not function.get_node_default_inputs_autoconnect(6)
+		and is_equal_approx(function.get_node_default_input(6, 3), 1.0),
+		"with the first model's rules: no auto-connect, a radius of 1"
+	)
+	_ok(
+		_near(generator.compile_and_sample(0.0, 0.0, 0.0), -1.0)
+		and _near(generator.compile_and_sample(0.0, 4.0, 0.0), 0.0)
+		and _near(generator.compile_and_sample(0.5, 0.0, 0.0), -0.5),
+		"the brush: a unit sphere, over what is there, which reads zero"
+	)
+	# A node of the typed model counts for the first one.
+	var typed: int = function.create_node(function.NODE_COMMENT, Vector2.ZERO, 0)
+	_ok(typed == 9 and generator.get_graph_node_count() == 9, "a node added either way is one node")
+	function.remove_node(typed)
+	_ok(generator.get_graph_node_count() == 8, "and taken out the same way")
+
+	var json: String = generator.get_graph_json()
+	var loaded := VoxelGeneratorGraph.new()
+	loaded.set_graph_json(json)
+	_ok(loaded.get_graph_json() == json, "the interchange reads back what it wrote")
+	_ok(
+		_near(loaded.compile_and_sample(0.0, 0.0, 0.0), -1.0)
+		and _near(loaded.compile_and_sample(0.5, 0.0, 0.0), -0.5),
+		"and the graph it read makes the same thing"
+	)
+	var before: int = loaded.get_graph_node_count()
+	loaded.set_graph_json("{\"nodes\":[{\"kind\":\"Nope\"}]}")
+	_ok(loaded.get_graph_node_count() == before, "one that cannot be read leaves the graph as it was")
+	loaded.clear()
+	_ok(loaded.get_graph_node_count() == 0 and loaded.get_graph_json() == "{}", "clear empties the graph")
+	_ok(loaded.compile_graph(), "an empty graph compiles, to nothing")
+
+	var waves := VoxelGeneratorGraph.new()
+	waves.debug_load_waves_preset()
+	_ok(waves.get_graph_node_count() == 9, "the waves preset has its nine nodes")
+	_ok(
+		_near(waves.compile_and_sample(10.0, 0.0, 0.0), sin(0.1 * 10.0) + cos(0.0))
+		and _near(waves.compile_and_sample(0.0, 3.0, 40.0), sin(0.0) + cos(0.1 * 40.0)),
+		"and makes sin(0.1 x) + cos(0.1 z)"
+	)
+	# Where cos(0.1 z) is zero, the preset is sin(0.1 x), which turns negative
+	# at x = 10π: the ray finds it a stride past that.
+	var hit: float = waves.raycast_sdf_approx(Vector3(20, 0, 5.0 * PI), Vector3(50, 0, 5.0 * PI), 0.1)
+	_ok(_near(hit, 10.0 * PI - 20.0, 0.2), "a ray finds where the preset turns negative (%f)" % hit)
+	_ok(is_nan(VoxelGeneratorGraph.new().compile_and_sample(0.0, 0.0, 0.0)), "an empty graph samples nothing")

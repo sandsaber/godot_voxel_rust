@@ -404,7 +404,7 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelGeneratorGraph",
-   "evidence": "Feasible pinned subset implemented and tested: clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range via core interval analysis, raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, and the two sphere bakes (bake_sphere_bumpmap and bake_sphere_normalmap sample the SDF on a sphere in panorama projection, one row of the image as one graph slice, in voxel-core). use_xz_caching is wired to the core XZ-prefix cache flag with output-equivalence tested; the other six properties are stored but steer nothing pending core culling, texture and execution-map support. TEXTURE_MODE constants and the node_name_changed signal are declared. Remaining blocker: get_main_function requires the VoxelGraphFunction registry rework (separate stage).",
+   "evidence": "Pinned surface registered: get_main_function, clear, compile returning the pinned {success, node_id, message} report, debug_analyze_range via core interval analysis, raycast_sdf_approx with stride/step bounds, debug_load_waves_preset, debug_measure_microseconds_per_voxel, generate_image_from_sdf (65 536-pixel budget), generate_block, the two sphere bakes (bake_sphere_bumpmap and bake_sphere_normalmap sample the SDF on a sphere in panorama projection, one row of the image as one graph slice, in voxel-core), the node_name_changed signal and the stored graph_data. The graph is the generator's main VoxelGraphFunction: what a script builds through get_main_function(), and what the port's first model builds (add_node, add_expression_node, add_image2d_node, get_graph_json, set_graph_json), are the same nodes. An empty graph generates a sphere of radius 32 at the origin; one that does not lower generates nothing and says which node. use_xz_caching is wired to the core XZ-prefix cache flag with output-equivalence tested. Honest partial: debug_block_clipping, sdf_clip_threshold, subdivision_size, texture_mode, use_optimized_execution_map and use_subdivision are stored with their pinned defaults but steer nothing, pending core block clipping, subdivision range analysis, texture outputs and the execution map.",
    "source_paths": [
     "upstream:doc/classes/VoxelGeneratorGraph.xml",
     "rust/voxel-gdext/src/voxel_buffer.rs",
@@ -415,6 +415,13 @@
     "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_raycast_sdf_approx_hits_sphere_within_stride",
     "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_debug_analyze_range_returns_constant_interval",
     "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_waves_preset_compiles_and_produces_wavy_sdf",
+    "rust/voxel-gdext/src/voxel_buffer.rs#generator_graph_waves_preset_goes_through_the_main_function",
+    "rust/voxel-gdext/src/voxel_buffer.rs#graph_json_round_trips_through_the_main_function",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#nodes_and_wires",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#function_nodes",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#graph_data_round_trips",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#terrain_generates_from_the_graph",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#first_model",
     "rust/voxel-gdext/smoke_test/voxel_tool.gd#_exercise_graph_sphere_bakes"
    ]
   },
@@ -523,12 +530,22 @@
    "status": "partial",
    "binding_state": "registered",
    "registered_name": "VoxelGraphFunction",
-   "evidence": "The pinned API is a node-type registry with an edge list (32 methods, 58 constants (57 NodeTypeIDs + NODE_TYPE_COUNT), IO definitions, sub-graph function nodes); the core graph is an AST with embedded ports and no per-node metadata or connection objects. Structural gap, scheduled as its own later stage; the current binding keeps only the extras (set_name/get_name, compile_and_sample) that the graph editor addon drives.",
+   "evidence": "The pinned surface is registered and checked in Godot: 32 methods, the stored graph_data, input_definitions and output_definitions, the node_name_changed and compiled signals, and 58 node type constants. The graph is the core's typed node model (rust/voxel-core/src/generators/graph/function.rs): 59 node types in upstream's order with ids from 1, upstream's rules for wires, cycles and names, parameters, named expression inputs, custom IO definitions and function nodes calling other functions, lowered to the runtime graph that generates terrain. graph_data is upstream's format, version 2, and round-trips through a save and a load with the function a node calls as a sub-resource. A handler of either signal may read the function and its generator while the signal is emitted. Honest partial: seven node types are listed but do not lower yet: SdfSphereHeightmap, FastNoiseGradient2D/3D, Spots2D/3D and FastNoise2_2D/3D. Two differences are kept on purpose: a definition set by hand stays where upstream picks both anew from the nodes at every compile, with a side left empty picked from the nodes; and a parameter of another kind is refused and reported where upstream stores it and reads zero. compile_and_sample is a port extra: upstream binds no compile method.",
    "source_paths": [
     "upstream:doc/classes/VoxelGraphFunction.xml",
-    "rust/voxel-gdext/src/resources2.rs"
+    "rust/voxel-gdext/src/graph_function.rs",
+    "rust/voxel-core/src/generators/graph/function.rs"
    ],
-   "behavioral_tests": []
+   "behavioral_tests": [
+    "rust/voxel-gdext/smoke_test/graph_function.gd#node_types",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#nodes_and_wires",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#parameters",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#resources",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#function_nodes",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#graph_data_round_trips",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#terrain_generates_from_the_graph",
+    "rust/voxel-gdext/smoke_test/graph_function.gd#first_model"
+   ]
   },
   {
    "name": "VoxelInstanceComponent",

@@ -840,7 +840,7 @@ fn call_resource_get(resource: &Gd<Resource>, method: &str) -> Option<Variant> {
 /// NOTE: `Gd` values cannot exist under plain `cargo test`, so this function
 /// is deliberately a thin shell — everything testable lives in
 /// [`NoiseConfigParts`] and the enum-mapping functions above.
-fn noise_config_from_resource(resource: &Gd<Resource>) -> Option<NoiseConfig> {
+pub(crate) fn noise_config_from_resource(resource: &Gd<Resource>) -> Option<NoiseConfig> {
     let seed: i32 = call_resource_get(resource, "get_seed")?.try_to().ok()?;
     let frequency: f32 = call_resource_get(resource, "get_frequency")?
         .try_to()
@@ -1284,7 +1284,7 @@ fn noise_2d_generator_from_parts(
 /// `VoxelGeneratorNoise2D.curve`: Godot's `Curve`, sampled like upstream
 /// (`sample_baked` over its `[0,1]` domain), or the port's `ZN_Curve`.
 /// `None` for other resources.
-fn core_curve_from_resource(resource: &Gd<Resource>) -> Option<Curve> {
+pub(crate) fn core_curve_from_resource(resource: &Gd<Resource>) -> Option<Curve> {
     if let Ok(port_curve) = resource.clone().try_cast::<crate::resources3::CurveGD>() {
         return Some(port_curve.bind().core_curve());
     }

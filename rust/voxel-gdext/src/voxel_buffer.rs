@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::graph_function::sample_sdf;
 use crate::instancer_body::{Attachment, VoxelInstancerRigidBodyGD};
 use crate::resources3::MAX_MESH_LODS;
 use godot::builtin::StringName;
@@ -17,6 +18,9 @@ use godot::classes::{
 };
 use godot::prelude::*;
 use voxel_core::edition::voxel_tool::SdfRayHit;
+use voxel_core::generators::graph::function::FunctionError;
+use voxel_core::generators::graph::function::GraphFunction;
+use voxel_core::generators::graph::{CompiledGraph, Graph, GraphPort, NodeKind};
 use voxel_core::instancing::collision::{
     collider_range, colliders_wanted, distance_squared_to_block, ColliderRange,
 };
@@ -4636,20 +4640,21 @@ impl VoxelNodeGD {
 
 /// A Godot `Resource` wrapping a graph-based terrain generator.
 ///
-/// Wraps [`voxel_core::generators::graph::GraphGenerator`] — the functional
-/// API builds graphs, compiles them via `CompiledGraph`, and samples the SDF
-/// output at a world point, exercising the full graph generation pipeline
-/// through the binding.
+/// The graph is the `VoxelGraphFunction` that `get_main_function` hands out;
+/// everything the generator does lowers it to what the runtime evaluates. The
+/// methods of the port's first graph model (`add_node`, `get_graph_json`, …)
+/// build and read that same graph.
 #[derive(GodotClass)]
 #[class(base = Resource, tool, rename = VoxelGeneratorGraph)]
 pub struct VoxelGeneratorGraphGD {
     base: Base<Resource>,
-    /// Graph nodes serialized as a JSON string (for save/load).
-    graph_json: GString,
-    /// The graph under construction. Assigned generators compile this graph.
-    graph: voxel_core::generators::graph::Graph,
-    /// Cached compiled generator matching `graph`.
-    generator: Option<voxel_core::generators::graph::GraphGenerator>,
+    /// The graph, as the script edits it.
+    main_function: Gd<crate::graph_function::VoxelGraphFunctionGD>,
+    /// Upstream's `graph_data`: the graph of the main function, saved with
+    /// the scene and never shown.
+    #[export]
+    #[var(usage_flags = [STORAGE], get = _get_graph_data, set = _set_graph_data)]
+    graph_data: PhantomVar<VarDictionary>,
     // -----------------------------------------------------------------
     // Pinned VoxelGeneratorGraph members (upstream VoxelGeneratorGraph.xml).
     // Backing fields + validated setters; `use_xz_caching` is wired into the
@@ -4713,9 +4718,8 @@ impl IResource for VoxelGeneratorGraphGD {
     fn init(base: Base<Resource>) -> Self {
         Self {
             base,
-            graph_json: "{}".to_godot(),
-            graph: voxel_core::generators::graph::Graph::new(),
-            generator: None,
+            main_function: crate::graph_function::VoxelGraphFunctionGD::new_gd(),
+            graph_data: PhantomVar::default(),
             // Pinned upstream defaults (VoxelGeneratorGraph.xml).
             debug_block_clipping_value: false,
             sdf_clip_threshold_value: 1.5,
@@ -4743,12 +4747,20 @@ impl VoxelGeneratorGraphGD {
     #[constant]
     const TEXTURE_MODE_SINGLE: i64 = 1;
 
-    /// Emitted when a graph node is renamed (upstream `node_name_changed`).
-    ///
-    /// Not emitted yet: node names are not editable through this binding —
-    /// they arrive with the `VoxelGraphFunction` rework in a later stage.
+    /// A node of the graph was renamed: its id. Emitted when
+    /// `get_main_function().set_node_name` renames one, which is also when
+    /// the function emits its own.
     #[signal]
     fn node_name_changed(node_id: i64);
+
+    /// Canonical `get_main_function`: the graph this generator generates.
+    /// Its nodes, wires and parameters are the generator's.
+    #[func]
+    fn get_main_function(&self) -> Gd<crate::graph_function::VoxelGraphFunctionGD> {
+        let function = self.main_function.clone();
+        function.bind().set_owner(&self.to_gd());
+        function
+    }
 
     /// Canonical `clear`: erase all nodes and connections from the graph
     /// (alias of [`Self::clear_graph`]).
@@ -4761,20 +4773,23 @@ impl VoxelGeneratorGraphGD {
     ///
     /// Layout: `{"success": bool, "node_id": int, "message": String}`.
     /// `node_id` is `-1` on success or when the error is not about a
-    /// particular node; otherwise it is the id of the offending node
-    /// (a dangling input port reference, or any node for a cycle).
+    /// particular node; otherwise it is the id of the offending node.
     #[func]
     fn compile(&self) -> VarDictionary {
-        use voxel_core::generators::graph::CompiledGraph;
         let mut result = VarDictionary::new();
-        match CompiledGraph::compile(&self.graph) {
-            Ok(_) => {
+        let failure = match self.lowered_graph(false) {
+            Err(error) => Some((error.node_id.map_or(-1, i64::from), error.message)),
+            Ok(graph) => CompiledGraph::compile(&graph)
+                .err()
+                .map(|error| graph_compile_error_report(&error)),
+        };
+        match failure {
+            None => {
                 result.set("success", true);
                 result.set("node_id", -1_i64);
                 result.set("message", &GString::new());
             }
-            Err(error) => {
-                let (node_id, message) = graph_compile_error_report(&error);
+            Some((node_id, message)) => {
                 result.set("success", false);
                 result.set("node_id", node_id);
                 result.set("message", &message.to_godot());
@@ -4813,8 +4828,11 @@ impl VoxelGeneratorGraphGD {
     /// method the interval estimate is the honest equivalent.
     #[func]
     fn debug_analyze_range(&self, min_pos: Vector3, max_pos: Vector3) -> Vector2 {
+        let Some(graph) = self.runtime_graph("debug_analyze_range") else {
+            return Vector2::new(f32::NAN, f32::NAN);
+        };
         match graph_debug_analyze_range(
-            &self.graph,
+            &graph,
             [min_pos.x, min_pos.y, min_pos.z],
             [max_pos.x, max_pos.y, max_pos.z],
         ) {
@@ -4833,8 +4851,11 @@ impl VoxelGeneratorGraphGD {
     /// the graph does not compile). The result is accurate up to `stride`.
     #[func]
     fn raycast_sdf_approx(&self, ray_origin: Vector3, ray_end: Vector3, stride: f32) -> f32 {
+        let Some(graph) = self.runtime_graph("raycast_sdf_approx") else {
+            return -1.0;
+        };
         match graph_raycast_sdf_approx(
-            &self.graph,
+            &graph,
             [ray_origin.x, ray_origin.y, ray_origin.z],
             [ray_end.x, ray_end.y, ray_end.z],
             stride,
@@ -4853,8 +4874,10 @@ impl VoxelGeneratorGraphGD {
     /// (`sin(0.1 * x) + cos(0.1 * z)` → SDF).
     #[func]
     fn debug_load_waves_preset(&mut self) {
-        self.graph = waves_preset_graph();
-        self.generator = None;
+        match GraphFunction::from_legacy_graph(&waves_preset_graph()) {
+            Ok(function) => self.replace_main_function(function),
+            Err(message) => godot_error!("VoxelGeneratorGraph.debug_load_waves_preset: {message}"),
+        }
     }
 
     /// Canonical `debug_measure_microseconds_per_voxel`: indicative timing of
@@ -4864,7 +4887,10 @@ impl VoxelGeneratorGraphGD {
     /// no SDF output or does not compile.
     #[func]
     fn debug_measure_microseconds_per_voxel(&self, use_singular_queries: bool) -> f32 {
-        graph_measure_microseconds_per_voxel(&self.graph, use_singular_queries)
+        let Some(graph) = self.runtime_graph("debug_measure_microseconds_per_voxel") else {
+            return -1.0;
+        };
+        graph_measure_microseconds_per_voxel(&graph, use_singular_queries)
     }
 
     /// Canonical `generate_image_from_sdf`: sample the compiled SDF on the
@@ -4881,7 +4907,6 @@ impl VoxelGeneratorGraphGD {
         transform: Transform3D,
         size: Vector2,
     ) {
-        use voxel_core::generators::graph::CompiledGraph;
         let width = im.get_width();
         let height = im.get_height();
         if width <= 0 || height <= 0 {
@@ -4907,7 +4932,10 @@ impl VoxelGeneratorGraphGD {
             );
             return;
         }
-        let Ok(compiled) = CompiledGraph::compile(&self.graph) else {
+        let Some(graph) = self.runtime_graph("generate_image_from_sdf") else {
+            return;
+        };
+        let Ok(compiled) = CompiledGraph::compile(&graph) else {
             godot_error!("VoxelGeneratorGraph.generate_image_from_sdf: graph does not compile");
             return;
         };
@@ -4951,7 +4979,10 @@ impl VoxelGeneratorGraphGD {
         let Some((width, height)) = sphere_bake_image_size(&im, "bake_sphere_bumpmap") else {
             return;
         };
-        let baked = bake_sphere(&self.graph, |compiled| {
+        let Some(graph) = self.runtime_graph("bake_sphere_bumpmap") else {
+            return;
+        };
+        let baked = bake_sphere(&graph, |compiled| {
             voxel_core::generators::graph::bake_sphere_bumpmap(
                 compiled, width, height, ref_radius, sdf_min, sdf_max,
             )
@@ -4988,7 +5019,10 @@ impl VoxelGeneratorGraphGD {
         let Some((width, height)) = sphere_bake_image_size(&im, "bake_sphere_normalmap") else {
             return;
         };
-        let baked = bake_sphere(&self.graph, |compiled| {
+        let Some(graph) = self.runtime_graph("bake_sphere_normalmap") else {
+            return;
+        };
+        let baked = bake_sphere(&graph, |compiled| {
             voxel_core::generators::graph::bake_sphere_normalmap(
                 compiled, width, height, ref_radius, strength,
             )
@@ -5110,12 +5144,26 @@ impl VoxelGeneratorGraphGD {
         self.use_xz_caching_value = enabled;
     }
 
-    /// Remove every node from the graph under construction.
+    /// Upstream's `graph_data`: what the main function saves.
+    #[func]
+    fn _get_graph_data(&self) -> VarDictionary {
+        self.main_function.bind().graph_data()
+    }
+
+    /// Read upstream's `graph_data` into the main function.
+    #[func]
+    fn _set_graph_data(&mut self, data: VarDictionary) {
+        self.main_function.bind().load_graph_data_or_clear(&data);
+    }
+
+    // -----------------------------------------------------------------
+    // The port's first model of the graph
+    // -----------------------------------------------------------------
+
+    /// Remove every node from the graph.
     #[func]
     fn clear_graph(&mut self) {
-        self.graph.clear();
-        self.generator = None;
-        self.graph_json = "{}".to_godot();
+        self.main_function.bind().clear_graph();
     }
 
     /// Append a node. Port arguments are node ids; `-1` means unconnected.
@@ -5133,40 +5181,37 @@ impl VoxelGeneratorGraphGD {
             c,
             d,
             value,
+            0.0,
         ) else {
             godot_error!("VoxelGeneratorGraph.add_node: unknown kind '{kind}'");
             return -1;
         };
-        let id = self.graph.push(node_kind);
-        self.generator = None;
-        i64::from(id)
+        self.push_legacy(node_kind, "add_node")
     }
 
     /// Append an `Expression` node. Variables `x`/`y`/`z` bind to the given
     /// port ids (`-1` = 0.0). Returns the new node id, or `-1` on parse error.
     #[func]
     fn add_expression_node(&mut self, expression: GString, x: i64, y: i64, z: i64) -> i64 {
-        match voxel_core::generators::graph::expression_node::ExpressionNode::new(
+        let expression = match voxel_core::generators::graph::expression_node::ExpressionNode::new(
             &expression.to_string(),
             &[("x", 0), ("y", 1), ("z", 2)],
         ) {
-            Ok(expr) => {
-                let id = self
-                    .graph
-                    .push(voxel_core::generators::graph::NodeKind::Expression {
-                        x: voxel_core::generators::graph::optional_graph_port(x),
-                        y: voxel_core::generators::graph::optional_graph_port(y),
-                        z: voxel_core::generators::graph::optional_graph_port(z),
-                        expr: std::sync::Arc::new(expr),
-                    });
-                self.generator = None;
-                i64::from(id)
-            }
+            Ok(parsed) => std::sync::Arc::new(parsed),
             Err(message) => {
                 godot_error!("VoxelGeneratorGraph.add_expression_node: {message}");
-                -1
+                return -1;
             }
-        }
+        };
+        self.push_legacy(
+            NodeKind::Expression {
+                x: voxel_core::generators::graph::optional_graph_port(x),
+                y: voxel_core::generators::graph::optional_graph_port(y),
+                z: voxel_core::generators::graph::optional_graph_port(z),
+                expr: expression,
+            },
+            "add_expression_node",
+        )
     }
 
     /// Append an `Image2D` node filled with `fill`, sampled at ports `x`/`y`.
@@ -5183,67 +5228,69 @@ impl VoxelGeneratorGraphGD {
             height as u32,
             fill,
         );
-        let id = self
-            .graph
-            .push(voxel_core::generators::graph::NodeKind::Image2D {
+        self.push_legacy(
+            NodeKind::Image2D {
                 x: voxel_core::generators::graph::optional_graph_port(x),
                 y: voxel_core::generators::graph::optional_graph_port(y),
                 image: std::sync::Arc::new(image),
-            });
-        self.generator = None;
-        i64::from(id)
+            },
+            "add_image2d_node",
+        )
     }
 
-    /// Number of nodes in the graph under construction.
+    /// Number of nodes in the graph.
     #[func]
     fn get_graph_node_count(&self) -> i32 {
-        i32::try_from(self.graph.nodes().len()).unwrap_or(i32::MAX)
+        i32::try_from(self.main_function.bind().node_count()).unwrap_or(i32::MAX)
     }
 
-    /// `true` if the current graph compiles (no cycles / dangling ports).
+    /// `true` if the current graph compiles (every node lowers, no cycle).
     #[func]
     fn compile_graph(&self) -> bool {
-        voxel_core::generators::graph::CompiledGraph::compile(&self.graph).is_ok()
+        self.lowered_graph(false)
+            .is_ok_and(|graph| CompiledGraph::compile(&graph).is_ok())
     }
 
+    /// The whole graph in the compact interchange `set_graph_json` reads:
+    /// `{"nodes":[{id, kind, a, b, c, d, value, expr, …}]}`, a lowered graph
+    /// with its function nodes expanded. `{}` for an empty graph.
     #[func]
     fn get_graph_json(&self) -> GString {
-        if self.graph.nodes().is_empty() {
-            return self.graph_json.clone();
+        if self.main_function.bind().node_count() == 0 {
+            return "{}".to_godot();
         }
-        voxel_core::generators::graph::graph_to_json(&self.graph).to_godot()
+        match self.lowered_graph(true) {
+            Ok(graph) => voxel_core::generators::graph::graph_to_json(&graph).to_godot(),
+            Err(error) => {
+                godot_error!("VoxelGeneratorGraph.get_graph_json: {error}");
+                "{}".to_godot()
+            }
+        }
     }
 
-    /// Replace the graph JSON interchange string. A non-empty document that is
-    /// not `{}` is parsed as a compact node list (`{"nodes":[...]}`). Parse
-    /// failures log an error and leave the previous graph in place.
+    /// Replace the graph with the one a compact interchange string holds
+    /// (`{"nodes":[...]}`, as `get_graph_json` writes). `{}` or an empty
+    /// string clears nothing; a string that cannot be read logs an error and
+    /// leaves the graph as it was.
     #[func]
     fn set_graph_json(&mut self, json: GString) {
         let text = json.to_string();
-        self.graph_json = json;
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed == "{}" {
             return;
         }
-        match parse_graph_json(trimmed) {
-            Ok(graph) => {
-                self.graph = graph;
-                self.generator = None;
-            }
-            Err(message) => {
-                godot_error!("VoxelGeneratorGraph.set_graph_json: {message}");
-            }
+        match parse_graph_json(trimmed).and_then(|graph| GraphFunction::from_legacy_graph(&graph)) {
+            Ok(function) => self.replace_main_function(function),
+            Err(message) => godot_error!("VoxelGeneratorGraph.set_graph_json: {message}"),
         }
     }
 
-    /// Build a sphere-SDF graph (center `(cx,cy,cz)`, radius `r`), compile it,
-    /// and return the sampled signed distance at world point `(px,py,pz)`.
-    /// Negative = inside the sphere. Returns `NaN` if the graph fails to
-    /// compile (malformed topology).
+    /// The signed distance of a sphere (`center`, radius `r`) at world point
+    /// `(px,py,pz)`, negative inside. Returns `NaN` for invalid input.
     #[func]
     #[allow(clippy::too_many_arguments)]
     fn sample_sphere_sdf(
-        &mut self,
+        &self,
         cx: f32,
         cy: f32,
         cz: f32,
@@ -5264,66 +5311,10 @@ impl VoxelGeneratorGraphGD {
             godot_error!("VoxelGeneratorGraph.sample_sphere_sdf: inputs must be finite and radius non-negative");
             return f32::NAN;
         }
-        use voxel_core::generators::graph::{
-            CompiledGraph, CompiledScratch, Graph, GraphInputs, GraphOutput, GraphPort, NodeKind,
-        };
-        // SdfSphere evaluates sdf_sphere(pos, ZERO, radius), so feed the
-        // sample point relative to the sphere center as the position inputs.
-        let mut graph = Graph::new();
-        let nx = graph.push(NodeKind::Constant(px - cx));
-        let ny = graph.push(NodeKind::Constant(py - cy));
-        let nz = graph.push(NodeKind::Constant(pz - cz));
-        let nr = graph.push(NodeKind::Constant(r));
-        let sphere = graph.push(NodeKind::SdfSphere {
-            x: Some(GraphPort {
-                node: nx,
-                output: 0,
-            }),
-            y: Some(GraphPort {
-                node: ny,
-                output: 0,
-            }),
-            z: Some(GraphPort {
-                node: nz,
-                output: 0,
-            }),
-            radius: Some(GraphPort {
-                node: nr,
-                output: 0,
-            }),
-        });
-        graph.push(NodeKind::OutputSdf {
-            a: Some(GraphPort {
-                node: sphere,
-                output: 0,
-            }),
-        });
-        // Cache the generator so the compiled graph is reused across calls.
-        self.generator = Some(voxel_core::generators::graph::GraphGenerator::new(graph));
-        let Some(generator) = self.generator.as_ref() else {
-            godot_error!("VoxelGeneratorGraph.sample_sphere_sdf: graph generator was not retained");
-            return f32::NAN;
-        };
-        let Ok(compiled) = CompiledGraph::compile(generator.graph()) else {
-            return f32::NAN;
-        };
-        let xs = [0.0f32];
-        let zs = [0.0f32];
-        let inputs = GraphInputs {
-            x: &xs,
-            y: 0.0,
-            z: &zs,
-        };
-        let mut scratch = CompiledScratch::new();
-        let mut out = Vec::new();
-        compiled.generate_slice(&inputs, 1, &mut scratch, &mut out, false);
-        out.into_iter()
-            .find(|(k, _)| *k == GraphOutput::Sdf)
-            .and_then(|(_, v)| v.into_iter().next())
-            .unwrap_or(f32::NAN)
+        sample_sdf(&sphere_at_graph(cx, cy, cz, r, px, py, pz), 0.0, 0.0, 0.0).unwrap_or(f32::NAN)
     }
 
-    /// Returns the number of nodes in the graph under construction.
+    /// Returns the number of nodes in the graph.
     #[func]
     fn get_node_count(&self) -> i32 {
         self.get_graph_node_count()
@@ -5337,32 +5328,66 @@ impl VoxelGeneratorGraphGD {
             godot_error!("VoxelGeneratorGraph.compile_and_sample: coordinates must be finite");
             return f32::NAN;
         }
-        if self.graph.nodes().is_empty() {
+        if self.main_function.bind().node_count() == 0 {
             return f32::NAN;
         }
-        use voxel_core::generators::graph::{
-            CompiledGraph, CompiledScratch, GraphInputs, GraphOutput,
-        };
-        let Ok(compiled) = CompiledGraph::compile(&self.graph) else {
-            return f32::NAN;
-        };
-        let xs = [x];
-        let zs = [z];
-        let inputs = GraphInputs { x: &xs, y, z: &zs };
-        let mut scratch = CompiledScratch::new();
-        let mut out = Vec::new();
-        compiled.generate_slice(&inputs, 1, &mut scratch, &mut out, false);
-        out.into_iter()
-            .find(|(kind, _)| *kind == GraphOutput::Sdf)
-            .and_then(|(_, values)| values.into_iter().next())
+        self.lowered_graph(false)
+            .ok()
+            .and_then(|graph| sample_sdf(&graph, x, y, z))
             .unwrap_or(f32::NAN)
     }
 }
 
 impl VoxelGeneratorGraphGD {
-    /// The graph under construction, as `do_graph` compiles it.
-    pub(crate) fn graph(&self) -> &voxel_core::generators::graph::Graph {
-        &self.graph
+    /// A node of the main function was renamed: the generator says so too.
+    ///
+    /// Takes a shared reference, so that a handler of either signal may read
+    /// the generator, and so that a rename never waits for the generator while
+    /// a thread holds the generator and waits for the function. The signal is
+    /// sent through the handle, which needs no mutable reference.
+    pub(crate) fn emit_node_name_changed(&self, node_id: i64) {
+        self.to_gd().signals().node_name_changed().emit(node_id);
+    }
+
+    /// The graph as the runtime evaluates it, or an error saying which node
+    /// cannot be lowered. With `eager`, every node that can be lowered is,
+    /// not only those an output reads.
+    pub(crate) fn lowered_graph(
+        &self,
+        eager: bool,
+    ) -> Result<std::sync::Arc<voxel_core::generators::graph::Graph>, FunctionError> {
+        self.main_function.bind().lowered(eager)
+    }
+
+    /// The same, with the error logged and `None` in its place.
+    fn runtime_graph(
+        &self,
+        method: &str,
+    ) -> Option<std::sync::Arc<voxel_core::generators::graph::Graph>> {
+        match self.lowered_graph(false) {
+            Ok(graph) => Some(graph),
+            Err(error) => {
+                godot_error!("VoxelGeneratorGraph.{method}: {error}");
+                None
+            }
+        }
+    }
+
+    /// Add one node of the port's first model to the graph. Answers the index
+    /// the node has there, which the port arguments of `add_node` use.
+    fn push_legacy(&mut self, kind: NodeKind, method: &str) -> i64 {
+        let function = self.main_function.bind();
+        match function.push_legacy(&kind) {
+            Ok(index) => i64::from(index),
+            Err(message) => {
+                godot_error!("VoxelGeneratorGraph.{method}: {message}");
+                -1
+            }
+        }
+    }
+
+    fn replace_main_function(&mut self, function: GraphFunction) {
+        self.main_function.bind().replace_with(function);
     }
 
     /// Build the engine-agnostic generator assigned to terrain. An empty graph
@@ -5370,10 +5395,15 @@ impl VoxelGeneratorGraphGD {
     /// silently turns into Waves. The pinned `use_xz_caching` property gates
     /// the core generator's XZ-prefix cache.
     pub(crate) fn create_core_generator(&self) -> voxel_core::storage::SharedVoxelGenerator {
-        let graph = if self.graph.nodes().is_empty() {
-            default_sphere_graph()
-        } else {
-            self.graph.clone()
+        let graph = match self.lowered_graph(false) {
+            Ok(graph) if graph.nodes().is_empty() => default_sphere_graph(),
+            Ok(graph) => (*graph).clone(),
+            Err(error) => {
+                // Reported once per terrain: it asks for its generator when it
+                // is set up, not for every block.
+                godot_error!("VoxelGeneratorGraph: the graph does not lower: {error}");
+                voxel_core::generators::graph::Graph::new()
+            }
         };
         Arc::new(
             voxel_core::generators::graph::GraphGenerator::new(graph)
@@ -5382,6 +5412,8 @@ impl VoxelGeneratorGraphGD {
     }
 }
 
+/// The graph of an empty generator: a sphere of radius 32 at the origin, so
+/// that assigning the resource never gives an empty world.
 fn default_sphere_graph() -> voxel_core::generators::graph::Graph {
     use voxel_core::generators::graph::{Graph, GraphPort, NodeKind};
     let mut graph = Graph::new();
@@ -5453,6 +5485,27 @@ pub(crate) fn graph_compile_error_report(
             format!("an input references node {id}, which does not exist"),
         ),
     }
+}
+
+/// A graph holding one sphere: the signed distance of the sphere of radius
+/// `r` around `(cx, cy, cz)`, read at `(px, py, pz)`. `SdfSphere` measures
+/// from the origin, so the point goes in relative to the center.
+fn sphere_at_graph(cx: f32, cy: f32, cz: f32, r: f32, px: f32, py: f32, pz: f32) -> Graph {
+    let mut graph = Graph::new();
+    let x = graph.push(NodeKind::Constant(px - cx));
+    let y = graph.push(NodeKind::Constant(py - cy));
+    let z = graph.push(NodeKind::Constant(pz - cz));
+    let radius = graph.push(NodeKind::Constant(r));
+    let sphere = graph.push(NodeKind::SdfSphere {
+        x: Some(GraphPort::new(x)),
+        y: Some(GraphPort::new(y)),
+        z: Some(GraphPort::new(z)),
+        radius: Some(GraphPort::new(radius)),
+    });
+    graph.push(NodeKind::OutputSdf {
+        a: Some(GraphPort::new(sphere)),
+    });
+    graph
 }
 
 /// Sample the first SDF output of a compiled graph at a single world point.
@@ -5720,26 +5773,39 @@ fn parse_graph_json(text: &str) -> Result<voxel_core::generators::graph::Graph, 
         let c = json_i64_field(object, "c").unwrap_or(-1);
         let d = json_i64_field(object, "d").unwrap_or(-1);
         let value = json_f32_field(object, "value").unwrap_or(0.0);
-        if kind == "Expression" {
+        let value2 = json_f32_field(object, "value2").unwrap_or(0.0);
+        let node_kind = if kind == "Expression" {
             let expr = json_string_field(object, "expr").unwrap_or_default();
-            match voxel_core::generators::graph::expression_node::ExpressionNode::new(
-                &expr,
-                &[("x", 0), ("y", 1), ("z", 2)],
+            // An expression over `x`, `y`, `z`, or over the inputs its
+            // `vars` and `ports` name.
+            match (
+                json_string_array_field(object, "vars"),
+                json_i64_array_field(object, "ports"),
             ) {
-                Ok(parsed) => {
-                    graph.push(voxel_core::generators::graph::NodeKind::Expression {
+                (Some(names), Some(ports)) if !names.is_empty() => {
+                    voxel_core::generators::graph::expression_inputs_from_spec(
+                        &expr, &names, &ports,
+                    )?
+                }
+                _ => {
+                    let parsed =
+                        voxel_core::generators::graph::expression_node::ExpressionNode::new(
+                            &expr,
+                            &[("x", 0), ("y", 1), ("z", 2)],
+                        )?;
+                    voxel_core::generators::graph::NodeKind::Expression {
                         x: voxel_core::generators::graph::optional_graph_port(a),
                         y: voxel_core::generators::graph::optional_graph_port(b),
                         z: voxel_core::generators::graph::optional_graph_port(c),
                         expr: std::sync::Arc::new(parsed),
-                    });
-                    continue;
+                    }
                 }
-                Err(message) => return Err(message),
             }
-        }
-        let Some(node_kind) = node_kind_from_spec(&kind, a, b, c, d, value) else {
-            return Err(format!("unknown node kind '{kind}'"));
+        } else {
+            let Some(node_kind) = node_kind_from_spec(&kind, a, b, c, d, value, value2) else {
+                return Err(format!("unknown node kind '{kind}'"));
+            };
+            node_kind
         };
         graph.push(node_kind);
     }
@@ -5783,31 +5849,159 @@ fn json_number_token<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+/// The items of an array under `key`, between its brackets.
+fn json_array_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let rest = object.split_once(&needle)?.1;
+    let rest = rest.trim_start().strip_prefix('[')?;
+    let end = rest.find(']')?;
+    Some(&rest[..end])
+}
+
+fn json_string_array_field(object: &str, key: &str) -> Option<Vec<String>> {
+    let items = json_array_field(object, key)?;
+    if items.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        items
+            .split(',')
+            .map(|item| item.trim().trim_matches('"').to_owned())
+            .collect(),
+    )
+}
+
+fn json_i64_array_field(object: &str, key: &str) -> Option<Vec<i64>> {
+    let items = json_array_field(object, key)?;
+    if items.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    items
+        .split(',')
+        .map(|item| item.trim().parse::<i64>())
+        .collect::<Result<Vec<i64>, _>>()
+        .ok()
+}
+
 #[cfg(test)]
 mod graph_json_tests {
     use super::parse_graph_json;
-    use voxel_core::generators::graph::NodeKind;
+    use voxel_core::generators::graph::function::{GraphFunction, NoFunctions};
+    use voxel_core::generators::graph::{graph_to_json, lower_everything, GraphPort, NodeKind};
+
+    /// The text a graph has once it went through the main function of a
+    /// generator, as `get_graph_json` writes it after `set_graph_json` read it.
+    fn through_main_function(text: &str) -> String {
+        let graph = parse_graph_json(text).expect("the interchange reads");
+        let function = GraphFunction::from_legacy_graph(&graph).expect("the graph converts");
+        graph_to_json(&lower_everything(&function, &NoFunctions).expect("the graph lowers"))
+    }
+
+    fn sample(graph: &voxel_core::generators::graph::Graph, x: f32, y: f32, z: f32) -> f32 {
+        let compiled = voxel_core::generators::graph::CompiledGraph::compile(graph).unwrap();
+        let mut scratch = voxel_core::generators::graph::CompiledScratch::new();
+        super::sample_compiled_sdf(&compiled, x, y, z, &mut scratch)
+    }
+
+    /// Whether two interchange texts hold graphs that make the same thing.
+    /// The main function writes its nodes in the order they feed the outputs,
+    /// which is not the order they were written in.
+    fn same_values(first: &str, second: &str) -> bool {
+        let first = parse_graph_json(first).expect("the first reads");
+        let second = parse_graph_json(second).expect("the second reads");
+        if first.nodes().len() != second.nodes().len() {
+            return false;
+        }
+        [
+            (0.0f32, 0.0f32, 0.0f32),
+            (1.0, 2.0, 3.0),
+            (-4.0, 0.5, 2.0),
+            (10.0, -10.0, 7.0),
+            (0.75, 9.0, 9.0),
+        ]
+        .iter()
+        .all(|&(x, y, z)| (sample(&first, x, y, z) - sample(&second, x, y, z)).abs() < 1e-5)
+    }
 
     #[test]
-    fn parse_graph_json_reads_documented_node_list() {
-        let graph = parse_graph_json(
-            r#"{"nodes":[
-                {"kind":"InputY"},
-                {"kind":"SdfPlane","a":0},
-                {"kind":"Constant","value":10},
-                {"kind":"OutputSdf","a":1}
-            ]}"#,
+    fn graph_json_round_trips_through_the_main_function() {
+        let text = r#"{"nodes":[
+            {"id":0,"kind":"InputX"},
+            {"id":1,"kind":"InputY"},
+            {"id":2,"kind":"InputZ"},
+            {"id":3,"kind":"Constant","value":2.5},
+            {"id":4,"kind":"Add","a":0,"b":3},
+            {"id":5,"kind":"Expression","a":4,"b":1,"c":2,"expr":"x + y * z"},
+            {"id":6,"kind":"SdfSphere","a":5,"b":1,"c":2},
+            {"id":7,"kind":"ImageRepeat","a":0,"b":1,"value":0.75,"value2":1},
+            {"id":8,"kind":"Min","a":6,"b":7},
+            {"id":9,"kind":"OutputSdf","a":8}
+        ]}"#;
+        let again = through_main_function(text);
+        assert!(same_values(text, &again), "{again}");
+        // A second pass changes nothing more.
+        assert_eq!(through_main_function(&again), again);
+
+        // The brush a tool uses: a unit sphere unioned with the SDF it reads.
+        let brush = r#"{"nodes":[{"id":0,"kind":"InputSdf"},{"id":1,"kind":"InputX"},{"id":2,"kind":"InputY"},{"id":3,"kind":"InputZ"},{"id":4,"kind":"Constant","value":1},{"id":5,"kind":"SdfSphere","a":1,"b":2,"c":3,"d":4},{"id":6,"kind":"Min","a":0,"b":5},{"id":7,"kind":"OutputSdf","a":6}]}"#;
+        assert!(same_values(brush, &through_main_function(brush)));
+
+        // The first model's defaults hold: a sphere with no wire to its radius
+        // has radius 1, and nothing auto-connects.
+        let unit = r#"{"nodes":[{"id":0,"kind":"InputX"},{"id":1,"kind":"InputY"},{"id":2,"kind":"InputZ"},{"id":3,"kind":"SdfSphere","a":0,"b":1,"c":2},{"id":4,"kind":"OutputSdf","a":3}]}"#;
+        let graph = parse_graph_json(unit).unwrap();
+        let lowered = lower_everything(
+            &GraphFunction::from_legacy_graph(&graph).unwrap(),
+            &NoFunctions,
         )
-        .expect("valid interchange");
-        assert_eq!(graph.nodes().len(), 4);
-        assert!(matches!(graph.nodes()[0].kind, NodeKind::InputY));
-        assert!(matches!(graph.nodes()[2].kind, NodeKind::Constant(v) if v == 10.0));
+        .unwrap();
+        assert!((sample(&lowered, 0.0, 0.0, 0.0) + 1.0).abs() < 1e-5);
+        // An output nothing feeds gives zero, not y: the first model has no auto-connect.
+        let loose = r#"{"nodes":[{"kind":"OutputSdf"}]}"#;
+        let graph = parse_graph_json(loose).unwrap();
+        let lowered = lower_everything(
+            &GraphFunction::from_legacy_graph(&graph).unwrap(),
+            &NoFunctions,
+        )
+        .unwrap();
+        assert_eq!(sample(&lowered, 3.0, 5.0, 7.0), 0.0);
+    }
+
+    #[test]
+    fn graph_json_reads_two_values_and_named_expression_inputs() {
+        // A smoothstep keeps both edges, an image its fill and filter, an
+        // expression the inputs its names bind to.
+        let text = r#"{"nodes":[{"id":0,"kind":"InputX"},{"id":1,"kind":"Constant","value":4},{"id":2,"kind":"Smoothstep","a":0,"value":1.5,"value2":4.25},{"id":3,"kind":"Powi","a":2,"value":3},{"id":4,"kind":"Expression","a":1,"b":3,"c":-1,"d":-1,"expr":"u + v","vars":["u","v"],"ports":[1,3]},{"id":5,"kind":"OutputSdf","a":4}]}"#;
+        let graph = parse_graph_json(text).expect("the interchange reads");
+        assert!(matches!(
+            graph.nodes()[2].kind,
+            NodeKind::Smoothstep { edge0, edge1, .. } if edge0 == 1.5 && edge1 == 4.25
+        ));
+        assert!(matches!(
+            &graph.nodes()[4].kind,
+            NodeKind::ExpressionInputs { inputs, .. }
+                if inputs.len() == 2 && inputs[0] == Some(GraphPort::new(1))
+        ));
+        let again = through_main_function(text);
+        assert!(same_values(text, &again), "{again}");
+        assert!(
+            again.contains("\"ports\":[0,3],\"vars\":[\"u\",\"v\"]"),
+            "{again}"
+        );
+        assert_eq!(through_main_function(&again), again);
+        // A name that is no identifier, or more names than ports, is refused.
+        assert!(parse_graph_json(
+            r#"{"nodes":[{"kind":"Expression","expr":"u","vars":["2u"],"ports":[0]}]}"#
+        )
+        .is_err());
+        assert!(parse_graph_json(
+            r#"{"nodes":[{"kind":"Expression","expr":"u + v","vars":["u","v"],"ports":[0]}]}"#
+        )
+        .is_err());
         assert!(parse_graph_json(r#"{"nodes":[{"kind":"Nope"}]}"#).is_err());
     }
 }
 
-/// Engine-free tests for the pinned VoxelGeneratorGraph surface. All helpers
-/// under test only touch voxel-core types, so no Godot runtime is needed.
 #[cfg(test)]
 mod graph_generator_tests {
     use super::{
@@ -5816,8 +6010,10 @@ mod graph_generator_tests {
         validate_graph_finite_float, validate_graph_subdivision_size, validate_graph_texture_mode,
         waves_preset_graph, VoxelGeneratorGraphGD,
     };
+    use voxel_core::generators::graph::function::{GraphFunction, NoFunctions};
     use voxel_core::generators::graph::{
-        CompiledGraph, CompiledScratch, Graph, GraphNode, GraphPort, NodeKind, TopoError,
+        lower_everything, CompiledGraph, CompiledScratch, Graph, GraphNode, GraphPort, NodeKind,
+        TopoError,
     };
 
     /// Sphere SDF of radius `radius` centred at the origin, fed by the world
@@ -5986,6 +6182,30 @@ mod graph_generator_tests {
             .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn generator_graph_waves_preset_goes_through_the_main_function() {
+        // The preset is loaded into the generator's main function, and lowered
+        // from there: what it makes is what the first model made.
+        let function =
+            GraphFunction::from_legacy_graph(&waves_preset_graph()).expect("the preset converts");
+        let graph = lower_everything(&function, &NoFunctions).expect("the preset lowers");
+        let compiled = CompiledGraph::compile(&graph).expect("waves preset compiles");
+        let mut scratch = CompiledScratch::new();
+        for (x, y, z) in [
+            (0.0f32, 0.0f32, 0.0f32),
+            (10.0, 0.0, 0.0),
+            (0.0, 42.0, 10.0),
+            (25.0, -7.0, 40.0),
+        ] {
+            let expected = (0.1 * x).sin() + (0.1 * z).cos();
+            let actual = sample_compiled_sdf(&compiled, x, y, z, &mut scratch);
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "sdf at ({x},{y},{z}): {actual} vs {expected}"
+            );
+        }
     }
 
     #[test]

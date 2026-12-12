@@ -22,16 +22,25 @@
 //! Range analysis is still conservative for hard nodes.
 
 pub mod expression_node;
+pub mod function;
 pub mod generator_graph;
 pub mod image;
 pub mod runtime;
 pub mod sphere_bake;
 
+pub use function::{
+    auto_connect_of_port, is_valid_identifier, lower, lower_everything, node_input_autoconnect,
+    node_input_count, node_input_name, node_matches_port, node_output_count, node_output_name,
+    node_type, node_type_id_from_name, AutoConnect, Category, FunctionError, FunctionNode,
+    FunctionResolver, GraphFunction, IoPort, NodeTypeSpec, ParamDefault, ParamSpec, ParamType,
+    ParamValue, PortSpec, NODE_TYPE_COUNT, NULL_NODE_ID,
+};
 pub use generator_graph::GraphGenerator;
 pub use runtime::{
-    graph_to_json, node_kind_from_spec, node_kind_to_spec, optional_graph_port, CompiledGraph,
-    CompiledScratch, Graph, GraphInputs, GraphNode, GraphNodeId, GraphOutput, GraphParam,
-    GraphPort, GraphScratch, NodeKind, NodeSpec, TopoError,
+    expression_inputs_from_spec, graph_to_json, node_kind_from_spec, node_kind_to_spec,
+    optional_graph_port, CompiledGraph, CompiledScratch, Graph, GraphInputs, GraphNode,
+    GraphNodeId, GraphOutput, GraphParam, GraphPort, GraphScratch, ImageFilter, NodeKind, NodeSpec,
+    TopoError, VectorComponent,
 };
 pub use sphere_bake::{
     bake_sphere_bumpmap, bake_sphere_normalmap, panorama_direction, SphereBakeError,

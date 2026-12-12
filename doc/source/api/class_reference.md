@@ -1049,10 +1049,12 @@ A terrain from a heightmap a script provides.
 
 Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
 
-A terrain from a graph of nodes, built by script or loaded from the graph editor.
+A terrain from a graph of nodes: the main function `get_main_function` hands out, built node by node, or with the port's first model of a graph (`add_node`, `get_graph_json`).
 
 **Methods**
 
+- `_get_graph_data() -> Dictionary`
+- `_set_graph_data(data: Dictionary)`
 - `add_expression_node(expression: String, x: int, y: int, z: int) -> int`
 - `add_image2d_node(width: int, height: int, fill: float, x: int, y: int) -> int`
 - `add_node(kind: String, a: int, b: int, c: int, d: int, value: float) -> int`
@@ -1070,6 +1072,7 @@ A terrain from a graph of nodes, built by script or loaded from the graph editor
 - `generate_image_from_sdf(im: Image, transform: Transform3D, size: Vector2)`
 - `get_graph_json() -> String`
 - `get_graph_node_count() -> int`
+- `get_main_function() -> VoxelGraphFunction`
 - `get_node_count() -> int`
 - `get_sdf_clip_threshold() -> float`
 - `get_subdivision_size() -> int`
@@ -1092,6 +1095,11 @@ A terrain from a graph of nodes, built by script or loaded from the graph editor
 **Properties**
 
 - `debug_block_clipping: bool` = false
+- `graph_data: Dictionary` = `{
+"connections": [],
+"nodes": {},
+"version": 2
+}` *(saved, not in the inspector)*
 - `sdf_clip_threshold: float` = 1.5
 - `subdivision_size: int` = 16
 - `texture_mode: int` = 0
@@ -1109,7 +1117,75 @@ A terrain from a graph of nodes, built by script or loaded from the graph editor
 
 **This port's own:** `add_expression_node(expression: String, x: int, y: int, z: int) -> int`, `add_image2d_node(width: int, height: int, fill: float, x: int, y: int) -> int`, `add_node(kind: String, a: int, b: int, c: int, d: int, value: float) -> int`, `clear_graph()`, `compile_and_sample(x: float, y: float, z: float) -> float`, `compile_graph() -> bool`, `get_graph_json() -> String`, `get_graph_node_count() -> int`, `get_node_count() -> int`, `sample_sphere_sdf(cx: float, cy: float, cz: float, r: float, px: float, py: float, pz: float) -> float`, `set_graph_json(json: String)`
 
-**Not in this port yet:** `get_main_function() -> VoxelGraphFunction`
+
+### VoxelGraphFunction
+
+Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
+
+The graph a script edits, node by node and wire by wire: typed nodes, their parameters, and function nodes calling other functions. A generator generates from its main one.
+
+**Methods**
+
+- `_get_graph_data() -> Dictionary`
+- `_get_input_definitions() -> Array`
+- `_get_output_definitions() -> Array`
+- `_set_graph_data(data: Dictionary)`
+- `_set_input_definitions(data: Array)`
+- `_set_output_definitions(data: Array)`
+- `add_connection(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int)`
+- `can_connect(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int) -> bool`
+- `clear()`
+- `compile_and_sample(x: float, y: float, z: float) -> float`
+- `create_function_node(function: VoxelGraphFunction, position: Vector2, id: int) -> int`
+- `create_node(type_id: int, position: Vector2, id: int) -> int`
+- `find_node_by_name(name: StringName) -> int`
+- `get_connections() -> Array`
+- `get_node_default_input(node_id: int, input_index: int)`
+- `get_node_default_inputs_autoconnect(node_id: int) -> bool`
+- `get_node_gui_position(node_id: int) -> Vector2`
+- `get_node_gui_size(node_id: int) -> Vector2`
+- `get_node_ids() -> PackedInt32Array`
+- `get_node_input_index(node_id: int, input_name: String) -> int`
+- `get_node_name(node_id: int) -> StringName`
+- `get_node_output_index(node_id: int, output_name: String) -> int`
+- `get_node_param(node_id: int, param_index: int)`
+- `get_node_type_count() -> int`
+- `get_node_type_id(node_id: int) -> int`
+- `get_node_type_info(type_id: int) -> Dictionary`
+- `paste_graph_with_pre_generated_ids(graph: VoxelGraphFunction, node_ids: PackedInt32Array, gui_offset: Vector2)`
+- `remove_connection(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int)`
+- `remove_node(node_id: int)`
+- `set_expression_node_inputs(node_id: int, names: PackedStringArray)`
+- `set_node_default_input(node_id: int, input_index: int, value: Variant)`
+- `set_node_default_input_by_name(node_id: int, input_name: String, value: Variant)`
+- `set_node_default_inputs_autoconnect(node_id: int, enabled: bool)`
+- `set_node_gui_position(node_id: int, position: Vector2)`
+- `set_node_gui_size(node_id: int, size: Vector2)`
+- `set_node_name(node_id: int, name: StringName)`
+- `set_node_param(node_id: int, param_index: int, value: Variant)`
+- `set_node_param_by_name(node_id: int, param_name: String, value: Variant)`
+- `set_node_param_null(node_id: int, param_index: int)`
+
+**Properties**
+
+- `graph_data: Dictionary` = `{
+"connections": [],
+"nodes": {},
+"version": 2
+}` *(saved, not in the inspector)*
+- `input_definitions: Array` = `[]`
+- `output_definitions: Array` = `[]`
+
+**Signals**
+
+- `compiled()`
+- `node_name_changed(node_id: int)`
+
+**Constants**
+
+`NODE_ABS = 11`, `NODE_ADD = 5`, `NODE_CLAMP = 20`, `NODE_COMMENT = 50`, `NODE_CONSTANT = 0`, `NODE_CURVE = 25`, `NODE_CUSTOM_INPUT = 52`, `NODE_CUSTOM_OUTPUT = 53`, `NODE_DISTANCE_2D = 18`, `NODE_DISTANCE_3D = 19`, `NODE_DIVIDE = 8`, `NODE_EXPRESSION = 46`, `NODE_FAST_NOISE_2D = 39`, `NODE_FAST_NOISE_2_2D = 57`, `NODE_FAST_NOISE_2_3D = 58`, `NODE_FAST_NOISE_3D = 40`, `NODE_FAST_NOISE_GRADIENT_2D = 41`, `NODE_FAST_NOISE_GRADIENT_3D = 42`, `NODE_FLOOR = 10`, `NODE_FRACT = 13`, `NODE_FUNCTION = 51`, `NODE_IMAGE_2D = 29`, `NODE_INPUT_SDF = 49`, `NODE_INPUT_X = 1`, `NODE_INPUT_Y = 2`, `NODE_INPUT_Z = 3`, `NODE_MAX = 17`, `NODE_MIN = 16`, `NODE_MIX = 22`, `NODE_MULTIPLY = 7`, `NODE_NOISE_2D = 27`, `NODE_NOISE_3D = 28`, `NODE_NORMALIZE_3D = 38`, `NODE_OUTPUT_SDF = 4`, `NODE_OUTPUT_SINGLE_TEXTURE = 45`, `NODE_OUTPUT_WEIGHT = 43`, `NODE_POW = 48`, `NODE_POWI = 47`, `NODE_RELAY = 54`, `NODE_REMAP = 23`, `NODE_SDF_BOX = 31`, `NODE_SDF_PLANE = 30`, `NODE_SDF_PREVIEW = 34`, `NODE_SDF_SMOOTH_SUBTRACT = 37`, `NODE_SDF_SMOOTH_UNION = 36`, `NODE_SDF_SPHERE = 32`, `NODE_SDF_SPHERE_HEIGHTMAP = 35`, `NODE_SDF_TORUS = 33`, `NODE_SELECT = 26`, `NODE_SIN = 9`, `NODE_SMOOTHSTEP = 24`, `NODE_SPOTS_2D = 55`, `NODE_SPOTS_3D = 56`, `NODE_SQRT = 12`, `NODE_STEPIFY = 14`, `NODE_SUBTRACT = 6`, `NODE_TYPE_COUNT = 59`, `NODE_WRAP = 15`
+
+**This port's own:** `compile_and_sample(x: float, y: float, z: float) -> float`
 
 
 ### VoxelGeneratorMultipass
@@ -3067,27 +3143,6 @@ A* pathfinding for agents walking on blocky terrain.
 
 
 ## Graph and editor helpers
-
-### VoxelGraphFunction
-
-Inherits `Resource`. **Partial**: some of what upstream gives it is not here yet.
-
-A function of the graph editor: a name, and a graph that compiles and samples.
-
-**Methods**
-
-- `compile_and_sample(px: float, py: float, pz: float) -> float`
-- `get_name() -> String`
-- `set_name(name: String)`
-
-**Constants**
-
-`NODE_ABS = 11`, `NODE_ADD = 5`, `NODE_CLAMP = 20`, `NODE_COMMENT = 50`, `NODE_CONSTANT = 0`, `NODE_CURVE = 25`, `NODE_CUSTOM_INPUT = 52`, `NODE_CUSTOM_OUTPUT = 53`, `NODE_DISTANCE_2D = 18`, `NODE_DISTANCE_3D = 19`, `NODE_DIVIDE = 8`, `NODE_EXPRESSION = 46`, `NODE_FAST_NOISE_2D = 39`, `NODE_FAST_NOISE_2_2D = 57`, `NODE_FAST_NOISE_2_3D = 58`, `NODE_FAST_NOISE_3D = 40`, `NODE_FAST_NOISE_GRADIENT_2D = 41`, `NODE_FAST_NOISE_GRADIENT_3D = 42`, `NODE_FLOOR = 10`, `NODE_FRACT = 13`, `NODE_FUNCTION = 51`, `NODE_IMAGE_2D = 29`, `NODE_INPUT_SDF = 49`, `NODE_INPUT_X = 1`, `NODE_INPUT_Y = 2`, `NODE_INPUT_Z = 3`, `NODE_MAX = 17`, `NODE_MIN = 16`, `NODE_MIX = 22`, `NODE_MULTIPLY = 7`, `NODE_NOISE_2D = 27`, `NODE_NOISE_3D = 28`, `NODE_NORMALIZE_3D = 38`, `NODE_OUTPUT_SDF = 4`, `NODE_OUTPUT_SINGLE_TEXTURE = 45`, `NODE_OUTPUT_WEIGHT = 43`, `NODE_POW = 48`, `NODE_POWI = 47`, `NODE_RELAY = 54`, `NODE_REMAP = 23`, `NODE_SDF_BOX = 31`, `NODE_SDF_PLANE = 30`, `NODE_SDF_PREVIEW = 34`, `NODE_SDF_SMOOTH_SUBTRACT = 37`, `NODE_SDF_SMOOTH_UNION = 36`, `NODE_SDF_SPHERE = 32`, `NODE_SDF_SPHERE_HEIGHTMAP = 35`, `NODE_SDF_TORUS = 33`, `NODE_SELECT = 26`, `NODE_SIN = 9`, `NODE_SMOOTHSTEP = 24`, `NODE_SPOTS_2D = 55`, `NODE_SPOTS_3D = 56`, `NODE_SQRT = 12`, `NODE_STEPIFY = 14`, `NODE_SUBTRACT = 6`, `NODE_TYPE_COUNT = 59`, `NODE_WRAP = 15`
-
-**This port's own:** `compile_and_sample(px: float, py: float, pz: float) -> float`, `get_name() -> String`, `set_name(name: String)`
-
-**Not in this port yet:** `add_connection(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int)`, `can_connect(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int) -> bool`, `clear()`, `create_function_node(function: VoxelGraphFunction, position: Vector2, id: int) -> int`, `create_node(type_id: int, position: Vector2, id: int) -> int`, `find_node_by_name(name: StringName) -> int`, `get_connections() -> Array`, `get_node_default_input(node_id: int, input_index: int) -> Variant`, `get_node_default_inputs_autoconnect(node_id: int) -> bool`, `get_node_gui_position(node_id: int) -> Vector2`, `get_node_gui_size(node_id: int) -> Vector2`, `get_node_ids() -> PackedInt32Array`, `get_node_input_index(node_id: int, input_name: String) -> int`, `get_node_name(node_id: int) -> StringName`, `get_node_output_index(node_id: int, output_name: String) -> int`, `get_node_param(node_id: int, param_index: int) -> Variant`, `get_node_type_count() -> int`, `get_node_type_id(node_id: int) -> int`, `get_node_type_info(type_id: int) -> Dictionary`, `paste_graph_with_pre_generated_ids(graph: VoxelGraphFunction, node_ids: PackedInt32Array, gui_offset: Vector2)`, `remove_connection(src_node_id: int, src_port_index: int, dst_node_id: int, dst_port_index: int)`, `remove_node(node_id: int)`, `set_expression_node_inputs(node_id: int, names: PackedStringArray)`, `set_node_default_input(node_id: int, input_index: int, value: Variant)`, `set_node_default_input_by_name(node_id: int, input_name: String, value: Variant)`, `set_node_default_inputs_autoconnect(node_id: int, enabled: bool)`, `set_node_gui_position(node_id: int, position: Vector2)`, `set_node_gui_size(node_id: int, size: Vector2)`, `set_node_name(node_id: int, name: StringName)`, `set_node_param(node_id: int, param_index: int, value: Variant)`, `set_node_param_by_name(node_id: int, param_name: String, value: Variant)`, `set_node_param_null(node_id: int, param_index: int)`, `input_definitions: Array`, `output_definitions: Array`, `compiled(...)`, `node_name_changed(...)`
-
 
 ### VoxelGraphNode
 

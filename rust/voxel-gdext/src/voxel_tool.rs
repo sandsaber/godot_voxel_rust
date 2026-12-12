@@ -1138,14 +1138,21 @@ macro_rules! finish_lod_with {
                 transform: Transform3DGd,
                 area_size: Vector3,
             ) {
+                // The brush is the graph as the runtime evaluates it.
                 let compiled = {
                     let resource = graph.bind();
-                    match voxel_core::generators::graph::CompiledGraph::compile(resource.graph()) {
+                    let lowered = resource
+                        .lowered_graph(false)
+                        .map_err(|error| error.to_string())
+                        .and_then(|graph| {
+                            voxel_core::generators::graph::CompiledGraph::compile(&graph)
+                                .map_err(|error| crate::voxel_buffer::graph_compile_error_report(&error).1)
+                        });
+                    match lowered {
                         Ok(compiled) => compiled,
-                        Err(error) => {
+                        Err(message) => {
                             godot_error!(
-                                "VoxelToolLodTerrain.do_graph: the graph does not compile: {}",
-                                crate::voxel_buffer::graph_compile_error_report(&error).1
+                                "VoxelToolLodTerrain.do_graph: the graph does not compile: {message}"
                             );
                             return;
                         }

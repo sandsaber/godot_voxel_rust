@@ -10,6 +10,18 @@
 
 use crate::string::expression_parser::{self, Function, Node as AstNode};
 
+/// Whether Godot would accept `name` as an identifier: a letter or `_`
+/// first, then letters, digits and `_`. ASCII only, as the expression parser
+/// reads them.
+pub fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// An expression node that evaluates a string expression at each voxel.
 ///
 /// The expression is parsed once at construction, then evaluated per-voxel.
@@ -83,6 +95,11 @@ impl ExpressionNode {
             variable_ports: var_ports,
             expression_text: expression.to_string(),
         })
+    }
+
+    /// The names of the variables, in the order of their input ports.
+    pub fn variable_names(&self) -> impl Iterator<Item = &str> {
+        self.variable_ports.iter().map(|(name, _)| name.as_str())
     }
 
     /// Evaluate the expression for a single set of input values.

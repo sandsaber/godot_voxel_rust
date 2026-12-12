@@ -4091,7 +4091,7 @@ mod tests {
         let spec = crate::generators::graph::node_kind_to_spec(&NodeKind::InputSdf);
         assert_eq!(spec.kind, "InputSdf");
         assert!(matches!(
-            crate::generators::graph::node_kind_from_spec("InputSdf", -1, -1, -1, -1, 0.0),
+            crate::generators::graph::node_kind_from_spec("InputSdf", -1, -1, -1, -1, 0.0, 0.0),
             Some(NodeKind::InputSdf)
         ));
 

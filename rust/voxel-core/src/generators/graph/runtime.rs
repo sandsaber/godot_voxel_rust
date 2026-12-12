@@ -251,6 +251,74 @@ pub enum NodeKind {
         z: Option<GraphPort>,
         expr: std::sync::Arc<crate::generators::graph::expression_node::ExpressionNode>,
     },
+    /// `snapped(x, step)`: with a nonzero `step`, `floor(x / step + 0.5) *
+    /// step`, else `x`. Upstream `NODE_STEPIFY`.
+    Stepify {
+        x: Option<GraphPort>,
+        step: Option<GraphPort>,
+    },
+    /// `x - length * floor(x / length)`, and `0.0` when `length` is zero.
+    /// Upstream `NODE_WRAP`.
+    Wrap {
+        x: Option<GraphPort>,
+        length: Option<GraphPort>,
+    },
+    /// `t < threshold ? a : b`. Upstream `NODE_SELECT`.
+    Select {
+        a: Option<GraphPort>,
+        b: Option<GraphPort>,
+        t: Option<GraphPort>,
+        threshold: f32,
+    },
+    /// `x` to a constant positive integer power, by multiplication.
+    /// Upstream `NODE_POWI`.
+    Powi { x: Option<GraphPort>, power: u32 },
+    /// Godot's `smoothstep(edge0, edge1, x)`: `edge0` itself where the two
+    /// edges are equal to within epsilon. Upstream `NODE_SMOOTHSTEP`.
+    Smoothstep {
+        x: Option<GraphPort>,
+        edge0: f32,
+        edge1: f32,
+    },
+    /// One of the four outputs of upstream `NODE_NORMALIZE_3D`: a component
+    /// of the unit vector, or the length it divides by. `0.0` where the
+    /// length is zero, as [`NodeKind::Normalize3D`] gives.
+    VectorComponent {
+        x: Option<GraphPort>,
+        y: Option<GraphPort>,
+        z: Option<GraphPort>,
+        component: VectorComponent,
+    },
+    /// A sample of an image in pixel coordinates, repeated past its edges.
+    /// Upstream `NODE_IMAGE_2D`.
+    ImageRepeat {
+        x: Option<GraphPort>,
+        y: Option<GraphPort>,
+        image: std::sync::Arc<crate::generators::graph::image::Image2D>,
+        filter: ImageFilter,
+    },
+    /// An expression with as many inputs as it has variables, each named.
+    /// Upstream `NODE_EXPRESSION`, whose inputs a script names.
+    ExpressionInputs {
+        inputs: Vec<Option<GraphPort>>,
+        expr: std::sync::Arc<crate::generators::graph::expression_node::ExpressionNode>,
+    },
+}
+
+/// What [`NodeKind::VectorComponent`] answers of a vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorComponent {
+    X,
+    Y,
+    Z,
+    Length,
+}
+
+/// How [`NodeKind::ImageRepeat`] samples between pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFilter {
+    Nearest,
+    Bilinear,
 }
 
 impl NodeKind {
@@ -303,6 +371,14 @@ impl NodeKind {
             NodeKind::OutputSdf { a } => vec![*a],
             NodeKind::Image2D { x, y, .. } => vec![*x, *y],
             NodeKind::Expression { x, y, z, .. } => vec![*x, *y, *z],
+            NodeKind::Stepify { x, step } => vec![*x, *step],
+            NodeKind::Wrap { x, length } => vec![*x, *length],
+            NodeKind::Select { a, b, t, .. } => vec![*a, *b, *t],
+            NodeKind::Powi { x, .. } => vec![*x],
+            NodeKind::Smoothstep { x, .. } => vec![*x],
+            NodeKind::VectorComponent { x, y, z, .. } => vec![*x, *y, *z],
+            NodeKind::ImageRepeat { x, y, .. } => vec![*x, *y],
+            NodeKind::ExpressionInputs { inputs, .. } => inputs.clone(),
         }
     }
 
@@ -767,6 +843,84 @@ impl Graph {
                         .collect();
                     scratch.put(id, expr.evaluate_slice(&[&xs, &ys, &zs]));
                 }
+                NodeKind::Stepify { x, step } => {
+                    let r = binop(scratch, x, step, slice_size, crate::math::funcs::snappedf);
+                    scratch.put(id, r);
+                }
+                NodeKind::Wrap { x, length } => {
+                    let r = binop(
+                        scratch,
+                        x,
+                        length,
+                        slice_size,
+                        crate::math::funcs::wrapf_f32,
+                    );
+                    scratch.put(id, r);
+                }
+                NodeKind::Select { a, b, t, threshold } => {
+                    let threshold = *threshold;
+                    let r = ternary(scratch, a, b, t, slice_size, |a, b, t| {
+                        if t < threshold {
+                            a
+                        } else {
+                            b
+                        }
+                    });
+                    scratch.put(id, r);
+                }
+                NodeKind::Powi { x, power } => {
+                    let r = monop(scratch, x, slice_size, |v| power_of(v, *power));
+                    scratch.put(id, r);
+                }
+                NodeKind::Smoothstep { x, edge0, edge1 } => {
+                    let r = monop(scratch, x, slice_size, |v| {
+                        crate::math::funcs::smoothstep_f32(*edge0, *edge1, v)
+                    });
+                    scratch.put(id, r);
+                }
+                NodeKind::VectorComponent { x, y, z, component } => {
+                    let r: Vec<f32> = (0..slice_size)
+                        .map(|i| {
+                            component_of(
+                                value_at(scratch, x, i, 0.0),
+                                value_at(scratch, y, i, 0.0),
+                                value_at(scratch, z, i, 0.0),
+                                *component,
+                            )
+                        })
+                        .collect();
+                    scratch.put(id, r);
+                }
+                NodeKind::ImageRepeat {
+                    x,
+                    y,
+                    image,
+                    filter,
+                } => {
+                    let r: Vec<f32> = (0..slice_size)
+                        .map(|i| {
+                            sample_image(
+                                image,
+                                *filter,
+                                value_at(scratch, x, i, 0.0),
+                                value_at(scratch, y, i, 0.0),
+                            )
+                        })
+                        .collect();
+                    scratch.put(id, r);
+                }
+                NodeKind::ExpressionInputs { inputs, expr } => {
+                    let slices: Vec<Vec<f32>> = inputs
+                        .iter()
+                        .map(|port| {
+                            (0..slice_size)
+                                .map(|i| value_at(scratch, port, i, 0.0))
+                                .collect()
+                        })
+                        .collect();
+                    let refs: Vec<&[f32]> = slices.iter().map(|s| s.as_slice()).collect();
+                    scratch.put(id, expr.evaluate_slice(&refs));
+                }
                 NodeKind::OutputSdf { a } => {
                     let r = monop(scratch, a, slice_size, |v| v);
                     outputs.push((GraphOutput::Sdf, r));
@@ -793,6 +947,7 @@ pub fn node_kind_from_spec(
     c: i64,
     d: i64,
     value: f32,
+    value2: f32,
 ) -> Option<NodeKind> {
     let pa = optional_graph_port(a);
     let pb = optional_graph_port(b);
@@ -876,7 +1031,89 @@ pub fn node_kind_from_spec(
                 1, 1, value,
             )),
         },
+        "Stepify" => NodeKind::Stepify { x: pa, step: pb },
+        "Wrap" => NodeKind::Wrap { x: pa, length: pb },
+        "Select" => NodeKind::Select {
+            a: pa,
+            b: pb,
+            t: pc,
+            threshold: value,
+        },
+        "Powi" => NodeKind::Powi {
+            x: pa,
+            power: value.max(0.0) as u32,
+        },
+        "NormalizeX" => NodeKind::VectorComponent {
+            x: pa,
+            y: pb,
+            z: pc,
+            component: VectorComponent::X,
+        },
+        "NormalizeY" => NodeKind::VectorComponent {
+            x: pa,
+            y: pb,
+            z: pc,
+            component: VectorComponent::Y,
+        },
+        "NormalizeZ" => NodeKind::VectorComponent {
+            x: pa,
+            y: pb,
+            z: pc,
+            component: VectorComponent::Z,
+        },
+        "Length3D" => NodeKind::VectorComponent {
+            x: pa,
+            y: pb,
+            z: pc,
+            component: VectorComponent::Length,
+        },
+        // `value` fills a 1×1 image; `value2` is the filter (0 nearest, 1 bilinear).
+        "ImageRepeat" => NodeKind::ImageRepeat {
+            x: pa,
+            y: pb,
+            image: std::sync::Arc::new(crate::generators::graph::image::Image2D::new_filled(
+                1, 1, value,
+            )),
+            filter: if value2 == 1.0 {
+                ImageFilter::Bilinear
+            } else {
+                ImageFilter::Nearest
+            },
+        },
+        "Smoothstep" => NodeKind::Smoothstep {
+            x: pa,
+            edge0: value,
+            edge1: value2,
+        },
         _ => return None,
+    })
+}
+
+/// The expression node of a compact-spec entry: `expr` over the named
+/// variables, each bound to the node `ports` gives it (`-1` for none).
+pub fn expression_inputs_from_spec(
+    expr: &str,
+    names: &[String],
+    ports: &[i64],
+) -> Result<NodeKind, String> {
+    if names.len() != ports.len() {
+        return Err("an expression needs as many variable names as input ports".into());
+    }
+    if let Some(name) = names
+        .iter()
+        .find(|name| !super::expression_node::is_valid_identifier(name))
+    {
+        return Err(format!("'{name}' is not a valid identifier"));
+    }
+    let variables: Vec<(&str, usize)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let parsed = crate::generators::graph::expression_node::ExpressionNode::new(expr, &variables)?;
+    Ok(NodeKind::ExpressionInputs {
+        inputs: ports.iter().map(|p| optional_graph_port(*p)).collect(),
+        expr: std::sync::Arc::new(parsed),
     })
 }
 
@@ -890,6 +1127,13 @@ pub struct NodeSpec {
     pub d: i64,
     pub value: f32,
     pub expr: Option<String>,
+    /// Names of the variables of an expression, when they are not `x`, `y`
+    /// and `z`, and its input ports, when they are more than four.
+    pub vars: Vec<String>,
+    pub ports: Vec<i64>,
+    /// A second value, for the kinds that carry two: the upper edge of a
+    /// smoothstep.
+    pub value2: f32,
 }
 
 fn port_id(port: Option<GraphPort>) -> i64 {
@@ -906,6 +1150,9 @@ pub fn node_kind_to_spec(kind: &NodeKind) -> NodeSpec {
         d: -1,
         value: 0.0,
         expr: None,
+        vars: Vec::new(),
+        ports: Vec::new(),
+        value2: 0.0,
     };
     match kind {
         NodeKind::InputX => NodeSpec {
@@ -1138,6 +1385,87 @@ pub fn node_kind_to_spec(kind: &NodeKind) -> NodeSpec {
             a: port_id(*a),
             ..unset
         },
+        NodeKind::Stepify { x, step } => NodeSpec {
+            kind: "Stepify".into(),
+            a: port_id(*x),
+            b: port_id(*step),
+            ..unset
+        },
+        NodeKind::Wrap { x, length } => NodeSpec {
+            kind: "Wrap".into(),
+            a: port_id(*x),
+            b: port_id(*length),
+            ..unset
+        },
+        NodeKind::Select { a, b, t, threshold } => NodeSpec {
+            kind: "Select".into(),
+            a: port_id(*a),
+            b: port_id(*b),
+            c: port_id(*t),
+            value: *threshold,
+            ..unset
+        },
+        NodeKind::Powi { x, power } => NodeSpec {
+            kind: "Powi".into(),
+            a: port_id(*x),
+            value: *power as f32,
+            ..unset
+        },
+        NodeKind::VectorComponent { x, y, z, component } => NodeSpec {
+            kind: match component {
+                VectorComponent::X => "NormalizeX",
+                VectorComponent::Y => "NormalizeY",
+                VectorComponent::Z => "NormalizeZ",
+                VectorComponent::Length => "Length3D",
+            }
+            .into(),
+            a: port_id(*x),
+            b: port_id(*y),
+            c: port_id(*z),
+            ..unset
+        },
+        NodeKind::ImageRepeat {
+            x,
+            y,
+            image,
+            filter,
+        } => {
+            // The compact spec keeps one value: the image's, when its pixels
+            // are all the same.
+            let (min, max) = image.value_range();
+            NodeSpec {
+                kind: "ImageRepeat".into(),
+                a: port_id(*x),
+                b: port_id(*y),
+                value: if min == max { min } else { 0.0 },
+                value2: f32::from(u8::from(matches!(filter, ImageFilter::Bilinear))),
+                ..unset
+            }
+        }
+        NodeKind::Smoothstep { x, edge0, edge1 } => NodeSpec {
+            kind: "Smoothstep".into(),
+            a: port_id(*x),
+            value: *edge0,
+            value2: *edge1,
+            ..unset
+        },
+        NodeKind::ExpressionInputs { inputs, expr } => {
+            let ports: Vec<i64> = inputs.iter().map(|p| port_id(*p)).collect();
+            let names: Vec<String> = expr.variable_names().map(str::to_owned).collect();
+            // The form every reader of it knows: three inputs named `x`, `y`, `z`.
+            let standard = ports.len() == 3 && names.iter().map(String::as_str).eq(["x", "y", "z"]);
+            NodeSpec {
+                kind: "Expression".into(),
+                a: ports.first().copied().unwrap_or(-1),
+                b: ports.get(1).copied().unwrap_or(-1),
+                c: ports.get(2).copied().unwrap_or(-1),
+                d: ports.get(3).copied().unwrap_or(-1),
+                expr: Some(expr.expression_text().to_owned()),
+                vars: if standard { Vec::new() } else { names },
+                ports: if standard { Vec::new() } else { ports },
+                ..unset
+            }
+        }
     }
 }
 
@@ -1192,6 +1520,34 @@ pub fn graph_to_json(graph: &Graph) -> String {
             out.push_str(",\"expr\":\"");
             out.push_str(&json_escape(expr));
             out.push('"');
+        }
+        if spec.value2 != 0.0 {
+            out.push_str(",\"value2\":");
+            out.push_str(&spec.value2.to_string());
+        }
+        if !spec.ports.is_empty() {
+            out.push_str(",\"ports\":[");
+            out.push_str(
+                &spec
+                    .ports
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push(']');
+        }
+        if !spec.vars.is_empty() {
+            out.push_str(",\"vars\":[");
+            for (index, name) in spec.vars.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&json_escape(name));
+                out.push('"');
+            }
+            out.push(']');
         }
         out.push('}');
     }
@@ -1404,11 +1760,16 @@ impl CompiledGraph {
                 NodeKind::SdfPlane { y, height } => resolve(&ranges, y) - resolve(&ranges, height),
                 NodeKind::SdfBox { .. } | NodeKind::SdfTorus { .. } => inf,
                 NodeKind::SdfSphere { x, y, z, radius } => {
+                    let radius = if radius.is_some() {
+                        resolve(&ranges, radius)
+                    } else {
+                        iv::Interval::single(1.0)
+                    };
                     iv::get_length3(
                         resolve(&ranges, x),
                         resolve(&ranges, y),
                         resolve(&ranges, z),
-                    ) - resolve(&ranges, radius)
+                    ) - radius
                 }
                 NodeKind::SdfUnion { a, b } => {
                     iv::min_interval(resolve(&ranges, a), resolve(&ranges, b))
@@ -1417,6 +1778,27 @@ impl CompiledGraph {
                     iv::max_interval(resolve(&ranges, a), -resolve(&ranges, b))
                 }
                 NodeKind::SdfSmoothUnion { .. } | NodeKind::SdfSmoothSubtract { .. } => inf,
+                NodeKind::Stepify { x, step } => {
+                    iv::snapped(resolve(&ranges, x), resolve(&ranges, step))
+                }
+                NodeKind::Wrap { x, length } => {
+                    iv::wrapf(resolve(&ranges, x), resolve(&ranges, length))
+                }
+                NodeKind::Select { .. } => inf,
+                NodeKind::Powi { x, power } => iv::powi(resolve(&ranges, x), *power as i32),
+                NodeKind::Smoothstep { x, edge0, edge1 } => {
+                    iv::smoothstep(*edge0, *edge1, resolve(&ranges, x))
+                }
+                NodeKind::VectorComponent { x, y, z, component } => match component {
+                    VectorComponent::Length => iv::get_length3(
+                        resolve(&ranges, x),
+                        resolve(&ranges, y),
+                        resolve(&ranges, z),
+                    ),
+                    // A unit vector's components, when the length is not zero.
+                    _ => iv::Interval::new(-1.0, 1.0),
+                },
+                NodeKind::ImageRepeat { .. } | NodeKind::ExpressionInputs { .. } => inf,
                 // Output passes through its input interval.
                 NodeKind::OutputSdf { a } => resolve(&ranges, a),
             };
@@ -1775,7 +2157,13 @@ impl CompiledGraph {
                         let dx = self.val(scratch, x, i);
                         let dy = self.val(scratch, y, i);
                         let dz = self.val(scratch, z, i);
-                        let r = self.val(scratch, radius, i).max(1e-12);
+                        // An unconnected radius is 1, the node's default.
+                        let r = if radius.is_some() {
+                            self.val(scratch, radius, i)
+                        } else {
+                            1.0
+                        }
+                        .max(1e-12);
                         (dx * dx + dy * dy + dz * dz).sqrt() - r
                     })
                     .collect(),
@@ -1851,6 +2239,100 @@ impl CompiledGraph {
                 let ys: Vec<f32> = (0..slice_size).map(|i| self.val(scratch, y, i)).collect();
                 let zs: Vec<f32> = (0..slice_size).map(|i| self.val(scratch, z, i)).collect();
                 scratch.set(node_index, expr.evaluate_slice(&[&xs, &ys, &zs]));
+            }
+            NodeKind::Stepify { x, step } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        crate::math::funcs::snappedf(
+                            self.val(scratch, x, i),
+                            self.val(scratch, step, i),
+                        )
+                    })
+                    .collect(),
+            ),
+            NodeKind::Wrap { x, length } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        crate::math::funcs::wrapf_f32(
+                            self.val(scratch, x, i),
+                            self.val(scratch, length, i),
+                        )
+                    })
+                    .collect(),
+            ),
+            NodeKind::Select { a, b, t, threshold } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        if self.val(scratch, t, i) < *threshold {
+                            self.val(scratch, a, i)
+                        } else {
+                            self.val(scratch, b, i)
+                        }
+                    })
+                    .collect(),
+            ),
+            NodeKind::Powi { x, power } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| power_of(self.val(scratch, x, i), *power))
+                    .collect(),
+            ),
+            NodeKind::Smoothstep { x, edge0, edge1 } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        crate::math::funcs::smoothstep_f32(*edge0, *edge1, self.val(scratch, x, i))
+                    })
+                    .collect(),
+            ),
+            NodeKind::VectorComponent { x, y, z, component } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        component_of(
+                            self.val(scratch, x, i),
+                            self.val(scratch, y, i),
+                            self.val(scratch, z, i),
+                            *component,
+                        )
+                    })
+                    .collect(),
+            ),
+            NodeKind::ImageRepeat {
+                x,
+                y,
+                image,
+                filter,
+            } => {
+                let image = image.clone();
+                scratch.set(
+                    node_index,
+                    (0..slice_size)
+                        .map(|i| {
+                            sample_image(
+                                &image,
+                                *filter,
+                                self.val(scratch, x, i),
+                                self.val(scratch, y, i),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            NodeKind::ExpressionInputs { inputs, expr } => {
+                let slices: Vec<Vec<f32>> = inputs
+                    .iter()
+                    .map(|port| {
+                        (0..slice_size)
+                            .map(|i| self.val(scratch, port, i))
+                            .collect()
+                    })
+                    .collect();
+                let refs: Vec<&[f32]> = slices.iter().map(|s| s.as_slice()).collect();
+                scratch.set(node_index, expr.evaluate_slice(&refs));
             }
             NodeKind::OutputSdf { a } => {
                 let data: Vec<f32> = (0..slice_size).map(|i| self.val(scratch, a, i)).collect();
@@ -1957,6 +2439,57 @@ fn binop(
     (0..slice_size)
         .map(|i| f(value_at(scratch, a, i, 0.0), value_at(scratch, b, i, 0.0)))
         .collect()
+}
+
+/// `x` to a positive integer power, by multiplication: `1` when it is `0`.
+fn power_of(x: f32, power: u32) -> f32 {
+    let mut value = 1.0;
+    for _ in 0..power {
+        value *= x;
+    }
+    value
+}
+
+/// One component of the normalized `(x, y, z)`, or the length: `0.0` for the
+/// components where that length is zero.
+fn component_of(x: f32, y: f32, z: f32, component: VectorComponent) -> f32 {
+    let length = (x * x + y * y + z * z).sqrt();
+    match component {
+        VectorComponent::Length => length,
+        VectorComponent::X => {
+            if length > 0.0 {
+                x / length
+            } else {
+                0.0
+            }
+        }
+        VectorComponent::Y => {
+            if length > 0.0 {
+                y / length
+            } else {
+                0.0
+            }
+        }
+        VectorComponent::Z => {
+            if length > 0.0 {
+                z / length
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn sample_image(
+    image: &crate::generators::graph::image::Image2D,
+    filter: ImageFilter,
+    x: f32,
+    y: f32,
+) -> f32 {
+    match filter {
+        ImageFilter::Nearest => image.sample_repeat_nearest(x, y),
+        ImageFilter::Bilinear => image.sample_repeat_bilinear(x, y),
+    }
 }
 
 fn monop(
@@ -2090,22 +2623,22 @@ mod tests {
     #[test]
     fn node_kind_from_spec_builds_documented_kinds() {
         assert!(matches!(
-            node_kind_from_spec("InputX", -1, -1, -1, -1, 0.0),
+            node_kind_from_spec("InputX", -1, -1, -1, -1, 0.0, 0.0),
             Some(NodeKind::InputX)
         ));
         assert!(matches!(
-            node_kind_from_spec("Constant", -1, -1, -1, -1, 4.5),
+            node_kind_from_spec("Constant", -1, -1, -1, -1, 4.5, 0.0),
             Some(NodeKind::Constant(v)) if v == 4.5
         ));
         assert!(matches!(
-            node_kind_from_spec("SdfSphere", 0, 1, 2, 3, 0.0),
+            node_kind_from_spec("SdfSphere", 0, 1, 2, 3, 0.0, 0.0),
             Some(NodeKind::SdfSphere { .. })
         ));
         assert!(matches!(
-            node_kind_from_spec("OutputSdf", 4, -1, -1, -1, 0.0),
+            node_kind_from_spec("OutputSdf", 4, -1, -1, -1, 0.0, 0.0),
             Some(NodeKind::OutputSdf { .. })
         ));
-        assert!(node_kind_from_spec("NotANode", -1, -1, -1, -1, 0.0).is_none());
+        assert!(node_kind_from_spec("NotANode", -1, -1, -1, -1, 0.0, 0.0).is_none());
     }
 
     #[test]
@@ -3284,5 +3817,211 @@ mod tests {
         assert!((data[0] - (-2.0)).abs() < 1e-5);
         assert!((data[1] - 0.0).abs() < 1e-5);
         assert!((data[2] - 2.0).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod typed_kind_tests {
+    use super::*;
+    use crate::generators::graph::expression_node::ExpressionNode;
+    use crate::generators::graph::image::Image2D;
+
+    fn outputs_of(graph: &Graph, x: f32, y: f32, z: f32, legacy: bool) -> Vec<f32> {
+        let xs = [x];
+        let zs = [z];
+        let inputs = GraphInputs { x: &xs, y, z: &zs };
+        let mut out = Vec::new();
+        if legacy {
+            let mut scratch = GraphScratch::new();
+            graph.generate(&inputs, 1, &mut scratch, &mut out).unwrap();
+        } else {
+            let compiled = CompiledGraph::compile(graph).unwrap();
+            let mut scratch = CompiledScratch::new();
+            compiled.generate_slice(&inputs, 1, &mut scratch, &mut out, false);
+        }
+        out.into_iter().flat_map(|(_, values)| values).collect()
+    }
+
+    /// One graph with every kind the typed function lowers to, read by both
+    /// the interpreter and the compiled form.
+    #[test]
+    fn the_typed_kinds_read_the_same_interpreted_and_compiled() {
+        let mut g = Graph::new();
+        let x = g.push(NodeKind::InputX);
+        let y = g.push(NodeKind::InputY);
+        let z = g.push(NodeKind::InputZ);
+        let step = g.push(NodeKind::Constant(2.0));
+        let length = g.push(NodeKind::Constant(5.0));
+        let stepified = g.push(NodeKind::Stepify {
+            x: Some(GraphPort::new(x)),
+            step: Some(GraphPort::new(step)),
+        });
+        let wrapped = g.push(NodeKind::Wrap {
+            x: Some(GraphPort::new(x)),
+            length: Some(GraphPort::new(length)),
+        });
+        let selected = g.push(NodeKind::Select {
+            a: Some(GraphPort::new(stepified)),
+            b: Some(GraphPort::new(wrapped)),
+            t: Some(GraphPort::new(y)),
+            threshold: 2.5,
+        });
+        let cubed = g.push(NodeKind::Powi {
+            x: Some(GraphPort::new(selected)),
+            power: 3,
+        });
+        let smoothed = g.push(NodeKind::Smoothstep {
+            x: Some(GraphPort::new(y)),
+            edge0: 1.0,
+            edge1: 3.0,
+        });
+        let unit = g.push(NodeKind::VectorComponent {
+            x: Some(GraphPort::new(x)),
+            y: Some(GraphPort::new(y)),
+            z: Some(GraphPort::new(z)),
+            component: VectorComponent::Length,
+        });
+        let image = g.push(NodeKind::ImageRepeat {
+            x: Some(GraphPort::new(x)),
+            y: Some(GraphPort::new(z)),
+            image: std::sync::Arc::new(Image2D::from_data(2, 2, vec![0.0, 1.0, 2.0, 3.0])),
+            filter: ImageFilter::Bilinear,
+        });
+        let named = g.push(NodeKind::ExpressionInputs {
+            inputs: vec![
+                Some(GraphPort::new(cubed)),
+                Some(GraphPort::new(smoothed)),
+                Some(GraphPort::new(unit)),
+                Some(GraphPort::new(image)),
+            ],
+            expr: std::sync::Arc::new(
+                ExpressionNode::new("a + b + c + d", &[("a", 0), ("b", 1), ("c", 2), ("d", 3)])
+                    .unwrap(),
+            ),
+        });
+        g.push(NodeKind::OutputSdf {
+            a: Some(GraphPort::new(named)),
+        });
+        for (x, y, z) in [(7.3, 2.0, 0.5), (-1.2, 4.0, 3.3), (0.0, 0.0, 0.0)] {
+            let expected = crate::math::funcs::snappedf(x, 2.0);
+            let picked = if y < 2.5 {
+                expected
+            } else {
+                crate::math::funcs::wrapf_f32(x, 5.0)
+            };
+            let expected = picked * picked * picked
+                + crate::math::funcs::smoothstep_f32(1.0, 3.0, y)
+                + (x * x + y * y + z * z).sqrt()
+                + image_sample(x, z);
+            let legacy = outputs_of(&g, x, y, z, true);
+            let compiled = outputs_of(&g, x, y, z, false);
+            assert_eq!(legacy.len(), 1);
+            assert!(
+                (legacy[0] - expected).abs() < 1e-4,
+                "{legacy:?} vs {expected}"
+            );
+            assert!(
+                (compiled[0] - legacy[0]).abs() < 1e-5,
+                "{compiled:?} vs {legacy:?}"
+            );
+        }
+    }
+
+    fn image_sample(x: f32, z: f32) -> f32 {
+        Image2D::from_data(2, 2, vec![0.0, 1.0, 2.0, 3.0]).sample_repeat_bilinear(x, z)
+    }
+
+    #[test]
+    fn the_compact_spec_carries_two_values_and_named_expression_inputs() {
+        let expr = std::sync::Arc::new(
+            ExpressionNode::new("u * v + w", &[("u", 0), ("v", 1), ("w", 2)]).unwrap(),
+        );
+        let kinds = vec![
+            NodeKind::Smoothstep {
+                x: Some(GraphPort::new(3)),
+                edge0: 1.5,
+                edge1: 4.25,
+            },
+            NodeKind::ImageRepeat {
+                x: Some(GraphPort::new(1)),
+                y: Some(GraphPort::with_output(2, 1)),
+                image: std::sync::Arc::new(Image2D::new_filled(3, 3, 0.5)),
+                filter: ImageFilter::Bilinear,
+            },
+            NodeKind::ExpressionInputs {
+                inputs: vec![Some(GraphPort::new(1)), None, Some(GraphPort::new(4))],
+                expr: expr.clone(),
+            },
+            NodeKind::VectorComponent {
+                x: Some(GraphPort::new(1)),
+                y: None,
+                z: None,
+                component: VectorComponent::Z,
+            },
+            NodeKind::Powi {
+                x: Some(GraphPort::new(1)),
+                power: 7,
+            },
+        ];
+        for kind in &kinds {
+            let spec = node_kind_to_spec(kind);
+            let rebuilt = match spec.kind.as_str() {
+                "Smoothstep" => {
+                    node_kind_from_spec(&spec.kind, spec.a, -1, -1, -1, spec.value, spec.value2)
+                }
+                "ImageRepeat" => {
+                    node_kind_from_spec(&spec.kind, spec.a, spec.b, -1, -1, spec.value, spec.value2)
+                }
+                "Powi" => node_kind_from_spec(&spec.kind, spec.a, -1, -1, -1, spec.value, 0.0),
+                "NormalizeZ" => {
+                    node_kind_from_spec(&spec.kind, spec.a, spec.b, spec.c, -1, 0.0, 0.0)
+                }
+                "Expression" => expression_inputs_from_spec(
+                    spec.expr.as_deref().unwrap(),
+                    &spec.vars,
+                    &spec.ports,
+                )
+                .ok(),
+                other => panic!("unexpected kind {other}"),
+            }
+            .unwrap();
+            let again = node_kind_to_spec(&rebuilt);
+            assert_eq!(again.kind, spec.kind);
+            assert_eq!(again.value, spec.value, "{}", spec.kind);
+            assert_eq!(again.value2, spec.value2, "{}", spec.kind);
+            assert_eq!(again.expr, spec.expr, "{}", spec.kind);
+            assert_eq!(again.vars, spec.vars, "{}", spec.kind);
+            assert_eq!(again.ports, spec.ports, "{}", spec.kind);
+            assert_eq!(again.a, spec.a, "{}", spec.kind);
+        }
+        // A smoothstep keeps both edges, an image its fill and filter.
+        let smooth = node_kind_to_spec(&kinds[0]);
+        assert!(matches!(
+            node_kind_from_spec(
+                "Smoothstep",
+                smooth.a,
+                -1,
+                -1,
+                -1,
+                smooth.value,
+                smooth.value2
+            ),
+            Some(NodeKind::Smoothstep {
+                edge0: 1.5,
+                edge1: 4.25,
+                ..
+            })
+        ));
+        let image = node_kind_to_spec(&kinds[1]);
+        assert_eq!((image.value, image.value2), (0.5, 1.0));
+        let json = graph_to_json(&{
+            let mut g = Graph::new();
+            g.push(kinds[0].clone());
+            g
+        });
+        assert_eq!(
+            json,
+            "{\"nodes\":[{\"id\":0,\"kind\":\"Smoothstep\",\"a\":3,\"value\":1.5,\"value2\":4.25}]}"
+        );
     }
 }
