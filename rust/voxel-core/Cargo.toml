@@ -24,10 +24,10 @@ lz4_flex = "0.11"
 # mirroring the C++ `Span::reinterpret_cast_to<T>()` depth-dispatch pattern.
 bytemuck = "1"
 
-# Pure-Rust port of FastNoiseLite (no C, no FFI) — used by
-# `generators::simple::Noise` for 3D SDF terrain. Same rationale as lz4_flex:
-# keeps Android/WASM cross-compilation clean, bit-compatible with Godot's
-# engine FastNoiseLite for the same seed/frequency/type settings.
+# FastNoiseLite, the engine of every noise of the port (no C, no FFI, so
+# Android/WASM cross-compilation stays clean). The workspace patches it with the
+# copy under `rust/vendor/`, which gives every value in the bits of the C++
+# upstream (`tests/fastnoise_parity.rs`); the root `Cargo.toml` says how.
 fastnoise-lite = "1.1"
 
 # Persistent ordered maps keep transactional variable-LOD coverage previews

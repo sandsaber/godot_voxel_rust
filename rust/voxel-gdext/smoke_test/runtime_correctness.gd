@@ -951,6 +951,105 @@ func _run_generator_checks() -> void:
 			solid - 64, air - 64]
 	)
 
+	# The generator gives what its resource gives: the column above `(x, z)`
+	# is `y - height` for `height_start + height_range * (noise + 1) / 2`, with
+	# Godot's own noise resource. Every setting is set on both sides: the two
+	# resources do not start with the same octaves. Then the same noise with a
+	# domain warp on it, a fractal one whose lacunarity and gain are not the
+	# library's: the generator follows where Godot's warp samples.
+	var godot_noise := FastNoiseLite.new()
+	godot_noise.seed = 4
+	godot_noise.frequency = 0.03
+	godot_noise.noise_type = FastNoiseLite.TYPE_VALUE
+	godot_noise.fractal_type = FastNoiseLite.FRACTAL_RIDGED
+	godot_noise.fractal_octaves = 3
+	var warped := godot_noise.duplicate()
+	warped.domain_warp_enabled = true
+	warped.domain_warp_type = FastNoiseLite.DOMAIN_WARP_SIMPLEX_REDUCED
+	warped.domain_warp_frequency = 0.11
+	warped.domain_warp_amplitude = 18.0
+	warped.domain_warp_fractal_type = FastNoiseLite.DOMAIN_WARP_FRACTAL_PROGRESSIVE
+	warped.domain_warp_fractal_octaves = 3
+	warped.domain_warp_fractal_lacunarity = 3.5
+	warped.domain_warp_fractal_gain = 0.6
+	var origin := Vector3i(7, -32, -9)
+	var exact: RefCounted = null
+	for resource in [godot_noise, warped]:
+		generator.set("noise", resource)
+		var made: RefCounted = ClassDB.instantiate("VoxelBuffer")
+		made.create(2, 64, 2)
+		made.set_channel_depth(sdf, int(VoxelBuffer.DEPTH_32_BIT))
+		generator.generate_block(made, origin, 0)
+		var worst := 0.0
+		for x in 2:
+			for z in 2:
+				var n: float = resource.get_noise_2d(x + origin.x, z + origin.z)
+				var height: float = -50.0 + 200.0 * (0.5 + 0.5 * n)
+				for y in 64:
+					worst = maxf(worst, absf(float(made.get_voxel_f(x, y, z, sdf)) - ((y + origin.y) - height)))
+		_ok(
+			worst < 1e-4,
+			"a column is y - (height_start + height_range * (noise + 1) / 2) of Godot's noise%s (%s)"
+				% [", its domain warp included" if resource == warped else "", String.num_scientific(worst)]
+		)
+		if resource == godot_noise:
+			exact = made
+	# The port's own resource, set the same, gives the same block.
+	var port_noise: Resource = ClassDB.instantiate("ZN_FastNoiseLite")
+	port_noise.set("seed", 4)
+	port_noise.set("frequency", 0.03)
+	port_noise.set("noise_type", ZN_FastNoiseLite.TYPE_VALUE)
+	port_noise.set("fractal_type", ZN_FastNoiseLite.FRACTAL_RIDGED)
+	port_noise.set("fractal_octaves", 3)
+	generator.set("noise", port_noise)
+	var again: RefCounted = ClassDB.instantiate("VoxelBuffer")
+	again.create(2, 64, 2)
+	again.set_channel_depth(sdf, int(VoxelBuffer.DEPTH_32_BIT))
+	generator.generate_block(again, origin, 0)
+	var worst := 0.0
+	for i in 2 * 64 * 2:
+		worst = maxf(
+			worst,
+			absf(float(again.get_voxel_f(i % 2, (i / 2) % 64, i / 128, sdf)) - float(exact.get_voxel_f(i % 2, (i / 2) % 64, i / 128, sdf)))
+		)
+	_ok(worst == 0.0, "the port's noise resource gives the same block (%s)" % String.num_scientific(worst))
+
+	# The 3D generator gives `(noise + bias) / frequency` of its resource, the
+	# bias a ramp from -1 to 1 across the generator's height range. The noise
+	# has an independent fractal domain warp, which the 3D formula follows too.
+	var noise3: Resource = ClassDB.instantiate("VoxelGeneratorNoise")
+	var fast3 := FastNoiseLite.new()
+	fast3.frequency = 0.02
+	fast3.seed = 9
+	fast3.domain_warp_enabled = true
+	fast3.domain_warp_type = FastNoiseLite.DOMAIN_WARP_BASIC_GRID
+	fast3.domain_warp_frequency = 0.07
+	fast3.domain_warp_amplitude = 12.0
+	fast3.domain_warp_fractal_type = FastNoiseLite.DOMAIN_WARP_FRACTAL_INDEPENDENT
+	fast3.domain_warp_fractal_octaves = 3
+	fast3.domain_warp_fractal_lacunarity = 4.5
+	fast3.domain_warp_fractal_gain = 0.35
+	noise3.set("noise", fast3)
+	var block3: RefCounted = ClassDB.instantiate("VoxelBuffer")
+	block3.create(2, 8, 2)
+	block3.set_channel_depth(sdf, int(VoxelBuffer.DEPTH_32_BIT))
+	var origin3 := Vector3i(5, 10, -3)
+	noise3.generate_block(block3, origin3, 0)
+	var start: float = noise3.get("height_start")
+	var span: float = noise3.get("height_range")
+	worst = 0.0
+	for x in 2:
+		for z in 2:
+			for y in 8:
+				var at := Vector3i(x, y, z) + origin3
+				var expected: float = (fast3.get_noise_3d(at.x, at.y, at.z) + 2.0 * (at.y - start) / span - 1.0) * 50.0
+				worst = maxf(worst, absf(float(block3.get_voxel_f(x, y, z, sdf)) - expected))
+	_ok(
+		worst < 1e-3,
+		"VoxelGeneratorNoise gives (noise + bias) / frequency of its resource's 3D noise, its domain warp included (%s)"
+			% String.num_scientific(worst)
+	)
+
 	# A constant Godot `Curve` flattens the terrain: two far apart columns
 	# share their surface height.
 	var flat_curve := Curve.new()

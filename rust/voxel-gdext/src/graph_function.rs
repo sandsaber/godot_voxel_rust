@@ -201,6 +201,13 @@ fn param_from_variant(
                         .map_err(|_| "the parameter takes a VoxelGraphFunction".to_owned())?;
                     ParamValue::Function(handle_of(&function))
                 }
+                _ if crate::generators::is_gradient_resource(&resource) => {
+                    ParamValue::Warp(Arc::new(
+                        crate::generators::warp_config_from_resource(&resource).ok_or_else(
+                            || "the parameter takes a ZN_FastNoiseLiteGradient".to_owned(),
+                        )?,
+                    ))
+                }
                 _ => ParamValue::Noise(Arc::new(
                     crate::generators::noise_config_from_resource(&resource)
                         .ok_or_else(|| "the parameter takes a noise resource".to_owned())?,
@@ -279,6 +286,9 @@ fn resource_from_core(value: &ParamValue) -> Option<Variant> {
         }
         // The first model's noise has the sampler's own settings.
         ParamValue::Noise(_) => Some(crate::resources3::FastNoiseLiteGD::new_gd().to_variant()),
+        ParamValue::Warp(warp) => {
+            Some(crate::resources3::FastNoiseLiteGradientGD::from_warp(warp).to_variant())
+        }
         ParamValue::Image(image) => {
             let mut bytes = Vec::with_capacity((image.width() * image.height()) as usize * 4);
             for y in 0..image.height() {
@@ -1303,16 +1313,38 @@ impl VoxelGraphFunctionGD {
         };
         for ty in missing {
             match ty {
-                // A gradient or a FastNoise2 resource: nodes the port does not compute.
+                // Upstream's gradient node takes its own resource.
                 ParamType::Resource {
-                    class: "ZN_FastNoiseLiteGradient" | "FastNoise2",
-                } => {}
+                    class: "ZN_FastNoiseLiteGradient",
+                } => {
+                    let resource =
+                        crate::resources3::FastNoiseLiteGradientGD::new_gd().to_variant();
+                    let value = resource.try_to::<Gd<Resource>>().ok().and_then(|resource| {
+                        crate::generators::warp_config_from_resource(&resource)
+                    });
+                    if let Some(value) = value {
+                        self.set_resource(node_id, 0, ParamValue::Warp(Arc::new(value)), resource);
+                    }
+                }
+                ParamType::Resource {
+                    class: "FastNoise2",
+                } => {
+                    let resource = crate::resources3::FastNoise2GD::new_gd().to_variant();
+                    let value = resource.try_to::<Gd<Resource>>().ok().and_then(|resource| {
+                        crate::generators::noise_config_from_resource(&resource)
+                    });
+                    if let Some(value) = value {
+                        self.set_resource(node_id, 0, ParamValue::Noise(Arc::new(value)), resource);
+                    }
+                }
                 ParamType::Resource { class: "Curve" } => {
                     let (value, resource) = linear_curve();
                     self.set_resource(node_id, 0, value, resource);
                 }
                 ParamType::Resource { class } => {
-                    let resource: Variant = if class == "ZN_FastNoiseLite" {
+                    let resource: Variant = if class == "FastNoise2" {
+                        crate::resources3::FastNoise2GD::new_gd().to_variant()
+                    } else if class == "ZN_FastNoiseLite" {
                         crate::resources3::FastNoiseLiteGD::new_gd().to_variant()
                     } else {
                         godot::classes::FastNoiseLite::new_gd().to_variant()
@@ -1509,6 +1541,7 @@ impl VoxelGraphFunctionGD {
             ParamValue::Text(value) => value.to_godot().to_variant(),
             resource @ (ParamValue::Curve(_)
             | ParamValue::Noise(_)
+            | ParamValue::Warp(_)
             | ParamValue::Image(_)
             | ParamValue::Function(_)) => state
                 .resources

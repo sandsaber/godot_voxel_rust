@@ -9,12 +9,17 @@ use godot::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use voxel_core::fastnoise_lite::FastNoiseLite as NoiseSampler;
+use voxel_core::generators::noise::NoiseSampler as CoreNoiseSampler;
+use voxel_core::generators::noise::WarpConfig;
+use voxel_core::generators::simple::NoiseConfig;
+use voxel_core::generators::spot_noise::{
+    spot_centers_in_aabb, spot_centers_in_rect, spot_grid_noise_2d, spot_grid_noise_3d,
+    SpotGridConfig, MAX_SPOT_GRID_CELLS,
+};
 
 /// Maximum number of baked curve samples accepted from one script call.
 /// Matches the general GDExt script-item allocation budget.
 const MAX_CURVE_POINTS: usize = 65_536;
-/// Maximum number of cells visited synchronously by `count_spots`.
-const MAX_SPOT_GRID_CELLS: u64 = 65_536;
 /// Maximum number of pixels written synchronously by `generate_image`.
 /// Shared with `VoxelGeneratorGraph.generate_image_from_sdf`
 /// (`voxel_buffer.rs`) so both image-writing entry points enforce the same
@@ -115,11 +120,10 @@ fn validate_spot_coordinate_work(grid_size: i32, radius: f32) -> Result<(), &'st
 // over plain data. The `#[func]` methods delegate to these so script-visible
 // behavior and tested behavior cannot diverge.
 
-/// Engine-free snapshot of the pinned `ZN_FastNoiseLite` configuration.
-///
-/// Mirrors the class's GDScript-facing properties (enum values use the pinned
-/// integer constants) and knows how to apply them to a fresh
-/// `fastnoise_lite::FastNoiseLite` sampler.
+/// Engine-free snapshot of the pinned `ZN_FastNoiseLite` properties (enum
+/// values use the pinned integer constants). The core turns one into a
+/// sampler; nothing here depends on the engine, so the defaults the class
+/// starts with are pinned in plain `cargo test`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FastNoiseLiteConfig {
     /// Deterministic seed.
@@ -177,92 +181,31 @@ impl FastNoiseLiteConfig {
         }
     }
 
-    /// Build a fresh fastnoise-lite sampler configured from this snapshot.
-    fn build_sampler(&self) -> voxel_core::fastnoise_lite::FastNoiseLite {
-        use voxel_core::fastnoise_lite::{
-            CellularDistanceFunction, CellularReturnType, FastNoiseLite, FractalType, NoiseType,
-            RotationType3D,
+    /// These properties as the core reads them, every setting a sampler takes.
+    fn to_core(self) -> NoiseConfig {
+        use crate::generators::{
+            cellular_distance_from_godot_enum, cellular_return_from_godot_enum,
+            fractal_type_from_godot_enum, noise_type_from_godot_enum, rotation_from_godot_enum,
         };
-        let mut noise = FastNoiseLite::new();
-        noise.set_seed(Some(self.seed));
-        noise.set_frequency(Some(self.frequency));
-        noise.set_noise_type(Some(match self.noise_type {
-            1 => NoiseType::OpenSimplex2S,
-            2 => NoiseType::Cellular,
-            3 => NoiseType::Perlin,
-            4 => NoiseType::ValueCubic,
-            5 => NoiseType::Value,
-            _ => NoiseType::OpenSimplex2,
-        }));
-        noise.set_rotation_type_3d(Some(match self.rotation_type_3d {
-            1 => RotationType3D::ImproveXYPlanes,
-            2 => RotationType3D::ImproveXZPlanes,
-            _ => RotationType3D::None,
-        }));
-        noise.set_fractal_type(Some(match self.fractal_type {
-            0 => FractalType::None,
-            2 => FractalType::Ridged,
-            3 => FractalType::PingPong,
-            _ => FractalType::FBm,
-        }));
-        noise.set_fractal_octaves(Some(self.fractal_octaves.max(1)));
-        noise.set_fractal_lacunarity(Some(self.fractal_lacunarity));
-        noise.set_fractal_gain(Some(self.fractal_gain));
-        noise.set_fractal_weighted_strength(Some(self.fractal_weighted_strength));
-        noise.set_fractal_ping_pong_strength(Some(self.fractal_ping_pong_strength));
-        noise.set_cellular_distance_function(Some(match self.cellular_distance_function {
-            0 => CellularDistanceFunction::Euclidean,
-            2 => CellularDistanceFunction::Manhattan,
-            3 => CellularDistanceFunction::Hybrid,
-            _ => CellularDistanceFunction::EuclideanSq,
-        }));
-        noise.set_cellular_return_type(Some(match self.cellular_return_type {
-            0 => CellularReturnType::CellValue,
-            2 => CellularReturnType::Distance2,
-            3 => CellularReturnType::Distance2Add,
-            4 => CellularReturnType::Distance2Sub,
-            5 => CellularReturnType::Distance2Mul,
-            6 => CellularReturnType::Distance2Div,
-            _ => CellularReturnType::Distance,
-        }));
-        noise.set_cellular_jitter(Some(self.cellular_jitter));
-        noise
+        NoiseConfig {
+            seed: Some(self.seed),
+            frequency: Some(self.frequency),
+            noise_type: noise_type_from_godot_enum(self.noise_type),
+            fractal_type: fractal_type_from_godot_enum(self.fractal_type),
+            fractal_octaves: Some(self.fractal_octaves.max(1)),
+            fractal_lacunarity: Some(self.fractal_lacunarity),
+            fractal_gain: Some(self.fractal_gain),
+            fractal_weighted_strength: Some(self.fractal_weighted_strength),
+            fractal_ping_pong_strength: Some(self.fractal_ping_pong_strength),
+            rotation_type_3d: rotation_from_godot_enum(self.rotation_type_3d),
+            cellular_distance_function: cellular_distance_from_godot_enum(
+                self.cellular_distance_function,
+            ),
+            cellular_return_type: cellular_return_from_godot_enum(self.cellular_return_type),
+            cellular_jitter: Some(self.cellular_jitter),
+            ..NoiseConfig::default()
+        }
     }
-
-    /// True 2D noise sample at `(x, y)` via the crate's `get_noise_2d`
-    /// (not a 3D `(x, 0, y)` slice).
-    fn sample_2d(&self, x: f32, y: f32) -> f32 {
-        self.build_sampler().get_noise_2d(x, y)
-    }
-
-    /// 3D noise sample at `(x, y, z)`.
-    fn sample_3d(&self, x: f32, y: f32, z: f32) -> f32 {
-        self.build_sampler().get_noise_3d(x, y, z)
-    }
-
-    /// Production path of the pinned `get_noise_3dv`: a `Vector3` position
-    /// is sampled component-wise through `sample_3d` (same code the
-    /// `#[func]` delegates to).
-    fn sample_3dv(&self, position: (f32, f32, f32)) -> f32 {
-        self.sample_3d(position.0, position.1, position.2)
-    }
-
-    /// Production path of the pinned `get_noise_2dv` (see `sample_3dv`).
-    fn sample_2dv(&self, position: (f32, f32)) -> f32 {
-        self.sample_2d(position.0, position.1)
-    }
-}
-
-/// FastNoise2 `Remap` transform: linear map of `[min_in, max_in]` onto
-/// `[min_out, max_out]`, without clamping (upstream's `Remap::GenT` computes
-/// `to_min + (source - from_min) / (from_max - from_min) * (to_max - to_min)`).
-/// A degenerate input range (`min_in == max_in`) is a passthrough instead of
-/// the upstream division by zero, so the transform can never produce NaN.
-fn apply_remap(v: f32, min_in: f32, max_in: f32, min_out: f32, max_out: f32, enabled: bool) -> f32 {
-    if !enabled || min_in == max_in {
-        return v;
-    }
-    (v - min_in) / (max_in - min_in) * (max_out - min_out) + min_out
 }
 
 /// Normalize a sampled batch value to a `[0, 1]` grayscale level using the
@@ -276,41 +219,6 @@ fn normalize_gray(value: f32, min: f32, max: f32) -> f32 {
         return 0.5;
     }
     ((value - min) / (max - min)).clamp(0.0, 1.0)
-}
-
-/// FastNoise2 `Terrace` transform.
-///
-/// Follows upstream's `Terrace::GenT` construction (Modifiers.inl): the input
-/// is scaled by the step count (`multiplier`), rounded to the nearest step,
-/// and a smooth transition band is restored around each step boundary. The
-/// `smoothness` parameter is normalized to `[0, 1]` — `0.0` snaps to hard
-/// steps, `1.0` is exactly the identity — corresponding to upstream's raw
-/// smoothness `s / (1 - s)` (upstream reaches identity only in the limit).
-fn apply_terrace(v: f32, multiplier: f32, smoothness: f32, enabled: bool) -> f32 {
-    if !enabled {
-        return v;
-    }
-    if !multiplier.is_finite() || multiplier == 0.0 {
-        // Degenerate step count: passthrough (avoids division by zero).
-        return v;
-    }
-    let smoothness = if smoothness.is_finite() {
-        smoothness.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let scaled = v * multiplier;
-    let rounded = scaled.round();
-    if smoothness == 0.0 {
-        return rounded / multiplier;
-    }
-    // Distance from the step boundary, in step-width units (`band` in
-    // `[0, 0.5]`); widen it by `1 / smoothness`, saturating at half a step.
-    let diff = rounded - scaled;
-    let band = (0.5 - diff.abs()) / smoothness;
-    let band = if band > 0.5 { 0.5 } else { band };
-    let adjusted = if diff < 0.0 { 0.5 - band } else { band - 0.5 };
-    (rounded + adjusted) / multiplier
 }
 
 // === Noise Resources (5) ===
@@ -363,6 +271,9 @@ pub struct FastNoiseLiteGD {
     period_value: f32,
     /// Gradient moving sampled positions (backing field of `warp_noise`).
     warp_noise_resource: Option<Gd<FastNoiseLiteGradientGD>>,
+    /// The sampler built from the properties with the settings it was built
+    /// for. Rebuilt only when a setting changed since the last sample.
+    sampler_cache: Mutex<Option<(NoiseConfig, Arc<CoreNoiseSampler>)>>,
     /// The pinned GDScript-facing `noise_type` property.
     #[export]
     #[var(hint = ENUM, hint_string = "OpenSimplex2,OpenSimplex2S,Cellular,Perlin,ValueCubic,Value", get = get_noise_type, set = set_noise_type)]
@@ -451,6 +362,7 @@ impl IResource for FastNoiseLiteGD {
             rotation_type_3d_value: defaults.rotation_type_3d,
             period_value: 1.0 / defaults.frequency,
             warp_noise_resource: None,
+            sampler_cache: Mutex::new(None),
             seed: PhantomVar::default(),
             frequency: PhantomVar::default(),
             noise_type: PhantomVar::default(),
@@ -488,6 +400,33 @@ impl FastNoiseLiteGD {
             cellular_return_type: self.cellular_return_type_value,
             rotation_type_3d: self.rotation_type_3d_value,
         }
+    }
+
+    /// Every setting of the resource as the core reads it, its warp included.
+    pub(crate) fn core_config(&self) -> NoiseConfig {
+        let mut config = self.config().to_core();
+        config.warp = self
+            .warp_noise_resource
+            .as_ref()
+            .map(|warp| Box::new(warp.bind().core_warp_config()));
+        config
+    }
+
+    /// The sampler of the resource's settings, rebuilt when they changed.
+    fn sampler(&self) -> Arc<CoreNoiseSampler> {
+        let config = self.core_config();
+        let mut cache = self
+            .sampler_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((cached, sampler)) = cache.as_ref() {
+            if *cached == config {
+                return Arc::clone(sampler);
+            }
+        }
+        let sampler = Arc::new(config.sampler());
+        *cache = Some((config, Arc::clone(&sampler)));
+        sampler
     }
 }
 
@@ -547,9 +486,10 @@ impl FastNoiseLiteGD {
     #[constant]
     const CELLULAR_RETURN_DISTANCE_2_DIV: i64 = 6;
 
-    /// Sample the raw 3D noise at world point `(x,y,z)`, configured from this
-    /// resource's seed/frequency/noise_type. Returns a value in roughly
-    /// `[-1, 1]`. The result is deterministic for a fixed configuration.
+    /// Noise of the 3D position `(x,y,z)`: every setting of the resource,
+    /// and where a `warp_noise` is assigned, the position it moved before the
+    /// noise samples it. Returns a value in roughly `[-1, 1]`, deterministic
+    /// for a fixed configuration.
     #[func]
     fn sample_3d(&self, x: f32, y: f32, z: f32) -> f32 {
         if validate_positive_finite_float(self.frequency_value).is_err()
@@ -558,20 +498,11 @@ impl FastNoiseLiteGD {
             godot_error!("ZN_FastNoiseLite.sample_3d: frequency must be positive and all coordinates must be finite");
             return 0.0;
         }
-        // A `warp_noise` resource moves the position before it is sampled.
-        let (x, y, z) = match self.warp_noise_resource.as_ref() {
-            Some(warp) => {
-                let offset = warp.bind().warp_3d(Vector3::new(x, y, z));
-                (x + offset.x, y + offset.y, z + offset.z)
-            }
-            None => (x, y, z),
-        };
-        self.config().sample_3d(x, y, z)
+        self.sampler().get_noise_3d(x, y, z)
     }
 
-    /// Sample the raw 2D noise at `(x,y)` using the crate's true 2D sampler
-    /// (`get_noise_2d`), configured from this resource's properties. Returns a
-    /// value in roughly `[-1, 1]`, deterministic for a fixed configuration.
+    /// Noise of the 2D position `(x,y)`: every setting of the resource, as
+    /// `sample_3d` applies them, through the library's 2D sampler.
     #[func]
     fn sample_2d(&self, x: f32, y: f32) -> f32 {
         if validate_positive_finite_float(self.frequency_value).is_err()
@@ -580,14 +511,7 @@ impl FastNoiseLiteGD {
             godot_error!("ZN_FastNoiseLite.sample_2d: frequency must be positive and all coordinates must be finite");
             return 0.0;
         }
-        let (x, y) = match self.warp_noise_resource.as_ref() {
-            Some(warp) => {
-                let offset = warp.bind().warp_2d(Vector2::new(x, y));
-                (x + offset.x, y + offset.y)
-            }
-            None => (x, y),
-        };
-        self.config().sample_2d(x, y)
+        self.sampler().get_noise_2d(x, y)
     }
 
     /// The gradient moving sampled positions, or `None` when positions are
@@ -630,45 +554,27 @@ impl FastNoiseLiteGD {
         self.sample_3d(x, y, z)
     }
 
-    /// Get the raw 3D noise value at `position`. Matches upstream's pinned
-    /// `get_noise_3dv(Vector3)` signature. Delegates to the same engine-free
-    /// `sample_3dv` helper exercised by the unit tests (after the same
-    /// validation `get_noise_3d` applies).
-    #[func]
-    fn get_noise_3dv(&self, position: Vector3) -> f32 {
-        if validate_positive_finite_float(self.frequency_value).is_err()
-            || [position.x, position.y, position.z]
-                .iter()
-                .any(|value| !value.is_finite())
-        {
-            godot_error!("ZN_FastNoiseLite.get_noise_3dv: frequency must be positive and all coordinates must be finite");
-            return 0.0;
-        }
-        self.config()
-            .sample_3dv((position.x, position.y, position.z))
-    }
-
-    /// Get the raw 2D noise value at `(x,y)`, sampled with the crate's true
+    /// Get the raw 2D noise value at `(x,y)`, sampled with the library's true
     /// 2D sampler. Matches upstream's pinned `get_noise_2d`.
     #[func]
     fn get_noise_2d(&self, x: f32, y: f32) -> f32 {
         self.sample_2d(x, y)
     }
 
+    /// Get the raw 3D noise value at `position`. Matches upstream's pinned
+    /// `get_noise_3dv(Vector3)`: the same sample `get_noise_3d` gives the
+    /// three coordinates of `position`.
+    #[func]
+    fn get_noise_3dv(&self, position: Vector3) -> f32 {
+        self.get_noise_3d(position.x, position.y, position.z)
+    }
+
     /// Get the raw 2D noise value at `position`. Matches upstream's pinned
-    /// `get_noise_2dv`. Delegates to the same engine-free `sample_2dv` helper
-    /// exercised by the unit tests.
+    /// `get_noise_2dv`: the same sample `get_noise_2d` gives the two
+    /// coordinates of `position`.
     #[func]
     fn get_noise_2dv(&self, position: Vector2) -> f32 {
-        if validate_positive_finite_float(self.frequency_value).is_err()
-            || [position.x, position.y]
-                .iter()
-                .any(|value| !value.is_finite())
-        {
-            godot_error!("ZN_FastNoiseLite.get_noise_2dv: frequency must be positive and all coordinates must be finite");
-            return 0.0;
-        }
-        self.config().sample_2dv((position.x, position.y))
+        self.get_noise_2d(position.x, position.y)
     }
 
     // -----------------------------------------------------------------
@@ -874,6 +780,69 @@ fn cached_sampler(
 // FastNoiseLiteGradientGD — ZN_FastNoiseLiteGradient
 // ---------------------------------------------------------------------------
 
+/// The settings of `ZN_FastNoiseLiteGradient` as plain values, as
+/// `FastNoiseLiteConfig` is for `ZN_FastNoiseLite`: the defaults the class
+/// starts with are pinned in plain `cargo test`, and the core turns one into
+/// a domain warp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FastNoiseLiteGradientConfig {
+    seed: i32,
+    /// Size in voxels of one noise unit: the frequency is its reciprocal.
+    period: f32,
+    /// One of the `TYPE_*` constants (0..=2).
+    noise_type: i32,
+    /// One of the `FRACTAL_*` constants (0..=2).
+    fractal_type: i32,
+    /// Fractal octaves (at least 1).
+    fractal_octaves: i32,
+    fractal_lacunarity: f32,
+    fractal_gain: f32,
+    /// Maximum distance a position is moved.
+    amplitude: f32,
+    /// One of the `ROTATION_3D_*` constants (0..=2).
+    rotation_type_3d: i32,
+}
+
+impl FastNoiseLiteGradientConfig {
+    /// Pinned upstream defaults (ZN_FastNoiseLiteGradient.xml): seed=0,
+    /// noise_type=Value(2), fractal_type=None(0), fractal_octaves=3,
+    /// fractal_lacunarity=2.0, fractal_gain=0.5, period=64.0,
+    /// rotation_type_3d=None(0), amplitude=30.0.
+    fn pinned_defaults() -> Self {
+        Self {
+            seed: 0,
+            period: 64.0,
+            noise_type: 2,
+            fractal_type: 0,
+            fractal_octaves: 3,
+            fractal_lacunarity: 2.0,
+            fractal_gain: 0.5,
+            amplitude: 30.0,
+            rotation_type_3d: 0,
+        }
+    }
+
+    /// These properties as the core reads them, every setting a domain warp
+    /// takes. The period is the reciprocal of the frequency, as upstream sets
+    /// it, and below its least value that one is taken.
+    fn to_core(self) -> WarpConfig {
+        use crate::generators::{
+            rotation_from_godot_enum, warp_fractal_from_godot_enum, warp_type_from_godot_enum,
+        };
+        WarpConfig {
+            noise_type: warp_type_from_godot_enum(self.noise_type),
+            seed: Some(self.seed),
+            frequency: Some(1.0 / self.period.max(0.0001)),
+            amplitude: Some(self.amplitude),
+            fractal_type: warp_fractal_from_godot_enum(self.fractal_type),
+            fractal_octaves: Some(self.fractal_octaves.max(1)),
+            fractal_lacunarity: Some(self.fractal_lacunarity),
+            fractal_gain: Some(self.fractal_gain),
+            rotation_type_3d: rotation_from_godot_enum(self.rotation_type_3d),
+        }
+    }
+}
+
 /// Coherent and fractal noise gradients, used to perturb positions before
 /// they are sampled with a `ZN_FastNoiseLite`. Matches upstream
 /// `ZN_FastNoiseLiteGradient`: a thin wrapper over FastNoiseLite's domain warp.
@@ -920,17 +889,18 @@ pub struct FastNoiseLiteGradientGD {
 #[godot_api]
 impl IResource for FastNoiseLiteGradientGD {
     fn init(base: Base<Resource>) -> Self {
+        let pinned = FastNoiseLiteGradientConfig::pinned_defaults();
         Self {
             base,
-            amplitude: 30.0,
-            fractal_gain: 0.5,
-            fractal_lacunarity: 2.0,
-            fractal_octaves: 3,
-            fractal_type: Self::FRACTAL_NONE as i32,
-            noise_type: Self::TYPE_VALUE as i32,
-            period: 64.0,
-            rotation_type_3d: Self::ROTATION_3D_NONE as i32,
-            seed: 0,
+            amplitude: pinned.amplitude,
+            fractal_gain: pinned.fractal_gain,
+            fractal_lacunarity: pinned.fractal_lacunarity,
+            fractal_octaves: pinned.fractal_octaves,
+            fractal_type: pinned.fractal_type,
+            noise_type: pinned.noise_type,
+            period: pinned.period,
+            rotation_type_3d: pinned.rotation_type_3d,
+            seed: pinned.seed,
             sampler_cache: Mutex::new(None),
         }
     }
@@ -968,7 +938,8 @@ impl FastNoiseLiteGradientGD {
     #[constant]
     const ROTATION_3D_IMPROVE_XZ_PLANES: i64 = 2;
 
-    /// How far to move `position` before sampling 2D noise there.
+    /// Where the warp moves `position`: the 2D position once the gradient
+    /// has moved it, as upstream's `warp_2d` returns it in place.
     #[func]
     fn warp_2d(&self, position: Vector2) -> Vector2 {
         if !position.x.is_finite() || !position.y.is_finite() {
@@ -979,7 +950,8 @@ impl FastNoiseLiteGradientGD {
         Vector2::new(x, y)
     }
 
-    /// How far to move `position` before sampling 3D noise there.
+    /// Where the warp moves `position`: the 3D position once the gradient
+    /// has moved it, as upstream's `warp_3d` returns it in place.
     #[func]
     fn warp_3d(&self, position: Vector3) -> Vector3 {
         if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
@@ -1012,36 +984,71 @@ impl FastNoiseLiteGradientGD {
         ]
     }
 
+    /// The domain warp's settings, as the core reads them.
+    pub(crate) fn core_warp_config(&self) -> WarpConfig {
+        FastNoiseLiteGradientConfig {
+            seed: self.seed,
+            period: self.period,
+            noise_type: self.noise_type,
+            fractal_type: self.fractal_type,
+            fractal_octaves: self.fractal_octaves,
+            fractal_lacunarity: self.fractal_lacunarity,
+            fractal_gain: self.fractal_gain,
+            amplitude: self.amplitude,
+            rotation_type_3d: self.rotation_type_3d,
+        }
+        .to_core()
+    }
+
     /// The domain warp sampler configured from the properties.
     fn sampler(&self) -> Arc<NoiseSampler> {
+        cached_sampler(&self.sampler_cache, self.sampler_settings(), || {
+            self.core_warp_config().build()
+        })
+    }
+
+    /// A gradient resource holding a domain warp of the engine: for a node the
+    /// port's first model brought, which holds a warp no script ever handed
+    /// over. A setting the warp leaves out is the library's own, as it was
+    /// sampled.
+    pub(crate) fn from_warp(warp: &WarpConfig) -> Gd<Self> {
         use voxel_core::fastnoise_lite::{
             DomainWarpType, FastNoiseLite, FractalType, RotationType3D,
         };
-        cached_sampler(&self.sampler_cache, self.sampler_settings(), || {
-            let mut noise = FastNoiseLite::new();
-            noise.set_domain_warp_type(Some(match self.noise_type {
-                1 => DomainWarpType::OpenSimplex2Reduced,
-                2 => DomainWarpType::BasicGrid,
-                _ => DomainWarpType::OpenSimplex2,
-            }));
-            noise.set_seed(Some(self.seed));
-            noise.set_frequency(Some(1.0 / self.period.max(0.0001)));
-            noise.set_domain_warp_amp(Some(self.amplitude));
-            noise.set_fractal_type(Some(match self.fractal_type {
-                1 => FractalType::DomainWarpProgressive,
-                2 => FractalType::DomainWarpIndependent,
-                _ => FractalType::None,
-            }));
-            noise.set_fractal_octaves(Some(self.fractal_octaves.max(1)));
-            noise.set_fractal_lacunarity(Some(self.fractal_lacunarity));
-            noise.set_fractal_gain(Some(self.fractal_gain));
-            noise.set_rotation_type_3d(Some(match self.rotation_type_3d {
-                1 => RotationType3D::ImproveXYPlanes,
-                2 => RotationType3D::ImproveXZPlanes,
-                _ => RotationType3D::None,
-            }));
-            noise
-        })
+        let library = FastNoiseLite::default();
+        let mut resource = Self::new_gd();
+        {
+            let mut bound = resource.bind_mut();
+            bound.noise_type = match warp.noise_type.unwrap_or(library.domain_warp_type) {
+                DomainWarpType::OpenSimplex2 => Self::TYPE_OPEN_SIMPLEX_2,
+                DomainWarpType::OpenSimplex2Reduced => Self::TYPE_OPEN_SIMPLEX_2_REDUCED,
+                DomainWarpType::BasicGrid => Self::TYPE_VALUE,
+            } as i32;
+            bound.seed = warp.seed.unwrap_or(library.seed);
+            bound.period = 1.0 / warp.frequency.unwrap_or(library.frequency).max(0.0001);
+            bound.amplitude = warp.amplitude.unwrap_or(library.domain_warp_amp);
+            bound.fractal_type = match warp.fractal_type.unwrap_or(library.fractal_type) {
+                FractalType::None => Self::FRACTAL_NONE,
+                FractalType::FBm | FractalType::Ridged | FractalType::PingPong => {
+                    Self::FRACTAL_DOMAIN_WARP_PROGRESSIVE
+                }
+                FractalType::DomainWarpProgressive => Self::FRACTAL_DOMAIN_WARP_PROGRESSIVE,
+                FractalType::DomainWarpIndependent => Self::FRACTAL_DOMAIN_WARP_INDEPENDENT,
+            } as i32;
+            bound.fractal_octaves = warp.fractal_octaves.unwrap_or(library.octaves);
+            bound.fractal_lacunarity = warp.fractal_lacunarity.unwrap_or(library.lacunarity);
+            bound.fractal_gain = warp.fractal_gain.unwrap_or(library.gain);
+            bound.rotation_type_3d = match warp.rotation_type_3d.unwrap_or(library.rotation_type_3d)
+            {
+                RotationType3D::None => Self::ROTATION_3D_NONE,
+                RotationType3D::ImproveXYPlanes => Self::ROTATION_3D_IMPROVE_XY_PLANES,
+                RotationType3D::ImproveXZPlanes => Self::ROTATION_3D_IMPROVE_XZ_PLANES,
+            } as i32;
+            // The properties were set past their setters: no sampler was built
+            // for them.
+            *bound.sampler_cache.get_mut().unwrap() = None;
+        }
+        resource
     }
 }
 
@@ -1210,31 +1217,25 @@ pub struct FastNoise2GD {
 #[godot_api]
 impl IResource for FastNoise2GD {
     fn init(base: Base<Resource>) -> Self {
-        // Upstream defaults: seed=1337, noise_type=OpenSimplex2(0),
-        // fractal_type=None(0), fractal_octaves=3, fractal_lacunarity=2.0,
-        // fractal_gain=0.5, fractal_ping_pong_strength=2.0,
-        // cellular_distance_function=Euclidean(0), cellular_jitter=1.0,
-        // cellular_return_type=Index0(0), cellular_index0=0, cellular_index1=1,
-        // period=64.0, remap_enabled=false, remap_input_min=-1.0,
-        // remap_input_max=1.0, remap_output_min=-1.0, remap_output_max=1.0,
-        // terrace_enabled=false, terrace_multiplier=1.0, terrace_smoothness=0.0.
-        let period = 64.0_f32;
+        // Created as upstream creates it: every default in one place, with
+        // the settings the generators read from the resource.
+        let config = FastNoise2Config::pinned_defaults();
         Self {
             base,
-            seed_value: 1337,
-            frequency_value: 1.0 / period,
-            noise_type_value: 0,
-            fractal_type_value: 0,
-            fractal_octaves_value: 3,
-            fractal_lacunarity_value: 2.0,
-            fractal_gain_value: 0.5,
-            fractal_ping_pong_strength_value: 2.0,
-            cellular_distance_function_value: 0,
-            cellular_jitter_value: 1.0,
-            cellular_return_type_value: 0,
+            seed_value: config.seed,
+            frequency_value: config.frequency,
+            noise_type_value: config.noise_type,
+            fractal_type_value: config.fractal_type,
+            fractal_octaves_value: config.fractal_octaves,
+            fractal_lacunarity_value: config.fractal_lacunarity,
+            fractal_gain_value: config.fractal_gain,
+            fractal_ping_pong_strength_value: config.fractal_ping_pong_strength,
+            cellular_distance_function_value: config.cellular_distance_function,
+            cellular_jitter_value: config.cellular_jitter,
+            cellular_return_type_value: config.cellular_return_type,
             cellular_index0_value: 0,
             cellular_index1_value: 1,
-            period_value: period,
+            period_value: 1.0 / config.frequency,
             encoded_node_tree_value: GString::new(),
             remap_enabled_value: false,
             remap_input_min_value: -1.0,
@@ -1271,77 +1272,124 @@ impl IResource for FastNoise2GD {
     }
 }
 
-impl FastNoise2GD {
-    /// Build a fresh fastnoise-lite sampler configured from this resource's
-    /// pinned properties. Used by `sample_*`/`get_noise_*_single` so the noise
-    /// reflects the configured fractal/cellular settings.
-    fn build_sampler(&self) -> voxel_core::fastnoise_lite::FastNoiseLite {
-        use voxel_core::fastnoise_lite::{
-            CellularDistanceFunction, CellularReturnType, FastNoiseLite, FractalType, NoiseType,
+/// The settings of a `FastNoise2` resource, as the pinned properties hold
+/// them. `to_core` turns them into what the engine samples: the port stands
+/// the FastNoiseLite engine in for the FastNoise2 library upstream uses, and
+/// counts its kinds of noise and cellular settings the closest way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FastNoise2Config {
+    pub seed: i32,
+    pub frequency: f32,
+    /// `FastNoise2.NoiseType`, `0..=6`.
+    pub noise_type: i32,
+    /// `FastNoise2.FractalType`, `0..=3`.
+    pub fractal_type: i32,
+    pub fractal_octaves: i32,
+    pub fractal_lacunarity: f32,
+    pub fractal_gain: f32,
+    pub fractal_ping_pong_strength: f32,
+    /// `FastNoise2.CellularDistanceFunction`, `0..=4`.
+    pub cellular_distance_function: i32,
+    pub cellular_jitter: f32,
+    /// `FastNoise2.CellularReturnType`, `0..=4`.
+    pub cellular_return_type: i32,
+    /// The remap, when enabled: input minimum and maximum, output minimum and
+    /// maximum.
+    pub remap: Option<[f32; 4]>,
+    /// The terrace, when enabled: its multiplier and its smoothness.
+    pub terrace: Option<[f32; 2]>,
+}
+
+impl FastNoise2Config {
+    /// The settings the resource is created with.
+    pub(crate) fn pinned_defaults() -> Self {
+        Self {
+            seed: 1337,
+            frequency: 1.0 / 64.0,
+            noise_type: 0,
+            fractal_type: 0,
+            fractal_octaves: 3,
+            fractal_lacunarity: 2.0,
+            fractal_gain: 0.5,
+            fractal_ping_pong_strength: 2.0,
+            cellular_distance_function: 0,
+            cellular_jitter: 1.0,
+            cellular_return_type: 0,
+            remap: None,
+            terrace: None,
+        }
+    }
+
+    /// The same noise for the engine: every setting carried over, a kind the
+    /// engine has no equivalent of left to its own default.
+    pub(crate) fn to_core(self) -> NoiseConfig {
+        use voxel_core::generators::fast_noise2::{
+            cellular_distance_from_fastnoise2, cellular_return_from_fastnoise2,
+            fractal_type_from_fastnoise2, noise_type_from_fastnoise2, Remap, Terrace,
         };
-        let mut noise = FastNoiseLite::new();
-        noise.set_seed(Some(self.seed_value));
-        noise.set_frequency(Some(self.frequency_value));
-        // FastNoise2 noise types 1/2/3/4 map onto fastnoise-lite's
-        // SIMPLEX/PERLIN/VALUE/CELLULAR. Sentinel values 5 (encoded node tree)
-        // and 6 (cellular value) currently fall back to OpenSimplex2.
-        noise.set_noise_type(Some(match self.noise_type_value {
-            1 => NoiseType::OpenSimplex2S,
-            2 => NoiseType::Perlin,
-            3 => NoiseType::Value,
-            4 => NoiseType::Cellular,
-            _ => NoiseType::OpenSimplex2,
-        }));
-        noise.set_fractal_type(Some(match self.fractal_type_value {
-            0 => FractalType::None,
-            2 => FractalType::Ridged,
-            3 => FractalType::PingPong,
-            _ => FractalType::FBm,
-        }));
-        noise.set_fractal_octaves(Some(self.fractal_octaves_value.max(1)));
-        noise.set_fractal_lacunarity(Some(self.fractal_lacunarity_value));
-        noise.set_fractal_gain(Some(self.fractal_gain_value));
-        noise.set_fractal_ping_pong_strength(Some(self.fractal_ping_pong_strength_value));
-        noise.set_cellular_distance_function(Some(match self.cellular_distance_function_value {
-            1 => CellularDistanceFunction::EuclideanSq,
-            2 => CellularDistanceFunction::Manhattan,
-            3 => CellularDistanceFunction::Hybrid,
-            _ => CellularDistanceFunction::Euclidean,
-        }));
-        // FastNoise2's return-type enum (0..=4) maps onto fastnoise-lite's
-        // 7-value enum by treating values >=1 as Distance2-family.
-        noise.set_cellular_return_type(Some(match self.cellular_return_type_value {
-            0 => CellularReturnType::CellValue,
-            1 => CellularReturnType::Distance2Add,
-            2 => CellularReturnType::Distance2Sub,
-            3 => CellularReturnType::Distance2Mul,
-            4 => CellularReturnType::Distance2Div,
-            _ => CellularReturnType::Distance,
-        }));
-        noise.set_cellular_jitter(Some(self.cellular_jitter_value));
-        noise
+        NoiseConfig {
+            seed: Some(self.seed),
+            frequency: Some(self.frequency),
+            noise_type: noise_type_from_fastnoise2(self.noise_type),
+            fractal_type: fractal_type_from_fastnoise2(self.fractal_type),
+            fractal_octaves: Some(self.fractal_octaves.max(1)),
+            fractal_lacunarity: Some(self.fractal_lacunarity),
+            fractal_gain: Some(self.fractal_gain),
+            fractal_weighted_strength: None,
+            fractal_ping_pong_strength: Some(self.fractal_ping_pong_strength),
+            rotation_type_3d: None,
+            cellular_distance_function: cellular_distance_from_fastnoise2(
+                self.cellular_distance_function,
+            ),
+            cellular_return_type: cellular_return_from_fastnoise2(self.cellular_return_type),
+            cellular_jitter: Some(self.cellular_jitter),
+            offset: [0.0; 3],
+            warp: None,
+            terrace: self.terrace.map(|[multiplier, smoothness]| Terrace {
+                multiplier,
+                smoothness,
+            }),
+            remap: self.remap.map(|[in_min, in_max, out_min, out_max]| Remap {
+                in_min,
+                in_max,
+                out_min,
+                out_max,
+            }),
+        }
     }
 }
 
 impl FastNoise2GD {
-    /// Apply the pinned output transforms to a raw sample, in the adopted
-    /// chain order `raw -> terrace -> remap` (terrace shapes the noise, remap
-    /// rescales the final range — matching how upstream chains the nodes).
-    fn transform_output(&self, raw: f32) -> f32 {
-        let terraced = apply_terrace(
-            raw,
-            self.terrace_multiplier_value,
-            self.terrace_smoothness_value,
-            self.terrace_enabled_value,
-        );
-        apply_remap(
-            terraced,
-            self.remap_input_min_value,
-            self.remap_input_max_value,
-            self.remap_output_min_value,
-            self.remap_output_max_value,
-            self.remap_enabled_value,
-        )
+    /// The resource's settings, as the pinned properties hold them.
+    pub(crate) fn config(&self) -> FastNoise2Config {
+        FastNoise2Config {
+            seed: self.seed_value,
+            frequency: self.frequency_value,
+            noise_type: self.noise_type_value,
+            fractal_type: self.fractal_type_value,
+            fractal_octaves: self.fractal_octaves_value,
+            fractal_lacunarity: self.fractal_lacunarity_value,
+            fractal_gain: self.fractal_gain_value,
+            fractal_ping_pong_strength: self.fractal_ping_pong_strength_value,
+            cellular_distance_function: self.cellular_distance_function_value,
+            cellular_jitter: self.cellular_jitter_value,
+            cellular_return_type: self.cellular_return_type_value,
+            remap: self.remap_enabled_value.then_some([
+                self.remap_input_min_value,
+                self.remap_input_max_value,
+                self.remap_output_min_value,
+                self.remap_output_max_value,
+            ]),
+            terrace: self
+                .terrace_enabled_value
+                .then_some([self.terrace_multiplier_value, self.terrace_smoothness_value]),
+        }
+    }
+
+    /// The sampler the generators give this resource: the same noise through
+    /// the same code, terrace and remap included.
+    fn sampler(&self) -> CoreNoiseSampler {
+        self.config().to_core().sampler()
     }
 }
 
@@ -1420,9 +1468,9 @@ impl FastNoise2GD {
     #[constant]
     const SIMD_NEON: i64 = 65_536;
 
-    /// Sample the raw 3D noise at world point `(x,y,z)`, then apply the
-    /// terrace/remap output transforms. Deterministic for a fixed
-    /// seed/frequency. Delegates to the `fastnoise-lite` sampler.
+    /// Sample the 3D noise at world point `(x,y,z)`, with the terrace and the
+    /// remap applied when the resource enables them. Deterministic for a fixed
+    /// seed and frequency.
     #[func]
     fn sample_3d(&self, x: f32, y: f32, z: f32) -> f32 {
         if validate_positive_finite_float(self.frequency_value).is_err()
@@ -1431,22 +1479,21 @@ impl FastNoise2GD {
             godot_error!("FastNoise2.sample_3d: frequency must be positive and all coordinates must be finite");
             return 0.0;
         }
-        let raw = self.build_sampler().get_noise_3d(x, y, z);
-        self.transform_output(raw)
+        self.sampler().get_noise_3d(x, y, z)
     }
 
-    /// Sample raw 2D noise at `(x, z)` (Y = 0), then apply the terrace/remap
-    /// output transforms. Useful for heightmap-style use.
+    /// Sample the 2D noise at `(x, y)`: the 2D noise of the resource's
+    /// settings, which is what a generator using the resource samples too (not
+    /// its 3D noise at `y = 0`). Useful for heightmap-style use.
     #[func]
-    fn sample_2d(&self, x: f32, z: f32) -> f32 {
+    fn sample_2d(&self, x: f32, y: f32) -> f32 {
         if validate_positive_finite_float(self.frequency_value).is_err()
-            || [x, z].iter().any(|value| !value.is_finite())
+            || [x, y].iter().any(|value| !value.is_finite())
         {
             godot_error!("FastNoise2.sample_2d: frequency must be positive and all coordinates must be finite");
             return 0.0;
         }
-        let raw = self.build_sampler().get_noise_3d(x, 0.0, z);
-        self.transform_output(raw)
+        self.sampler().get_noise_2d(x, y)
     }
 
     /// Frequency (strictly positive finite). Updating `frequency` keeps
@@ -1477,8 +1524,8 @@ impl FastNoise2GD {
         self.sample_3d(pos.x, pos.y, pos.z)
     }
 
-    /// Generate a single value of 2D noise at `pos` (Y = 0). Matches
-    /// upstream's pinned `get_noise_2d_single` signature.
+    /// Generate a single value of 2D noise at `pos`. Matches upstream's
+    /// pinned `get_noise_2d_single` signature.
     #[func]
     fn get_noise_2d_single(&self, pos: Vector2) -> f32 {
         self.sample_2d(pos.x, pos.y)
@@ -1556,12 +1603,11 @@ impl FastNoise2GD {
         }
         // Sample the whole batch first so normalization can use the observed
         // min/max (a plain [-1, 1] assumption breaks when remap is enabled).
-        let sampler = self.build_sampler();
+        let sampler = self.sampler();
         let mut samples = Vec::with_capacity(pixel_count as usize);
         for y in 0..height {
             for x in 0..width {
-                let raw = sampler.get_noise_3d(x as f32, 0.0, y as f32);
-                samples.push(self.transform_output(raw));
+                samples.push(sampler.get_noise_2d(x as f32, y as f32));
             }
         }
         let mut min = f32::INFINITY;
@@ -2227,288 +2273,6 @@ impl SpotNoiseGD {
             }
         }
     }
-}
-
-// === Upstream SpotNoise model (mirrors zylann's math/spot_noise.h) ===
-//
-// The integer hash (including its PRIME constants and multiplier), the
-// hash-to-jitter decoding and the containing-cell distance test are
-// replicated exactly, so spot positions are numerically upstream-identical.
-// Upstream relies on wrapping 32-bit int arithmetic; Rust needs explicit
-// wrapping ops to reproduce it.
-
-/// Upstream `PRIME_X` constant.
-const SPOT_PRIME_X: i32 = 501_125_321;
-/// Upstream `PRIME_Y` constant.
-const SPOT_PRIME_Y: i32 = 1_136_930_381;
-/// Upstream `PRIME_Z` constant.
-const SPOT_PRIME_Z: i32 = 1_720_413_743;
-/// Upstream hash multiplier (`hash *= 0x27d4eb2d`).
-const SPOT_HASH_MULTIPLIER: i32 = 0x27d4eb2d;
-
-/// Upstream `hash2`, derived from FastNoiseLite's cellular noise:
-/// `hash = seed ^ (p.x * PRIME_X) ^ (p.y * PRIME_Y); hash *= 0x27d4eb2d`.
-fn spot_hash_2d(cell_x: i32, cell_y: i32, seed: i32) -> i32 {
-    let hash = seed ^ cell_x.wrapping_mul(SPOT_PRIME_X) ^ cell_y.wrapping_mul(SPOT_PRIME_Y);
-    hash.wrapping_mul(SPOT_HASH_MULTIPLIER)
-}
-
-/// Upstream `hash3`: the 3-component construction with `PRIME_Z`.
-fn spot_hash_3d(cell_x: i32, cell_y: i32, cell_z: i32, seed: i32) -> i32 {
-    let hash = seed
-        ^ cell_x.wrapping_mul(SPOT_PRIME_X)
-        ^ cell_y.wrapping_mul(SPOT_PRIME_Y)
-        ^ cell_z.wrapping_mul(SPOT_PRIME_Z);
-    hash.wrapping_mul(SPOT_HASH_MULTIPLIER)
-}
-
-/// Upstream `hash_to_vec2`: the two 16-bit lanes of the hash mapped into
-/// `[0, 1]` (65536 possible locations along each axis).
-fn spot_hash_to_vec2(h: i32) -> (f32, f32) {
-    (
-        (h & 0xffff) as f32 / 65535.0,
-        ((h >> 16) & 0xffff) as f32 / 65535.0,
-    )
-}
-
-/// Upstream `hash_to_vec3`: three 10-bit lanes mapped into `[0, 1]`
-/// (1024 possible locations along each axis).
-fn spot_hash_to_vec3(h: i32) -> (f32, f32, f32) {
-    (
-        (h & 0x3ff) as f32 / 1024.0,
-        ((h >> 10) & 0x3ff) as f32 / 1024.0,
-        ((h >> 20) & 0x3ff) as f32 / 1024.0,
-    )
-}
-
-/// Upstream `get_spot_position_2d_norm`: the spot position within its cell,
-/// in normalized `[0, 1]` cell coordinates — `lerp(0.5, hash_to_vec2(h),
-/// jitter)`. `jitter = 0` pins the spot to the cell center; any valid jitter
-/// keeps it inside its own cell.
-fn spot_position_norm_2d(cell_x: i32, cell_y: i32, jitter: f32, seed: i32) -> (f32, f32) {
-    let (hx, hy) = spot_hash_to_vec2(spot_hash_2d(cell_x, cell_y, seed));
-    (0.5 + (hx - 0.5) * jitter, 0.5 + (hy - 0.5) * jitter)
-}
-
-/// Upstream `get_spot_position_3d_norm` (see `spot_position_norm_2d`).
-fn spot_position_norm_3d(
-    cell_x: i32,
-    cell_y: i32,
-    cell_z: i32,
-    jitter: f32,
-    seed: i32,
-) -> (f32, f32, f32) {
-    let (hx, hy, hz) = spot_hash_to_vec3(spot_hash_3d(cell_x, cell_y, cell_z, seed));
-    (
-        0.5 + (hx - 0.5) * jitter,
-        0.5 + (hy - 0.5) * jitter,
-        0.5 + (hz - 0.5) * jitter,
-    )
-}
-
-/// Engine-free snapshot of the pinned `ZN_SpotNoise` spot-grid configuration.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SpotGridConfig {
-    /// Grid cell size (strictly positive finite).
-    cell_size: f32,
-    /// Per-cell center jitter (unit float in `[0, 1]`).
-    jitter: f32,
-    /// Spot radius (strictly positive finite).
-    spot_radius: f32,
-    /// Deterministic seed.
-    seed: i32,
-}
-
-impl SpotGridConfig {
-    /// Validate the pinned property constraints.
-    fn new(cell_size: f32, jitter: f32, spot_radius: f32, seed: i32) -> Result<Self, &'static str> {
-        validate_positive_finite_float(cell_size)?;
-        validate_unit_float(jitter)?;
-        validate_positive_finite_float(spot_radius)?;
-        Ok(Self {
-            cell_size,
-            jitter,
-            spot_radius,
-            seed,
-        })
-    }
-}
-
-/// World-space center of the spot owned by 2D cell `(cell_x, cell_y)` —
-/// upstream `spot_noise_2d`'s `(cell_origin_norm + spot_pos_norm) *
-/// cell_size`. Pure and engine-free; the noise evaluation and the area
-/// enumeration both use it, so they cannot disagree about where spots are.
-fn spot_center_2d(cfg: SpotGridConfig, cell_x: i32, cell_y: i32) -> (f32, f32) {
-    let (nx, ny) = spot_position_norm_2d(cell_x, cell_y, cfg.jitter, cfg.seed);
-    (
-        (cell_x as f32 + nx) * cfg.cell_size,
-        (cell_y as f32 + ny) * cfg.cell_size,
-    )
-}
-
-/// World-space center of the spot owned by 3D cell `(cell_x, cell_y, cell_z)`
-/// (upstream `spot_noise_3d`).
-fn spot_center_3d(cfg: SpotGridConfig, cell_x: i32, cell_y: i32, cell_z: i32) -> (f32, f32, f32) {
-    let (nx, ny, nz) = spot_position_norm_3d(cell_x, cell_y, cell_z, cfg.jitter, cfg.seed);
-    (
-        (cell_x as f32 + nx) * cfg.cell_size,
-        (cell_y as f32 + ny) * cfg.cell_size,
-        (cell_z as f32 + nz) * cfg.cell_size,
-    )
-}
-
-/// 2D spot-noise field value at `(x, y)` — upstream `spot_noise_2d`: 1.0 when
-/// the squared distance to the containing cell's spot center is below
-/// `spot_radius`², 0.0 otherwise. Only the containing cell is checked;
-/// upstream documents border clipping at high jitter as expected.
-fn spot_grid_noise_2d(cfg: SpotGridConfig, x: f32, y: f32) -> f32 {
-    let cell_x = (x / cfg.cell_size).floor() as i32;
-    let cell_y = (y / cfg.cell_size).floor() as i32;
-    let (center_x, center_y) = spot_center_2d(cfg, cell_x, cell_y);
-    let dx = center_x - x;
-    let dy = center_y - y;
-    if dx * dx + dy * dy < cfg.spot_radius * cfg.spot_radius {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-/// 3D spot-noise field value at `(x, y, z)` — upstream `spot_noise_3d`: true
-/// 3D cells (floor on all three axes), a 3-component cell hash and a 3D
-/// squared-distance test against `spot_radius`².
-fn spot_grid_noise_3d(cfg: SpotGridConfig, x: f32, y: f32, z: f32) -> f32 {
-    let cell_x = (x / cfg.cell_size).floor() as i32;
-    let cell_y = (y / cfg.cell_size).floor() as i32;
-    let cell_z = (z / cfg.cell_size).floor() as i32;
-    let (center_x, center_y, center_z) = spot_center_3d(cfg, cell_x, cell_y, cell_z);
-    let dx = center_x - x;
-    let dy = center_y - y;
-    let dz = center_z - z;
-    if dx * dx + dy * dy + dz * dz < cfg.spot_radius * cfg.spot_radius {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-/// Inclusive cell-index range covering `[axis_min, axis_max]` — exactly the
-/// cells whose own spot center can lie inside the interval, because the
-/// jittered center never leaves its cell (`lerp(0.5, hash, jitter)` stays in
-/// `[0, 1]`). The `f32 → i32` cast saturates; over-large spans are rejected
-/// by the workload bound instead.
-fn spot_cell_index_range(axis_min: f32, axis_max: f32, cell_size: f32) -> (i32, i32) {
-    (
-        (axis_min / cell_size).floor() as i32,
-        (axis_max / cell_size).floor() as i32,
-    )
-}
-
-/// Number of cells covered by an index range (always >= 1), with overflow
-/// surfaced as an error.
-fn spot_cell_axis_work(first: i32, last: i32) -> Result<u64, &'static str> {
-    let span =
-        u64::try_from(last.saturating_sub(first)).map_err(|_| "grid cell count overflowed")?;
-    span.checked_add(1).ok_or("grid cell count overflowed")
-}
-
-/// Enumerate the spot centers (exactly one per grid cell) whose jittered
-/// center lies inside `rect = (min_x, min_y, max_x, max_y)`. Inverted or
-/// non-finite rects are errors/empty; the visited-cell count is bounded by
-/// [`MAX_SPOT_GRID_CELLS`].
-fn spot_centers_in_rect(
-    cfg: SpotGridConfig,
-    rect: (f32, f32, f32, f32),
-) -> Result<Vec<(f32, f32)>, &'static str> {
-    let (min_x, min_y, max_x, max_y) = rect;
-    if ![min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite()) {
-        return Err("rect bounds must be finite");
-    }
-    if min_x > max_x || min_y > max_y {
-        return Ok(Vec::new());
-    }
-    let (x_first, x_last) = spot_cell_index_range(min_x, max_x, cfg.cell_size);
-    let (y_first, y_last) = spot_cell_index_range(min_y, max_y, cfg.cell_size);
-    let work = spot_cell_axis_work(x_first, x_last)?
-        .checked_mul(spot_cell_axis_work(y_first, y_last)?)
-        .ok_or("grid cell count overflowed")?;
-    if work > MAX_SPOT_GRID_CELLS {
-        return Err("grid cell count exceeds the script workload limit");
-    }
-    let mut centers = Vec::new();
-    for cell_y in y_first..=y_last {
-        for cell_x in x_first..=x_last {
-            let (center_x, center_y) = spot_center_2d(cfg, cell_x, cell_y);
-            // End-exclusive containment, matching upstream's Rect2::has_point
-            // filter in get_spot_positions_in_area_2d: adjacent rects
-            // partitioning an area report each boundary spot exactly once.
-            if center_x.is_finite()
-                && center_y.is_finite()
-                && center_x >= min_x
-                && center_x < max_x
-                && center_y >= min_y
-                && center_y < max_y
-            {
-                centers.push((center_x, center_y));
-            }
-        }
-    }
-    Ok(centers)
-}
-
-/// Enumerate the spot centers (exactly one per 3D grid cell) whose jittered
-/// center lies inside `aabb = (min_x, min_y, min_z, max_x, max_y, max_z)` —
-/// true 3D cells, matching the 3D noise field (see [`spot_grid_noise_3d`]).
-/// Inverted or non-finite aabbs are errors/empty; the visited
-/// `X * Y * Z` cell count is bounded by [`MAX_SPOT_GRID_CELLS`].
-fn spot_centers_in_aabb(
-    cfg: SpotGridConfig,
-    aabb: (f32, f32, f32, f32, f32, f32),
-) -> Result<Vec<(f32, f32, f32)>, &'static str> {
-    let (min_x, min_y, min_z, max_x, max_y, max_z) = aabb;
-    if ![min_x, min_y, min_z, max_x, max_y, max_z]
-        .iter()
-        .all(|v| v.is_finite())
-    {
-        return Err("aabb bounds must be finite");
-    }
-    if min_x > max_x || min_y > max_y || min_z > max_z {
-        return Ok(Vec::new());
-    }
-    let (x_first, x_last) = spot_cell_index_range(min_x, max_x, cfg.cell_size);
-    let (y_first, y_last) = spot_cell_index_range(min_y, max_y, cfg.cell_size);
-    let (z_first, z_last) = spot_cell_index_range(min_z, max_z, cfg.cell_size);
-    let z_work = spot_cell_axis_work(z_first, z_last)?;
-    let work = spot_cell_axis_work(x_first, x_last)?
-        .checked_mul(spot_cell_axis_work(y_first, y_last)?)
-        .and_then(|xy| xy.checked_mul(z_work))
-        .ok_or("grid cell count overflowed")?;
-    if work > MAX_SPOT_GRID_CELLS {
-        return Err("grid cell count exceeds the script workload limit");
-    }
-    let mut positions = Vec::new();
-    for cell_z in z_first..=z_last {
-        for cell_y in y_first..=y_last {
-            for cell_x in x_first..=x_last {
-                let (center_x, center_y, center_z) = spot_center_3d(cfg, cell_x, cell_y, cell_z);
-                // End-exclusive containment, matching upstream's
-                // AABB::has_point filter (see the 2D variant).
-                if center_x.is_finite()
-                    && center_y.is_finite()
-                    && center_z.is_finite()
-                    && center_x >= min_x
-                    && center_x < max_x
-                    && center_y >= min_y
-                    && center_y < max_y
-                    && center_z >= min_z
-                    && center_z < max_z
-                {
-                    positions.push((center_x, center_y, center_z));
-                }
-            }
-        }
-    }
-    Ok(positions)
 }
 
 /// A 2D noise pattern resource. `sample_2d` returns the raw noise value at a
@@ -4198,6 +3962,11 @@ mod input_validation_tests {
 #[cfg(test)]
 mod noise_behavioral_tests {
     use super::*;
+    use voxel_core::generators::spot_noise::{
+        spot_center_2d, spot_center_3d, spot_hash_2d, spot_hash_3d, spot_hash_to_vec2,
+        spot_hash_to_vec3, spot_position_norm_2d, spot_position_norm_3d, SPOT_HASH_MULTIPLIER,
+        SPOT_PRIME_X, SPOT_PRIME_Y, SPOT_PRIME_Z,
+    };
 
     // === ZN_SpotNoise: spot-grid enumeration (upstream model) ===
 
@@ -4449,11 +4218,17 @@ mod noise_behavioral_tests {
     fn fast_noise_lite_get_noise_3dv_equivalent_to_get_noise_3d() {
         let cfg = FastNoiseLiteConfig::pinned_defaults();
         for &(x, y, z) in &[(0.0, 0.0, 0.0), (12.5, -3.25, 7.0), (-100.0, 55.5, 0.25)] {
-            assert_eq!(cfg.sample_3dv((x, y, z)), cfg.sample_3d(x, y, z));
+            assert_eq!(
+                cfg.to_core().sample_3d(x, y, z),
+                cfg.to_core().sampler().get_noise_3d(x, y, z)
+            );
         }
         // The 2D overload pairs the same way.
         for &(x, y) in &[(0.0, 0.0), (31.7, -4.2)] {
-            assert_eq!(cfg.sample_2dv((x, y)), cfg.sample_2d(x, y));
+            assert_eq!(
+                cfg.to_core().sample_2d(x, y),
+                cfg.to_core().sampler().get_noise_2d(x, y)
+            );
         }
     }
 
@@ -4485,7 +4260,7 @@ mod noise_behavioral_tests {
         for y in 0..8i32 {
             for x in 0..8i32 {
                 let (px, py) = (x as f32 * 71.3, y as f32 * 33.7);
-                let v2 = cfg.sample_2d(px, py);
+                let v2 = cfg.to_core().sampler().get_noise_2d(px, py);
                 assert_eq!(v2, reference.get_noise_2d(px, py), "true 2D at ({px},{py})");
                 differs_from_3d_slice |= v2 != reference.get_noise_3d(px, 0.0, py);
             }
@@ -4549,6 +4324,153 @@ mod noise_behavioral_tests {
         assert!((1.0 / d.frequency - 64.0).abs() < 1e-4);
     }
 
+    // === ZN_FastNoiseLiteGradient ===
+
+    #[test]
+    fn fast_noise_lite_gradient_defaults_match_pinned_xml() {
+        let d = FastNoiseLiteGradientConfig::pinned_defaults();
+        assert_eq!(d.seed, 0);
+        assert_eq!(d.noise_type, 2); // Value
+        assert_eq!(d.fractal_type, 0); // None
+        assert_eq!(d.fractal_octaves, 3);
+        assert_eq!(d.fractal_lacunarity, 2.0);
+        assert_eq!(d.fractal_gain, 0.5);
+        assert_eq!(d.period, 64.0);
+        assert_eq!(d.rotation_type_3d, 0); // None
+        assert_eq!(d.amplitude, 30.0);
+    }
+
+    #[test]
+    fn fast_noise_lite_gradient_constants_match_pinned_enum_values() {
+        use FastNoiseLiteGradientGD as C;
+        // NoiseType (3).
+        assert_eq!(C::TYPE_OPEN_SIMPLEX_2, 0);
+        assert_eq!(C::TYPE_OPEN_SIMPLEX_2_REDUCED, 1);
+        assert_eq!(C::TYPE_VALUE, 2);
+        // FractalType (3).
+        assert_eq!(C::FRACTAL_NONE, 0);
+        assert_eq!(C::FRACTAL_DOMAIN_WARP_PROGRESSIVE, 1);
+        assert_eq!(C::FRACTAL_DOMAIN_WARP_INDEPENDENT, 2);
+        // RotationType3D (3).
+        assert_eq!(C::ROTATION_3D_NONE, 0);
+        assert_eq!(C::ROTATION_3D_IMPROVE_XY_PLANES, 1);
+        assert_eq!(C::ROTATION_3D_IMPROVE_XZ_PLANES, 2);
+    }
+
+    #[test]
+    fn fast_noise_lite_gradient_is_the_domain_warp_of_its_settings() {
+        use voxel_core::fastnoise_lite::{
+            DomainWarpType, FastNoiseLite, FractalType, RotationType3D,
+        };
+        // A warp of each type with each fractal and each rotation. The
+        // reference is built straight from the crate, the way upstream builds
+        // its own from the same properties.
+        let warps: [(DomainWarpType, FractalType, RotationType3D, i32, i32, i32); 3] = [
+            (
+                DomainWarpType::OpenSimplex2,
+                FractalType::None,
+                RotationType3D::None,
+                0,
+                0,
+                0,
+            ),
+            (
+                DomainWarpType::OpenSimplex2Reduced,
+                FractalType::DomainWarpProgressive,
+                RotationType3D::ImproveXYPlanes,
+                1,
+                1,
+                1,
+            ),
+            (
+                DomainWarpType::BasicGrid,
+                FractalType::DomainWarpIndependent,
+                RotationType3D::ImproveXZPlanes,
+                2,
+                2,
+                2,
+            ),
+        ];
+        for (warp_type, fractal_type, rotation, noise_type, fractal, turned) in warps {
+            let config = FastNoiseLiteGradientConfig {
+                seed: 8,
+                period: 20.0,
+                noise_type,
+                fractal_type: fractal,
+                fractal_octaves: 4,
+                fractal_lacunarity: 5.5,
+                fractal_gain: 0.45,
+                amplitude: 25.0,
+                rotation_type_3d: turned,
+            };
+            let mut reference = FastNoiseLite::new();
+            reference.set_domain_warp_type(Some(warp_type));
+            reference.set_seed(Some(8));
+            reference.set_frequency(Some(1.0 / 20.0));
+            reference.set_domain_warp_amp(Some(25.0));
+            reference.set_fractal_type(Some(fractal_type));
+            reference.set_fractal_octaves(Some(4));
+            reference.set_fractal_lacunarity(Some(5.5));
+            reference.set_fractal_gain(Some(0.45));
+            reference.set_rotation_type_3d(Some(rotation));
+            let port = config.to_core().build();
+            for step in 0..40 {
+                let (x, y, z) = (
+                    step as f32 * 71.3 - 1400.0,
+                    step as f32 * 33.7 - 500.0,
+                    1000.0 - step as f32 * 12.25,
+                );
+                assert_eq!(
+                    port.domain_warp_2d(x, y),
+                    reference.domain_warp_2d(x, y),
+                    "2D: {warp_type:?} {fractal_type:?}"
+                );
+                assert_eq!(
+                    port.domain_warp_3d(x, y, z),
+                    reference.domain_warp_3d(x, y, z),
+                    "3D: {warp_type:?} {fractal_type:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_noise_lite_gradient_keeps_its_settings_within_their_bounds() {
+        let base = FastNoiseLiteGradientConfig::pinned_defaults();
+        // A period below its least value is that value, as upstream's setter
+        // has it: the frequency is at most 1 / 0.0001.
+        let tiny = FastNoiseLiteGradientConfig {
+            period: 0.0,
+            ..base
+        }
+        .to_core();
+        assert_eq!(tiny.frequency, Some(1.0 / 0.0001));
+        let none = FastNoiseLiteGradientConfig {
+            fractal_octaves: 0,
+            ..base
+        }
+        .to_core();
+        assert_eq!(none.fractal_octaves, Some(1));
+        // A value the enums do not count is left to the library.
+        let unknown = FastNoiseLiteGradientConfig {
+            noise_type: 7,
+            fractal_type: 9,
+            rotation_type_3d: 4,
+            ..base
+        }
+        .to_core();
+        assert_eq!(unknown.noise_type, None);
+        assert_eq!(unknown.fractal_type, None);
+        assert_eq!(unknown.rotation_type_3d, None);
+        // The defaults are read as they are.
+        let defaults = base.to_core();
+        assert_eq!(defaults.frequency, Some(1.0 / 64.0));
+        assert_eq!(defaults.amplitude, Some(30.0));
+        assert_eq!(defaults.fractal_lacunarity, Some(2.0));
+        assert_eq!(defaults.fractal_gain, Some(0.5));
+        assert_eq!(defaults.fractal_octaves, Some(3));
+    }
+
     // === FastNoise2 ===
 
     #[test]
@@ -4595,28 +4517,6 @@ mod noise_behavioral_tests {
     }
 
     #[test]
-    fn fastnoise2_remap_transforms_output_range() {
-        // [-1, 1] -> [0, 1].
-        assert_eq!(apply_remap(-1.0, -1.0, 1.0, 0.0, 1.0, true), 0.0);
-        assert_eq!(apply_remap(0.0, -1.0, 1.0, 0.0, 1.0, true), 0.5);
-        assert_eq!(apply_remap(1.0, -1.0, 1.0, 0.0, 1.0, true), 1.0);
-        assert_eq!(apply_remap(0.25, -1.0, 1.0, 0.0, 1.0, true), 0.625);
-        // Unclamped linear extrapolation, matching upstream's Remap node.
-        assert_eq!(apply_remap(3.0, -1.0, 1.0, 0.0, 1.0, true), 2.0);
-        // A whole noise range maps inside the output range.
-        for step in -20..=20i32 {
-            let v = step as f32 * 0.05;
-            let out = apply_remap(v, -1.0, 1.0, 0.0, 1.0, true);
-            assert!((0.0..=1.0).contains(&out), "{v} -> {out}");
-        }
-        // Disabled = identity.
-        assert_eq!(apply_remap(0.25, -1.0, 1.0, 0.0, 1.0, false), 0.25);
-        // Degenerate input range = safe passthrough (never NaN from division).
-        assert_eq!(apply_remap(0.7, 2.0, 2.0, 0.0, 1.0, true), 0.7);
-        assert!(apply_remap(0.7, 2.0, 2.0, 0.0, 1.0, true).is_finite());
-    }
-
-    #[test]
     fn fastnoise2_generate_image_normalization_uses_observed_range() {
         // generate_image normalizes pixels with the batch's observed min/max
         // instead of assuming [-1, 1]: the batch extremes map to 0 and 1 no
@@ -4636,46 +4536,107 @@ mod noise_behavioral_tests {
     }
 
     #[test]
-    fn fastnoise2_terrace_smoothness_extremes() {
-        let multiplier = 4.0_f32;
-        // smoothness = 1.0 ≈ identity across the noise range.
-        for step in 0..=40i32 {
-            let v = -1.0 + step as f32 * 0.05;
-            let out = apply_terrace(v, multiplier, 1.0, true);
-            assert!(
-                (out - v).abs() < 1e-6,
-                "smoothness 1.0 must be the identity at {v}, got {out}"
-            );
+    fn fastnoise2_config_carries_every_setting_to_the_engine() {
+        use voxel_core::fastnoise_lite::{
+            CellularDistanceFunction, CellularReturnType, FractalType, NoiseType,
+        };
+        use voxel_core::generators::fast_noise2::{Remap, Terrace};
+        let mut config = FastNoise2Config::pinned_defaults();
+        // Created as upstream creates it: a period of 64 and nothing else.
+        let core = config.to_core();
+        assert_eq!(core.seed, Some(1337));
+        assert!((core.frequency.unwrap() * 64.0 - 1.0).abs() < 1.0e-4);
+        assert_eq!(core.noise_type, Some(NoiseType::OpenSimplex2));
+        assert_eq!(core.fractal_type, Some(FractalType::None));
+        assert_eq!(core.fractal_octaves, Some(3));
+        assert_eq!(core.fractal_ping_pong_strength, Some(2.0));
+        assert_eq!(
+            core.cellular_distance_function,
+            Some(CellularDistanceFunction::Euclidean)
+        );
+        assert_eq!(
+            core.cellular_return_type,
+            Some(CellularReturnType::CellValue)
+        );
+        assert_eq!(core.cellular_jitter, Some(1.0));
+        assert_eq!((core.remap, core.terrace), (None, None));
+        // Every kind the resource counts, as the engine counts it.
+        for (of_resource, of_engine) in [
+            (0, NoiseType::OpenSimplex2),
+            (1, NoiseType::OpenSimplex2S),
+            (2, NoiseType::Perlin),
+            (3, NoiseType::Value),
+            (4, NoiseType::Cellular),
+            (5, NoiseType::OpenSimplex2),
+            (6, NoiseType::OpenSimplex2),
+        ] {
+            config.noise_type = of_resource;
+            assert_eq!(config.to_core().noise_type, Some(of_engine));
         }
-        // smoothness = 0.0 = hard steps onto multiples of 1/multiplier.
-        for step in 0..=40i32 {
-            let v = -1.0 + step as f32 * 0.05;
-            let stepped = apply_terrace(v, multiplier, 0.0, true);
-            assert_eq!(stepped, (v * multiplier).round() / multiplier);
-            let levels = stepped * multiplier;
-            assert!(
-                (levels - levels.round()).abs() < 1e-5,
-                "stepped output must sit on a level: {stepped}"
-            );
+        for (of_resource, of_engine) in [
+            (0, FractalType::None),
+            (1, FractalType::FBm),
+            (2, FractalType::Ridged),
+            (3, FractalType::PingPong),
+        ] {
+            config.fractal_type = of_resource;
+            assert_eq!(config.to_core().fractal_type, Some(of_engine));
         }
-        // Intermediate smoothness stays monotone and within one step width.
-        let mut previous = f32::NEG_INFINITY;
-        for step in 0..=200i32 {
-            let v = -2.0 + step as f32 * 0.02;
-            let out = apply_terrace(v, multiplier, 0.5, true);
-            assert!(
-                out >= previous,
-                "terrace must be monotone at {v}, got {out}"
-            );
-            assert!(
-                (out - v).abs() <= 0.25 / multiplier + 1e-5,
-                "terrace must stay within one step width at {v}, got {out}"
-            );
-            previous = out;
+        for (of_resource, of_engine) in [
+            (0, CellularDistanceFunction::Euclidean),
+            (1, CellularDistanceFunction::EuclideanSq),
+            (2, CellularDistanceFunction::Manhattan),
+            (3, CellularDistanceFunction::Hybrid),
+            (4, CellularDistanceFunction::Euclidean),
+        ] {
+            config.cellular_distance_function = of_resource;
+            assert_eq!(config.to_core().cellular_distance_function, Some(of_engine));
         }
-        // Disabled and degenerate multiplier are safe passthroughs.
-        assert_eq!(apply_terrace(0.37, 4.0, 0.5, false), 0.37);
-        assert_eq!(apply_terrace(0.37, 0.0, 0.5, true), 0.37);
-        assert!(apply_terrace(0.37, f32::NAN, 0.5, true).is_finite());
+        for (of_resource, of_engine) in [
+            (0, CellularReturnType::CellValue),
+            (1, CellularReturnType::Distance2Add),
+            (2, CellularReturnType::Distance2Sub),
+            (3, CellularReturnType::Distance2Mul),
+            (4, CellularReturnType::Distance2Div),
+        ] {
+            config.cellular_return_type = of_resource;
+            assert_eq!(config.to_core().cellular_return_type, Some(of_engine));
+        }
+        // The two transforms, once the resource enables them, and applied by
+        // what samples the engine: a remap onto 0..100 lands every value there.
+        config.remap = Some([-1.0, 1.0, 0.0, 100.0]);
+        config.terrace = Some([6.0, 0.25]);
+        let core = config.to_core();
+        assert_eq!(
+            core.remap,
+            Some(Remap {
+                in_min: -1.0,
+                in_max: 1.0,
+                out_min: 0.0,
+                out_max: 100.0,
+            })
+        );
+        assert_eq!(
+            core.terrace,
+            Some(Terrace {
+                multiplier: 6.0,
+                smoothness: 0.25,
+            })
+        );
+        let sampler = core.sampler();
+        let plain = FastNoise2Config::pinned_defaults().to_core().sampler();
+        let mut differed = false;
+        for index in 0..400 {
+            let (x, y) = (index as f32 * 3.7 - 700.0, index as f32 * 1.9);
+            let value = sampler.get_noise_2d(x, y);
+            assert!((0.0..=100.0).contains(&value), "{value} at ({x}, {y})");
+            differed |= value != (plain.get_noise_2d(x, y) + 1.0) * 50.0;
+        }
+        assert!(differed, "the terrace never changed a value");
+        // The sampler a generator builds from the resource is the same one.
+        assert_eq!(
+            config.to_core().sampler().get_noise_3d(1.5, -2.25, 3.0),
+            sampler.get_noise_3d(1.5, -2.25, 3.0)
+        );
     }
 }

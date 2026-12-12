@@ -22,7 +22,9 @@ use std::sync::Arc;
 use super::expression_node::ExpressionNode;
 use super::image::Image2D;
 use super::runtime::{Graph, GraphNodeId, GraphPort, ImageFilter, NodeKind, VectorComponent};
+use crate::generators::graph::runtime::WarpAxis;
 use crate::generators::simple::{Curve, NoiseConfig};
+use crate::generators::spot_noise::SpotNoise;
 
 /// One past the last node type: upstream's `NODE_TYPE_COUNT`.
 pub const NODE_TYPE_COUNT: u32 = 59;
@@ -610,8 +612,9 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
             ParamDefault::Instance,
         )],
     ),
-    pending_type(
+    node_type_spec(
         "FastNoiseGradient2D",
+        Category::Generate,
         &[
             input_auto("x", AutoConnect::X),
             input_auto("y", AutoConnect::Z),
@@ -623,8 +626,9 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
             ParamDefault::Instance,
         )],
     ),
-    pending_type(
+    node_type_spec(
         "FastNoiseGradient3D",
+        Category::Generate,
         &[
             input_auto("x", AutoConnect::X),
             input_auto("y", AutoConnect::Y),
@@ -715,8 +719,9 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
         &[],
     ),
     node_type_spec("Relay", Category::Relay, &[input("in")], &["out"], &[]),
-    pending_type(
+    node_type_spec(
         "Spots2D",
+        Category::Generate,
         &[
             input_auto("x", AutoConnect::X),
             input_auto("y", AutoConnect::Z),
@@ -729,8 +734,9 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
             param("jitter", ParamType::Float, ParamDefault::Float(0.9)),
         ],
     ),
-    pending_type(
+    node_type_spec(
         "Spots3D",
+        Category::Generate,
         &[
             input_auto("x", AutoConnect::X),
             input_auto("y", AutoConnect::Y),
@@ -744,8 +750,9 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
             param("jitter", ParamType::Float, ParamDefault::Float(0.9)),
         ],
     ),
-    pending_type(
+    node_type_spec(
         "FastNoise2_2D",
+        Category::Generate,
         &[
             input_auto("x", AutoConnect::X),
             input_auto("y", AutoConnect::Z),
@@ -753,8 +760,9 @@ static NODE_TYPES: [NodeTypeSpec; NODE_TYPE_COUNT as usize] = [
         &["out"],
         &[resource("noise", "FastNoise2", ParamDefault::Instance)],
     ),
-    pending_type(
+    node_type_spec(
         "FastNoise2_3D",
+        Category::Generate,
         &[
             input_auto("x", AutoConnect::X),
             input_auto("y", AutoConnect::Y),
@@ -791,6 +799,8 @@ pub enum ParamValue {
     Text(String),
     Curve(Arc<Curve>),
     Noise(Arc<NoiseConfig>),
+    /// The domain warp of a gradient node, upstream's `ZN_FastNoiseLiteGradient`.
+    Warp(Arc<crate::generators::noise::WarpConfig>),
     Image(Arc<Image2D>),
     /// A function node's function, by the handle the host resolves through
     /// [`FunctionResolver`].
@@ -806,6 +816,7 @@ impl PartialEq for ParamValue {
             (ParamValue::Text(a), ParamValue::Text(b)) => a == b,
             (ParamValue::Curve(a), ParamValue::Curve(b)) => Arc::ptr_eq(a, b),
             (ParamValue::Noise(a), ParamValue::Noise(b)) => Arc::ptr_eq(a, b) || a == b,
+            (ParamValue::Warp(a), ParamValue::Warp(b)) => Arc::ptr_eq(a, b) || a == b,
             (ParamValue::Image(a), ParamValue::Image(b)) => Arc::ptr_eq(a, b),
             (ParamValue::Function(a), ParamValue::Function(b)) => a == b,
             _ => false,
@@ -2013,6 +2024,7 @@ impl GraphFunction {
 
     /// The graph a function has in the port's first graph model.
     pub fn from_legacy_graph(graph: &Graph) -> Result<Self, String> {
+        // A node keeps what its inputs read there when nothing feeds them.
         let mut function = Self::new();
         for (index, node) in graph.nodes().iter().enumerate() {
             let draft = legacy_draft(&node.kind)?;
@@ -2023,12 +2035,9 @@ impl GraphFunction {
             let mut function_node = new_function_node(id, draft.type_id, [0.0; 2]);
             function_node.params = draft.params;
             function_node.input_names = draft.input_names;
-            function_node.default_inputs = vec![0.0; draft.inputs.len()];
-            if draft.type_id == NODE_SDF_SPHERE {
-                if let Some(radius) = function_node.default_inputs.get_mut(3) {
-                    *radius = 1.0;
-                }
-            }
+            function_node.default_inputs = (0..draft.inputs.len())
+                .map(|index| legacy_default_input(&node.kind, index))
+                .collect();
             function_node.autoconnect = false;
             function_node.legacy_output = draft.source_output;
             function
@@ -2066,6 +2075,17 @@ impl GraphFunction {
     }
 }
 
+/// What the first graph model reads from an input nothing feeds, where that
+/// is not zero: the radius of a sphere, 1, and of a spots node, 5.
+fn legacy_default_input(kind: &NodeKind, index: usize) -> f32 {
+    match kind {
+        NodeKind::SdfSphere { .. } if index == 3 => 1.0,
+        NodeKind::Spot2D { .. } if index == 2 => 5.0,
+        NodeKind::Spot3D { .. } if index == 3 => 5.0,
+        _ => 0.0,
+    }
+}
+
 fn category_name(category: Category) -> &'static str {
     match category {
         Category::Input => "input",
@@ -2093,6 +2113,9 @@ fn coerce_param(value: ParamValue, ty: ParamType) -> Option<ParamValue> {
         }
         (ParamValue::Noise(value), ParamType::Resource { class }) if class.contains("Noise") => {
             Some(ParamValue::Noise(value))
+        }
+        (ParamValue::Warp(value), ParamType::Resource { class }) if class.contains("Gradient") => {
+            Some(ParamValue::Warp(value))
         }
         (ParamValue::Image(value), ParamType::Resource { class: "Image" }) => {
             Some(ParamValue::Image(value))
@@ -2173,6 +2196,15 @@ fn int_param(value: i64) -> ParamValue {
     ParamValue::Int(value)
 }
 
+/// A spots node's parameters as the function holds them.
+fn spot_params(spot: SpotNoise) -> Vec<ParamValue> {
+    vec![
+        int_param(i64::from(spot.seed())),
+        float_param(spot.cell_size()),
+        float_param(spot.jitter()),
+    ]
+}
+
 /// One node of the first graph model as this model holds it.
 fn legacy_draft(kind: &NodeKind) -> Result<LegacyDraft, String> {
     let single = |type_id: u32, inputs: Vec<Option<GraphPort>>| LegacyDraft {
@@ -2250,6 +2282,45 @@ fn legacy_draft(kind: &NodeKind) -> Result<LegacyDraft, String> {
         NodeKind::Noise3D { x, y, z, noise } => LegacyDraft {
             params: vec![ParamValue::Noise(Arc::new(noise.clone()))],
             ..single(NODE_NOISE_3D, vec![*x, *y, *z])
+        },
+        // Upstream's gradient node has one output per axis: every node of the
+        // port's becomes a function node on that output.
+        NodeKind::NoiseGradient2D { x, y, axis, warp } => LegacyDraft {
+            params: vec![ParamValue::Warp(Arc::new((**warp).clone()))],
+            source_output: match axis {
+                WarpAxis::Y => 1,
+                _ => 0,
+            },
+            ..single(NODE_FAST_NOISE_GRADIENT_2D, vec![*x, *y])
+        },
+        NodeKind::NoiseGradient3D {
+            x,
+            y,
+            z,
+            axis,
+            warp,
+        } => LegacyDraft {
+            params: vec![ParamValue::Warp(Arc::new((**warp).clone()))],
+            source_output: match axis {
+                WarpAxis::Y => 1,
+                WarpAxis::Z => 2,
+                _ => 0,
+            },
+            ..single(NODE_FAST_NOISE_GRADIENT_3D, vec![*x, *y, *z])
+        },
+        NodeKind::Spot2D { x, y, radius, spot } => LegacyDraft {
+            params: spot_params(*spot),
+            ..single(NODE_SPOTS_2D, vec![*x, *y, *radius])
+        },
+        NodeKind::Spot3D {
+            x,
+            y,
+            z,
+            radius,
+            spot,
+        } => LegacyDraft {
+            params: spot_params(*spot),
+            ..single(NODE_SPOTS_3D, vec![*x, *y, *z, *radius])
         },
         NodeKind::SdfPlane { y, height } => single(NODE_SDF_PLANE, vec![*y, *height]),
         NodeKind::SdfBox {
@@ -2818,16 +2889,56 @@ impl<'a> Lowering<'a> {
                             }
                         },
                     },
-                    NODE_NOISE_2D | NODE_FAST_NOISE_2D => NodeKind::Noise2D {
+                    NODE_NOISE_2D | NODE_FAST_NOISE_2D | NODE_FAST_NOISE_2_2D => {
+                        NodeKind::Noise2D {
+                            x: take!(0),
+                            y: take!(1),
+                            noise: noise_of(node)?,
+                        }
+                    }
+                    NODE_NOISE_3D | NODE_FAST_NOISE_3D | NODE_FAST_NOISE_2_3D => {
+                        NodeKind::Noise3D {
+                            x: take!(0),
+                            y: take!(1),
+                            z: take!(2),
+                            noise: noise_of(node)?,
+                        }
+                    }
+                    // Where the warp moves the position, along the axis the
+                    // output is: `out_x`, `out_y` and `out_z`.
+                    NODE_FAST_NOISE_GRADIENT_2D => NodeKind::NoiseGradient2D {
                         x: take!(0),
                         y: take!(1),
-                        noise: noise_of(node)?,
+                        axis: match output {
+                            1 => WarpAxis::Y,
+                            _ => WarpAxis::X,
+                        },
+                        warp: Box::new(warp_of(node)?),
                     },
-                    NODE_NOISE_3D | NODE_FAST_NOISE_3D => NodeKind::Noise3D {
+                    NODE_FAST_NOISE_GRADIENT_3D => NodeKind::NoiseGradient3D {
                         x: take!(0),
                         y: take!(1),
                         z: take!(2),
-                        noise: noise_of(node)?,
+                        axis: match output {
+                            1 => WarpAxis::Y,
+                            2 => WarpAxis::Z,
+                            _ => WarpAxis::X,
+                        },
+                        warp: Box::new(warp_of(node)?),
+                    },
+                    // The radius port reads 5 where nothing feeds it.
+                    NODE_SPOTS_2D => NodeKind::Spot2D {
+                        x: take!(0),
+                        y: take!(1),
+                        radius: take_default!(2, 5.0),
+                        spot: spot_of(node)?,
+                    },
+                    NODE_SPOTS_3D => NodeKind::Spot3D {
+                        x: take!(0),
+                        y: take!(1),
+                        z: take!(2),
+                        radius: take_default!(3, 5.0),
+                        spot: spot_of(node)?,
                     },
                     NODE_IMAGE_2D => {
                         let image = match node.params.first() {
@@ -3009,7 +3120,14 @@ impl<'a> Lowering<'a> {
         }
         if eager {
             for node in function.nodes() {
-                if node_output_count(node) == 0 {
+                let outputs = node_output_count(node) as u32;
+                // A node nothing reads yet is lowered, once. A node with
+                // several outputs that something reads is left as it is: one
+                // of its outputs is in the graph already, and its first one
+                // would come in a second time, reading nothing.
+                if outputs == 0
+                    || (0..outputs).any(|output| frame.resolved.contains_key(&(node.id, output)))
+                {
                     continue;
                 }
                 let _ = self.resolve(&mut frame, node.id, 0);
@@ -3040,11 +3158,35 @@ fn param_int(node: &FunctionNode, index: usize, default: i64) -> i64 {
     }
 }
 
+/// The domain warp of a gradient node, with upstream's message where there is
+/// none.
+fn warp_of(node: &FunctionNode) -> Result<crate::generators::noise::WarpConfig, FunctionError> {
+    match node.params.first() {
+        Some(ParamValue::Warp(warp)) => Ok((**warp).clone()),
+        _ => Err(FunctionError::new(
+            Some(node.id),
+            "ZN_FastNoiseLiteGradient instance is null",
+        )),
+    }
+}
+
 fn noise_of(node: &FunctionNode) -> Result<NoiseConfig, FunctionError> {
     match node.params.first() {
         Some(ParamValue::Noise(noise)) => Ok((**noise).clone()),
         _ => Err(FunctionError::new(Some(node.id), "Noise instance is null")),
     }
+}
+
+/// The parameters of a spots node, with upstream's checks. A parameter set
+/// to nothing reads zero, as upstream reads a null variant, and a seed that
+/// does not fit is cut to 32 bits, as upstream's `int32_t` takes it.
+fn spot_of(node: &FunctionNode) -> Result<SpotNoise, FunctionError> {
+    SpotNoise::new(
+        param_int(node, 0, 42) as i32,
+        param_float(node, 1, 32.0),
+        param_float(node, 2, 0.9),
+    )
+    .map_err(|message| FunctionError::new(Some(node.id), message))
 }
 
 #[cfg(test)]
@@ -3165,18 +3307,7 @@ mod tests {
             .filter(|spec| !spec.implemented)
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(
-            pending,
-            [
-                "SdfSphereHeightmap",
-                "FastNoiseGradient2D",
-                "FastNoiseGradient3D",
-                "Spots2D",
-                "Spots3D",
-                "FastNoise2_2D",
-                "FastNoise2_3D",
-            ]
-        );
+        assert_eq!(pending, ["SdfSphereHeightmap"]);
     }
 
     #[test]
@@ -3663,20 +3794,336 @@ mod tests {
         let two = constant(&mut function, 2.0);
         let _dead = constant(&mut function, 7.0);
         let output = output_from(&mut function, two, 0);
-        // A node that cannot be lowered and feeds nothing is no error.
-        let spots = function.create_node(NODE_SPOTS_2D, [0.0; 2], 0).unwrap();
+        // A node that cannot be lowered and feeds nothing is no error: here
+        // a curve node without a curve.
+        let curve = function.create_node(NODE_CURVE, [0.0; 2], 0).unwrap();
         assert_eq!(lower(&function, &NoFunctions).unwrap().nodes().len(), 2);
-        // The whole graph has the dead node too, and leaves out what cannot be.
+        // The whole graph lowers the dead constant and leaves out what it
+        // cannot lower.
         let everything = lower_everything(&function, &NoFunctions).unwrap();
         assert_eq!(everything.nodes().len(), 3);
-        assert!(everything.nodes().iter().all(|node| node.id != spots));
+        assert!(everything.nodes().iter().all(|node| node.id != curve));
         // Wired to the output, it is reported, with its node.
         function.remove_node(output).unwrap();
-        output_from(&mut function, spots, 0);
+        output_from(&mut function, curve, 0);
         assert_eq!(
             lower(&function, &NoFunctions).unwrap_err(),
-            FunctionError::new(Some(spots), "Spots2D nodes are not available in this port")
+            FunctionError::new(Some(curve), "Curve instance is null")
         );
+    }
+
+    #[test]
+    fn fastnoise2_nodes_lower_to_the_noise_of_their_resource() {
+        use crate::generators::fast_noise2::{Remap, Terrace};
+        // The newer pair takes the `FastNoise2` resource; `FastNoise2D` and
+        // `FastNoise3D` are upstream's older nodes, which take the port's noise.
+        use fastnoise_lite::{CellularReturnType, FractalType, NoiseType};
+        let mut function = GraphFunction::new();
+        let two = function
+            .create_node(NODE_FAST_NOISE_2_2D, [0.0; 2], 0)
+            .unwrap();
+        output_only(&mut function, two);
+        // Without a resource, upstream's message, with the node.
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(Some(two), "Noise instance is null")
+        );
+        let config = NoiseConfig {
+            seed: Some(5),
+            frequency: Some(0.02),
+            noise_type: Some(NoiseType::Cellular),
+            cellular_return_type: Some(CellularReturnType::Distance2Mul),
+            fractal_type: Some(FractalType::Ridged),
+            fractal_octaves: Some(2),
+            terrace: Some(Terrace {
+                multiplier: 8.0,
+                smoothness: 0.4,
+            }),
+            remap: Some(Remap {
+                in_min: -1.0,
+                in_max: 1.0,
+                out_min: 0.0,
+                out_max: 40.0,
+            }),
+            ..NoiseConfig::default()
+        };
+        function
+            .set_node_param(
+                two,
+                0,
+                ParamValue::Noise(Arc::new(config.clone())),
+                &NoFunctions,
+            )
+            .unwrap();
+        let sampler = config.sampler();
+        let points = [(0.0, 0.0), (16.0, 16.0), (100.0, 3.0), (-70.0, 12.0)];
+        for (x, z) in points {
+            assert_eq!(
+                lowered_sample(&function, &NoFunctions, x, 0.0, z),
+                sampler.get_noise_2d(x, z),
+                "at {x}, {z}"
+            );
+        }
+        // A legacy round trip keeps the resource's noise.
+        let legacy =
+            GraphFunction::from_legacy_graph(&lower(&function, &NoFunctions).unwrap()).unwrap();
+        assert_eq!(
+            lowered_sample(&legacy, &NoFunctions, 3.0, 0.0, 4.0),
+            sampler.get_noise_2d(3.0, 4.0)
+        );
+        // 3D takes the three coordinates.
+        let three = function
+            .create_node(NODE_FAST_NOISE_2_3D, [0.0; 2], 0)
+            .unwrap();
+        output_only(&mut function, three);
+        function
+            .set_node_param(
+                three,
+                0,
+                ParamValue::Noise(Arc::new(config.clone())),
+                &NoFunctions,
+            )
+            .unwrap();
+        for (x, y, z) in [(3.0, 4.0, 5.0), (-20.0, 33.0, 1.0)] {
+            assert_eq!(
+                lowered_sample(&function, &NoFunctions, x, y, z),
+                sampler.get_noise_3d(x, y, z)
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_nodes_give_where_the_warp_moves_the_position() {
+        use crate::generators::noise::WarpConfig;
+        let mut function = GraphFunction::new();
+        let two = function
+            .create_node(NODE_FAST_NOISE_GRADIENT_2D, [0.0; 2], 0)
+            .unwrap();
+        output_only(&mut function, two);
+        // Without a warp, upstream's message, with the node.
+        assert_eq!(
+            lower(&function, &NoFunctions).unwrap_err(),
+            FunctionError::new(Some(two), "ZN_FastNoiseLiteGradient instance is null")
+        );
+        let warp = WarpConfig {
+            noise_type: Some(fastnoise_lite::DomainWarpType::OpenSimplex2),
+            seed: Some(7),
+            frequency: Some(0.05),
+            amplitude: Some(30.0),
+            fractal_type: Some(fastnoise_lite::FractalType::DomainWarpProgressive),
+            fractal_octaves: Some(3),
+            ..WarpConfig::default()
+        };
+        function
+            .set_node_param(
+                two,
+                0,
+                ParamValue::Warp(Arc::new(warp.clone())),
+                &NoFunctions,
+            )
+            .unwrap();
+        let built = warp.build();
+        // Left alone the node takes x and z.
+        assert_eq!(
+            node_input_autoconnect(function.node(two).unwrap(), 1),
+            AutoConnect::Z
+        );
+        for (output, of_axis) in [(0u32, 0usize), (1, 1)] {
+            function
+                .remove_node(
+                    function
+                        .nodes()
+                        .iter()
+                        .find(|node| node.type_id == NODE_OUTPUT_SDF)
+                        .unwrap()
+                        .id,
+                )
+                .unwrap();
+            output_from(&mut function, two, output);
+            for (x, z) in [(0.0, 0.0), (16.0, 16.0), (100.0, 3.0), (-70.0, 12.0)] {
+                let (wx, wy) = built.domain_warp_2d(x, z);
+                let expected = [wx, wy][of_axis];
+                assert_eq!(
+                    lowered_sample(&function, &NoFunctions, x, 0.0, z),
+                    expected,
+                    "out {} at {x}, {z}",
+                    ['x', 'y'][of_axis]
+                );
+                // What the warp moves a position by is never more than its
+                // amplitude, so each output lies within it of its input.
+                assert!((expected - [x, z][of_axis]).abs() <= 30.0);
+            }
+            // A legacy round trip keeps the warp and the output.
+            let legacy =
+                GraphFunction::from_legacy_graph(&lower(&function, &NoFunctions).unwrap()).unwrap();
+            assert_eq!(
+                legacy
+                    .nodes()
+                    .iter()
+                    .filter(|node| node.type_id == NODE_FAST_NOISE_GRADIENT_2D)
+                    .count(),
+                1,
+                "the node comes back as one gradient node: {:?}",
+                legacy.nodes()
+            );
+            let (wx, wy) = built.domain_warp_2d(5.0, -3.0);
+            assert_eq!(
+                lowered_sample(&legacy, &NoFunctions, 5.0, 0.0, -3.0),
+                [wx, wy][of_axis]
+            );
+        }
+        // 3D gives the three axes.
+        let three = function
+            .create_node(NODE_FAST_NOISE_GRADIENT_3D, [0.0; 2], 0)
+            .unwrap();
+        function
+            .set_node_param(
+                three,
+                0,
+                ParamValue::Warp(Arc::new(warp.clone())),
+                &NoFunctions,
+            )
+            .unwrap();
+        for output in 0..3u32 {
+            function
+                .remove_node(
+                    function
+                        .nodes()
+                        .iter()
+                        .find(|node| node.type_id == NODE_OUTPUT_SDF)
+                        .unwrap()
+                        .id,
+                )
+                .unwrap();
+            output_from(&mut function, three, output);
+            let (wx, wy, wz) = built.domain_warp_3d(3.0, 4.0, 5.0);
+            assert_eq!(
+                lowered_sample(&function, &NoFunctions, 3.0, 4.0, 5.0),
+                [wx, wy, wz][output as usize]
+            );
+        }
+    }
+
+    #[test]
+    fn spots_lower_with_their_parameters_and_upstreams_checks() {
+        use crate::generators::spot_noise::{spot_center_2d, SpotGridConfig};
+        let mut function = GraphFunction::new();
+        let two = function.create_node(NODE_SPOTS_2D, [0.0; 2], 0).unwrap();
+        output_only(&mut function, two);
+        // Left alone, a spots node has upstream's defaults, takes x and z,
+        // and its radius port reads 5 where nothing feeds it.
+        let defaults = SpotNoise::new(42, 32.0, 0.9).unwrap();
+        let (cx, cz) = spot_center_2d(
+            SpotGridConfig {
+                cell_size: 32.0,
+                jitter: 0.9,
+                spot_radius: 0.0,
+                seed: 42,
+            },
+            2,
+            -3,
+        );
+        let points = [
+            (0.0, 0.0),
+            (16.0, 16.0),
+            (100.0, 3.0),
+            (-70.0, 12.0),
+            (cx, cz),
+        ];
+        for (x, z) in points {
+            assert_eq!(
+                lowered_sample(&function, &NoFunctions, x, 0.0, z),
+                defaults.noise_2d(x, z, 5.0),
+                "at {x}, {z}"
+            );
+        }
+        assert_eq!(lowered_sample(&function, &NoFunctions, cx, 0.0, cz), 1.0);
+        // The radius is an input: what feeds it is the radius.
+        let nine = constant(&mut function, 9.0);
+        function.add_connection(nine, 0, two, 2).unwrap();
+        for (x, z) in points {
+            assert_eq!(
+                lowered_sample(&function, &NoFunctions, x, 0.0, z),
+                defaults.noise_2d(x, z, 9.0),
+                "at {x}, {z}"
+            );
+        }
+        // The parameters are read where they are: seed, cell size, jitter.
+        function
+            .set_node_param(two, 0, ParamValue::Int(7), &NoFunctions)
+            .unwrap();
+        function
+            .set_node_param(two, 1, ParamValue::Float(16.0), &NoFunctions)
+            .unwrap();
+        function
+            .set_node_param(two, 2, ParamValue::Float(0.0), &NoFunctions)
+            .unwrap();
+        let small = SpotNoise::new(7, 16.0, 0.0).unwrap();
+        for (x, z) in points {
+            assert_eq!(
+                lowered_sample(&function, &NoFunctions, x, 0.0, z),
+                small.noise_2d(x, z, 9.0),
+                "at {x}, {z}"
+            );
+        }
+        // 3D takes the three coordinates.
+        let three = function.create_node(NODE_SPOTS_3D, [0.0; 2], 0).unwrap();
+        output_only(&mut function, three);
+        function
+            .set_node_param(three, 1, ParamValue::Float(10.0), &NoFunctions)
+            .unwrap();
+        let ten = SpotNoise::new(42, 10.0, 0.9).unwrap();
+        for (x, y, z) in [(3.0, 4.0, 5.0), (-20.0, 33.0, 1.0), (0.25, 0.5, 0.75)] {
+            assert_eq!(
+                lowered_sample(&function, &NoFunctions, x, y, z),
+                ten.noise_3d(x, y, z, 5.0)
+            );
+        }
+        // Upstream's checks, each reported with the node that failed. The
+        // jitter comes first, as upstream checks it.
+        for (jitter, cell_size, message) in [
+            (
+                ParamValue::Float(-0.5),
+                ParamValue::Float(10.0),
+                "Jitter cannot be negative",
+            ),
+            (
+                ParamValue::Float(1.5),
+                ParamValue::Float(-1.0),
+                "Jitter must be between 0 and 1",
+            ),
+            (
+                ParamValue::Float(0.9),
+                ParamValue::Float(-1.0),
+                "Cell size cannot be negative",
+            ),
+            (
+                ParamValue::Float(0.9),
+                ParamValue::Float(0.0),
+                "Cell size is too small",
+            ),
+            (
+                ParamValue::Float(0.9),
+                ParamValue::Nil,
+                "Cell size is too small",
+            ),
+            (
+                ParamValue::Nil,
+                ParamValue::Float(0.005),
+                "Cell size is too small",
+            ),
+        ] {
+            function
+                .set_node_param(three, 1, cell_size, &NoFunctions)
+                .unwrap();
+            function
+                .set_node_param(three, 2, jitter, &NoFunctions)
+                .unwrap();
+            assert_eq!(
+                lower(&function, &NoFunctions).unwrap_err(),
+                FunctionError::new(Some(three), message)
+            );
+        }
     }
 
     #[test]

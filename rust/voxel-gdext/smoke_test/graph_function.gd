@@ -40,6 +40,7 @@ func _ready() -> void:
 	nodes_and_wires()
 	parameters()
 	resources()
+	noise_nodes()
 	function_nodes()
 	graph_data_round_trips()
 	await terrain_generates_from_the_graph()
@@ -129,13 +130,11 @@ func nodes_and_wires() -> void:
 	# A handler of either signal may read the function and the generator
 	# while the rename is announced.
 	var renamed: Array = []
-	function.node_name_changed.connect(
-		func(node_id: int) -> void: renamed.append(String(function.get_node_name(node_id)))
-	)
+	var function_renamed := func(node_id: int) -> void: renamed.append(String(function.get_node_name(node_id)))
+	function.node_name_changed.connect(function_renamed)
 	var generator_renamed: Array = []
-	generator.node_name_changed.connect(
-		func(node_id: int) -> void: generator_renamed.append([generator.get_node_count(), String(function.get_node_name(node_id))])
-	)
+	var generator_renamed_handler := func(node_id: int) -> void: generator_renamed.append([generator.get_node_count(), String(function.get_node_name(node_id))])
+	generator.node_name_changed.connect(generator_renamed_handler)
 	function.set_node_name(sphere, "ball")
 	_ok(
 		function.get_node_name(sphere) == "ball"
@@ -197,7 +196,8 @@ func nodes_and_wires() -> void:
 
 	# What the graph makes.
 	var compiled: Array = []
-	function.compiled.connect(func() -> void: compiled.append(function.get_node_ids().size()))
+	var compiled_handler := func() -> void: compiled.append(function.get_node_ids().size())
+	function.compiled.connect(compiled_handler)
 	function.add_connection(sphere, 0, output, 0)
 	var report: Dictionary = generator.compile()
 	_ok(report.get("success") == true and int(report.get("node_id")) == -1, "the graph compiles")
@@ -217,6 +217,22 @@ func nodes_and_wires() -> void:
 	_ok(_near(generator.compile_and_sample(3.0, 0.0, 0.0), 1.0), "and is set by the input's name")
 	function.set_node_default_inputs_autoconnect(sphere, false)
 	_ok(_near(generator.compile_and_sample(3.0, 0.0, 0.0), -2.0), "with auto-connect off, x is zero")
+	# A handler that captures nothing comes off and leaves nothing behind: the
+	# port lets go of the function the moment a script drops it, compiled or not.
+	# A lambda that captures the function it listens to would keep it alive for
+	# good, as it would a class Godot defines, so the three above come off too.
+	var plain_generator := VoxelGeneratorGraph.new()
+	var plain_function: VoxelGraphFunction = plain_generator.get_main_function()
+	var plain_handler := func() -> void: pass
+	plain_function.compiled.connect(plain_handler)
+	plain_function.compile_and_sample(1.0, 2.0, 3.0)
+	var plain_ref: WeakRef = weakref(plain_function)
+	plain_function = null
+	plain_generator = null
+	_ok(plain_ref.get_ref() == null, "a function is released the moment a script drops it")
+	function.node_name_changed.disconnect(function_renamed)
+	generator.node_name_changed.disconnect(generator_renamed_handler)
+	function.compiled.disconnect(compiled_handler)
 
 
 ## Parameters: expressions with named inputs, numbers, and what is refused.
@@ -453,18 +469,19 @@ func function_nodes() -> void:
 	quad.set_node_param(call_inner, 0, inner)
 	_ok(generator.compile().get("success") == true, "and is gone once the parameter is back")
 
-	# A node type the port lists but does not compute.
-	var spots: int = function.create_node(function.NODE_SPOTS_2D, Vector2.ZERO, 0)
+	# A node that cannot be lowered: a gradient node without its resource.
+	var loose: int = function.create_node(function.NODE_FAST_NOISE_GRADIENT_2D, Vector2.ZERO, 0)
+	function.set_node_param_null(loose, 0)
 	function.remove_connection(call, 0, output, 0)
-	function.add_connection(spots, 0, output, 0)
+	function.add_connection(loose, 0, output, 0)
 	_ok(
-		generator.compile().get("success") == false and int(generator.compile().get("node_id")) == spots,
-		"a node type the port does not compute fails the graph, naming its node"
+		generator.compile().get("success") == false and int(generator.compile().get("node_id")) == loose,
+		"a node that cannot be lowered fails the graph, naming its node"
 	)
-	function.remove_connection(spots, 0, output, 0)
+	function.remove_connection(loose, 0, output, 0)
 	function.add_connection(call, 0, output, 0)
 	_ok(generator.compile().get("success") == true, "taking it out compiles again")
-	_ok(function.get_node_ids().has(spots), "though the node is still there, feeding nothing")
+	_ok(function.get_node_ids().has(loose), "though the node is still there, feeding nothing")
 
 	# A paste copies nodes and wires, under given ids or free ones.
 	var target := VoxelGraphFunction.new()
@@ -615,16 +632,254 @@ func terrain_generates_from_the_graph() -> void:
 	# A graph that does not lower makes nothing, and says which node.
 	var broken := VoxelGeneratorGraph.new()
 	var broken_function: VoxelGraphFunction = broken.get_main_function()
-	var spots: int = broken_function.create_node(broken_function.NODE_SPOTS_2D, Vector2.ZERO, 0)
+	var loose: int = broken_function.create_node(broken_function.NODE_FAST_NOISE_GRADIENT_2D, Vector2.ZERO, 0)
+	broken_function.set_node_param_null(loose, 0)
 	var broken_output: int = broken_function.create_node(broken_function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
-	broken_function.add_connection(spots, 0, broken_output, 0)
+	broken_function.add_connection(loose, 0, broken_output, 0)
 	var broken_terrain: Node3D = ClassDB.instantiate("VoxelTerrain")
 	broken_terrain.set_generator(broken)
 	add_child(broken_terrain)
-	_ok(broken.compile().get("node_id") == spots, "a graph with a node the port does not compile names it")
+	_ok(broken.compile().get("node_id") == loose, "a graph with a node that does not lower names it")
 	terrain.queue_free()
 	broken_terrain.queue_free()
 	await get_tree().process_frame
+
+
+## Wire output `out` of `node` to the only SDF output, in place of what fed it.
+## `previous` is what fed it, as `[node, output]`; the new one is returned.
+func _feed(function: VoxelGraphFunction, output: int, previous: Array, node: int, out: int) -> Array:
+	if previous[0] != output:
+		function.remove_connection(previous[0], previous[1], output, 0)
+	function.add_connection(node, out, output, 0)
+	return [node, out]
+
+
+## Every node type that takes a noise gives what that noise gives: the port's
+## own noise with a gradient warping it, Godot's `FastNoiseLite`, the
+## `FastNoise2` resource with its terrace and its remap, a gradient on its own,
+## and the spots. And a noise node's range over a box is what the noise gives
+## there.
+func noise_nodes() -> void:
+	var generator := VoxelGeneratorGraph.new()
+	var function: VoxelGraphFunction = generator.get_main_function()
+	var output: int = function.create_node(function.NODE_OUTPUT_SDF, Vector2.ZERO, 0)
+	var points := [
+		Vector3(1.5, 2.5, 3.5), Vector3(-70.0, 12.0, 0.5), Vector3(100.0, 3.0, -40.0),
+		Vector3(0.25, 0.5, 0.75), Vector3(-512.5, 300.0, 7.0),
+	]
+
+	var zn := ZN_FastNoiseLite.new()
+	zn.seed = 7
+	zn.frequency = 0.05
+	zn.noise_type = ZN_FastNoiseLite.TYPE_CELLULAR
+	zn.fractal_type = ZN_FastNoiseLite.FRACTAL_RIDGED
+	var warp := ZN_FastNoiseLiteGradient.new()
+	warp.amplitude = 30.0
+	zn.warp_noise = warp
+	var node: int = function.create_node(function.NODE_FAST_NOISE_3D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, zn)
+	var fed: Array = _feed(function, output, [output, 0], node, 0)
+	var worst := 0.0
+	for point in points:
+		worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - zn.get_noise_3dv(point)))
+	_ok(worst <= 1e-6, "a noise node gives its resource's noise, warped by a gradient (%s)" % String.num_scientific(worst))
+
+	var fast := FastNoiseLite.new()
+	fast.seed = 11
+	fast.frequency = 0.02
+	fast.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	fast.fractal_octaves = 5
+	fast.fractal_type = FastNoiseLite.FRACTAL_PING_PONG
+	node = function.create_node(function.NODE_NOISE_2D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, fast)
+	fed = _feed(function, output, fed, node, 0)
+	worst = 0.0
+	for point in points:
+		worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - fast.get_noise_2d(point.x, point.z)))
+	_ok(worst <= 1e-6, "and Godot's FastNoiseLite, sampled in 2D (%s)" % String.num_scientific(worst))
+
+	var fn2 := FastNoise2.new()
+	fn2.seed = 3
+	fn2.noise_type = FastNoise2.TYPE_CELLULAR
+	fn2.cellular_return_type = FastNoise2.CELLULAR_RETURN_INDEX_0_MUL_1
+	fn2.set_remap_enabled(true)
+	fn2.set_remap_output_min(0.0)
+	fn2.set_remap_output_max(40.0)
+	fn2.set_terrace_enabled(true)
+	fn2.set_terrace_multiplier(8.0)
+	fn2.set_terrace_smoothness(0.3)
+	node = function.create_node(function.NODE_FAST_NOISE_2_2D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, fn2)
+	fed = _feed(function, output, fed, node, 0)
+	worst = 0.0
+	for point in points:
+		worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - fn2.sample_2d(point.x, point.z)))
+	_ok(worst <= 1e-5, "a FastNoise2 node gives its resource's 2D noise, terrace and remap included (%s)" % String.num_scientific(worst))
+	node = function.create_node(function.NODE_FAST_NOISE_2_3D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, fn2)
+	fed = _feed(function, output, fed, node, 0)
+	worst = 0.0
+	for point in points:
+		worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - fn2.sample_3d(point.x, point.y, point.z)))
+	_ok(worst <= 1e-5, "and its 3D noise (%s)" % String.num_scientific(worst))
+
+	var gradient := ZN_FastNoiseLiteGradient.new()
+	gradient.amplitude = 12.0
+	gradient.period = 1.0 / 0.03
+	node = function.create_node(function.NODE_FAST_NOISE_GRADIENT_2D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, gradient)
+	for axis in 2:
+		fed = _feed(function, output, fed, node, axis)
+		worst = 0.0
+		for point in points:
+			var moved: Vector2 = gradient.warp_2d(Vector2(point.x, point.z))
+			worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - moved[axis]))
+		_ok(worst <= 1e-5, "a 2D gradient node gives where its resource moves the position, out_%s (%s)" % [["x", "y"][axis], String.num_scientific(worst)])
+	node = function.create_node(function.NODE_FAST_NOISE_GRADIENT_3D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, gradient)
+	for axis in 3:
+		fed = _feed(function, output, fed, node, axis)
+		worst = 0.0
+		for point in points:
+			var moved3: Vector3 = gradient.warp_3d(point)
+			worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - moved3[axis]))
+		_ok(worst <= 1e-5, "a 3D gradient node gives it too, out_%s (%s)" % [["x", "y", "z"][axis], String.num_scientific(worst)])
+
+	# A spots node starts with upstream's node defaults, which are not the
+	# resource's: a seed of 42, and a radius port that reads 5.
+	var spots := ZN_SpotNoise.new()
+	spots.seed = 42
+	spots.spot_radius = 5.0
+	node = function.create_node(function.NODE_SPOTS_2D, Vector2.ZERO, 0)
+	fed = _feed(function, output, fed, node, 0)
+	var some_spot := 0
+	var agree := true
+	for index in 4000:
+		var at := Vector2(index * 3.7 - 7000.0, (index % 97) * 11.3 - 500.0)
+		var value: float = generator.compile_and_sample(at.x, 0.0, at.y)
+		agree = agree and is_equal_approx(value, spots.get_noise_2dv(at))
+		some_spot += int(value)
+	_ok(agree and some_spot > 0, "a spots node gives its resource's spots (%d of 4000 inside one)" % some_spot)
+
+	# The port's noise is Godot's noise, setting for setting: every kind and
+	# every fractal (Godot's resource starts with two more octaves and another
+	# cellular distance, so all of it is set).
+	var zn2 := ZN_FastNoiseLite.new()
+	var fast2 := FastNoiseLite.new()
+	for resource in [zn2, fast2]:
+		resource.seed = 21
+		resource.frequency = 0.04
+		resource.fractal_octaves = 4
+		resource.cellular_distance_function = 0
+		resource.cellular_return_type = 3
+	worst = 0.0
+	for kind in 6:
+		for fractal in 4:
+			zn2.noise_type = kind
+			fast2.noise_type = kind
+			zn2.fractal_type = fractal
+			fast2.fractal_type = fractal
+			for index in 400:
+				var at := Vector2(index * 13.7 - 2700.0, index * 3.1 - 600.0)
+				worst = maxf(worst, absf(zn2.get_noise_2dv(at) - fast2.get_noise_2dv(at)))
+				var at3 := Vector3(at.x, index * 0.75, at.y)
+				worst = maxf(worst, absf(zn2.get_noise_3dv(at3) - fast2.get_noise_3dv(at3)))
+	_ok(worst <= 1e-6, "ZN_FastNoiseLite is Godot's FastNoiseLite, every kind and fractal (%s)" % String.num_scientific(worst))
+
+	# A gradient is Godot's domain warp: where it moves a position is where
+	# Godot's noise samples once its own warp is on. Godot's resource seeds its
+	# warp with the noise's own seed, so the gradient takes that one too; and a
+	# period of 20 is a frequency both hold in the same bits. A gradient starts
+	# from the library's lacunarity and gain (2 and 0.5), where Godot's warp
+	# starts from a lacunarity of 6, so both are set on Godot's noise.
+	# Godot wraps the C++ the port's engine is, so the two move a position to
+	# the same bits, in 2D and in 3D. A Godot built for another target may
+	# differ in the last bit, so a small tolerance stays.
+	worst = 0.0
+	var worst_where := "nowhere"
+	var plain := FastNoiseLite.new()
+	plain.seed = 8
+	plain.frequency = 0.02
+	plain.noise_type = FastNoiseLite.TYPE_PERLIN
+	for warp_type in 3:
+		for warp_fractal in 3:
+			for octaves in [1, 3, 6]:
+				var gradient2 := ZN_FastNoiseLiteGradient.new()
+				gradient2.noise_type = warp_type
+				gradient2.seed = 8
+				gradient2.period = 20.0
+				gradient2.amplitude = 25.0
+				gradient2.fractal_type = warp_fractal
+				gradient2.fractal_octaves = octaves
+				var warped := FastNoiseLite.new()
+				warped.seed = 8
+				warped.frequency = 0.02
+				warped.noise_type = FastNoiseLite.TYPE_PERLIN
+				warped.domain_warp_enabled = true
+				warped.domain_warp_type = warp_type
+				warped.domain_warp_frequency = 0.05
+				warped.domain_warp_amplitude = 25.0
+				warped.domain_warp_fractal_type = warp_fractal
+				warped.domain_warp_fractal_octaves = octaves
+				warped.domain_warp_fractal_lacunarity = 2.0
+				warped.domain_warp_fractal_gain = 0.5
+				for index in 400:
+					var at := Vector2(index * 7.3 - 1400.0, index * 2.9 - 500.0)
+					var moved: Vector2 = gradient2.warp_2d(at)
+					var gap: float = absf(warped.get_noise_2dv(at) - plain.get_noise_2dv(moved))
+					var at3 := Vector3(at.x, index * 4.1 - 800.0, at.y)
+					var moved3: Vector3 = gradient2.warp_3d(at3)
+					var gap3: float = absf(warped.get_noise_3dv(at3) - plain.get_noise_3dv(moved3))
+					if gap > worst or gap3 > worst:
+						worst = maxf(gap, gap3)
+						worst_where = "worst at type %d, fractal %d, octaves %d, in %s" % [warp_type, warp_fractal, octaves, "2D" if gap > gap3 else "3D"]
+	_ok(worst <= 1e-5, "ZN_FastNoiseLiteGradient moves a position where Godot's domain warp does, every type and fractal, in 2D and in 3D (%s; %s)" % [String.num_scientific(worst), worst_where])
+
+	# Godot's noise with its warp on, on a node: every warp setting of the
+	# resource is read, the fractal's lacunarity and gain included, which
+	# Godot's resource does not default to the library's values.
+	var warped_node := FastNoiseLite.new()
+	warped_node.seed = 5
+	warped_node.frequency = 0.03
+	warped_node.noise_type = FastNoiseLite.TYPE_VALUE
+	warped_node.domain_warp_enabled = true
+	warped_node.domain_warp_type = FastNoiseLite.DOMAIN_WARP_BASIC_GRID
+	warped_node.domain_warp_frequency = 0.07
+	warped_node.domain_warp_amplitude = 40.0
+	warped_node.domain_warp_fractal_type = FastNoiseLite.DOMAIN_WARP_FRACTAL_INDEPENDENT
+	warped_node.domain_warp_fractal_octaves = 4
+	warped_node.domain_warp_fractal_lacunarity = 5.5
+	warped_node.domain_warp_fractal_gain = 0.45
+	node = function.create_node(function.NODE_NOISE_2D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, warped_node)
+	fed = _feed(function, output, fed, node, 0)
+	worst = 0.0
+	for point in points:
+		worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - warped_node.get_noise_2d(point.x, point.z)))
+	node = function.create_node(function.NODE_NOISE_3D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, warped_node)
+	fed = _feed(function, output, fed, node, 0)
+	for point in points:
+		worst = maxf(worst, absf(generator.compile_and_sample(point.x, point.y, point.z) - warped_node.get_noise_3d(point.x, point.y, point.z)))
+	_ok(worst <= 1e-6, "and with a fractal domain warp on it, 2D and 3D (%s)" % String.num_scientific(worst))
+
+	# A noise node's range over a box is what the noise gives there.
+	var tame := FastNoiseLite.new()
+	tame.frequency = 0.004
+	node = function.create_node(function.NODE_NOISE_2D, Vector2.ZERO, 0)
+	function.set_node_param(node, 0, tame)
+	fed = _feed(function, output, fed, node, 0)
+	var range: Vector2 = generator.debug_analyze_range(Vector3(5000, 0, -3000), Vector3(5032, 0, -2968))
+	_ok(
+		is_finite(range.x) and is_finite(range.y) and range.y - range.x < 1.9,
+		"a noise node's range over a block is narrower than the whole one (%f, %f)" % [range.x, range.y]
+	)
+	var within := true
+	for index in 200:
+		var at3 := Vector3(5000.0 + (index % 20) * 1.6, 0.0, -3000.0 + (index / 20) * 3.0)
+		var value3: float = tame.get_noise_2d(at3.x, at3.z)
+		within = within and value3 >= range.x and value3 <= range.y
+	_ok(within, "and every value in the block lies in it")
 
 
 ## The port's first model of a graph edits the same nodes.

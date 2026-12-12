@@ -310,9 +310,15 @@ pub fn clamp(i: Interval, p_min: Interval, p_max: Interval) -> Interval {
     Interval::new(p_min.min, p_max.max)
 }
 
-/// `lerp` over intervals. Matches `lerp`.
+/// `lerp` over intervals. Matches `lerp`, for a weight within `0..1`.
+///
+/// A weight above 1 extrapolates, and what it gives the two ends of `a` then
+/// comes out the other way round: taken from there, as upstream does, the two
+/// ends of the result are swapped, and the range says the values all lie on
+/// one side of the iso-surface where they straddle it. A block is filled
+/// uniformly that is not. Outside `0..1` every corner of the box is taken.
 pub fn lerp(a: Interval, b: Interval, t: Interval) -> Interval {
-    if t.is_single_value() {
+    if t.is_single_value() && (0.0..=1.0).contains(&t.min) {
         return Interval::new(
             funcs::lerp_f32(a.min, b.min, t.min),
             funcs::lerp_f32(a.max, b.max, t.min),
@@ -629,6 +635,104 @@ mod tests {
     fn division_straddling_zero_is_infinity() {
         let r = Interval::new(1.0, 2.0) / Interval::new(-1.0, 1.0);
         assert!(r.min.is_infinite() && r.max.is_infinite());
+    }
+
+    #[test]
+    fn lerp_holds_every_weight_in_and_out_of_its_range() {
+        // Within 0..1 the result lies between what the weight gives the two
+        // ends, and is that value where all three are one value.
+        assert_eq!(
+            lerp(
+                Interval::new(0.0, 10.0),
+                Interval::single(20.0),
+                Interval::single(0.25)
+            ),
+            Interval::new(5.0, 12.5)
+        );
+        assert_eq!(
+            lerp(
+                Interval::single(2.0),
+                Interval::single(6.0),
+                Interval::single(0.25)
+            ),
+            Interval::single(3.0)
+        );
+        // Outside it extrapolates: a mix of [0, 10] and 20 by 2 is `40 - a`,
+        // so [30, 40] (not that pair the other way round, as upstream's form
+        // gives it), and by -1 it is `2a - 20`.
+        assert_eq!(
+            lerp(
+                Interval::new(0.0, 10.0),
+                Interval::single(20.0),
+                Interval::single(2.0)
+            ),
+            Interval::new(30.0, 40.0)
+        );
+        assert_eq!(
+            lerp(
+                Interval::new(0.0, 10.0),
+                Interval::single(20.0),
+                Interval::single(-1.0)
+            ),
+            Interval::new(-20.0, 0.0)
+        );
+        // A weight that is a range reaching outside 0..1 takes every corner.
+        assert_eq!(
+            lerp(
+                Interval::new(0.0, 10.0),
+                Interval::single(20.0),
+                Interval::new(1.0, 2.0)
+            ),
+            // 20 at a weight of 1, `40 - a` at 2
+            Interval::new(20.0, 40.0)
+        );
+        // What it is for: a range that straddles zero still says so. The two
+        // ends swapped, it would read as all above zero.
+        let straddling = lerp(
+            Interval::new(-5.0, 15.0),
+            Interval::single(0.0),
+            Interval::single(2.0),
+        );
+        assert_eq!(straddling, Interval::new(-15.0, 5.0));
+        assert!(straddling.contains_value(0.0));
+        assert!(straddling.min <= 0.0 && straddling.max >= 0.0);
+        // Every sample of the box lies in the result, whichever weight.
+        let ends = [
+            (-4.0f32, 2.0f32),
+            (-4.0, 7.5),
+            (0.5, 2.0),
+            (0.5, 7.5),
+            (3.0, 7.5),
+            (2.0, 2.0),
+        ];
+        for &(a_min, a_max) in &ends {
+            for &(b_min, b_max) in &ends {
+                for (t_min, t_max) in [
+                    (-2.0f32, -2.0),
+                    (-3.0, 0.5),
+                    (0.25, 0.25),
+                    (0.0, 1.0),
+                    (1.5, 4.0),
+                ] {
+                    let range = lerp(
+                        Interval::new(a_min, a_max),
+                        Interval::new(b_min, b_max),
+                        Interval::new(t_min, t_max),
+                    );
+                    for a in [a_min, (a_min + a_max) * 0.5, a_max] {
+                        for b in [b_min, (b_min + b_max) * 0.5, b_max] {
+                            for t in [t_min, (t_min + t_max) * 0.5, t_max] {
+                                let value = funcs::lerp_f32(a, b, t);
+                                assert!(
+                                    range.contains_value(value),
+                                    "lerp({a}, {b}, {t}) = {value} outside {range:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

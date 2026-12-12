@@ -26,3 +26,14 @@ inherits = "release"
 
 [profile.dev]
 opt-level = 1  # slightly faster dev builds for compute code
+
+# The noise engine is the crates.io `fastnoise-lite` 1.1.1 as published, under
+# `vendor/`, with three sums of its 3D OpenSimplex2 kernel put back the way the
+# C++ has them (the C++ upstream wraps and Godot wraps: the same code). Equal
+# in exact arithmetic, they rounded another way in floats, and that kernel has
+# seams, where a last bit the other way becomes a jump. With them restored,
+# every value comes out in the bits of the C++ (`voxel-core/tests/fastnoise_parity.rs`
+# against what `cpp-baseline/dump_noise.cpp` prints). The copy is otherwise
+# byte for byte the published one, and is not formatted with the workspace.
+[patch.crates-io]
+fastnoise-lite = { path = "vendor/fastnoise-lite" }

@@ -120,6 +120,13 @@ run_godot_check() {
 		echo "smoke check '$label' left a terrain that could not shut down" >&2
 		return 1
 	fi
+	# Instances left behind at exit are only a warning Godot prints, while the
+	# scene still reports its failures and exits 0: a handler of a signal that
+	# captures what emits it, or an object the port does not let go of.
+	if grep -E -q 'ObjectDB instances leaked at exit' "$log_file"; then
+		echo "smoke check '$label' left instances behind at exit" >&2
+		return 1
+	fi
 }
 
 while [[ $# -gt 0 ]]; do

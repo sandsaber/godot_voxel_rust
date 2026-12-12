@@ -5167,7 +5167,7 @@ impl VoxelGeneratorGraphGD {
     }
 
     /// Append a node. Port arguments are node ids; `-1` means unconnected.
-    /// Returns the new node id, or `-1` for an unknown kind.
+    /// Returns the new node id, or `-1` for an unknown kind or a refused value.
     #[func]
     fn add_node(&mut self, kind: GString, a: i64, b: i64, c: i64, d: i64, value: f32) -> i64 {
         if !value.is_finite() {
@@ -5747,7 +5747,7 @@ fn validate_graph_texture_mode(mode: i64) -> Result<i64, &'static str> {
 /// Format: `{"nodes":[{"kind":"InputX"},{"kind":"Constant","value":10},
 /// {"kind":"SdfSphere","a":0,"b":1,"c":2,"d":3},{"kind":"OutputSdf","a":4}]}`.
 fn parse_graph_json(text: &str) -> Result<voxel_core::generators::graph::Graph, String> {
-    use voxel_core::generators::graph::{node_kind_from_spec, Graph};
+    use voxel_core::generators::graph::{node_kind_from_spec_full, Graph};
     let mut graph = Graph::new();
     let Some(nodes_start) = text.find('[') else {
         return Err("expected a JSON object with a nodes array".to_owned());
@@ -5802,8 +5802,14 @@ fn parse_graph_json(text: &str) -> Result<voxel_core::generators::graph::Graph, 
                 }
             }
         } else {
-            let Some(node_kind) = node_kind_from_spec(&kind, a, b, c, d, value, value2) else {
-                return Err(format!("unknown node kind '{kind}'"));
+            // The seed of a spots node, or a domain warp's whole settings.
+            let ints = json_i64_array_field(object, "ints").unwrap_or_default();
+            // A domain warp's other settings.
+            let floats = json_f32_array_field(object, "floats").unwrap_or_default();
+            let Some(node_kind) =
+                node_kind_from_spec_full(&kind, a, b, c, d, value, value2, &ints, &floats)
+            else {
+                return Err(format!("unknown or invalid node kind '{kind}'"));
             };
             node_kind
         };
@@ -5883,11 +5889,25 @@ fn json_i64_array_field(object: &str, key: &str) -> Option<Vec<i64>> {
         .ok()
 }
 
+fn json_f32_array_field(object: &str, key: &str) -> Option<Vec<f32>> {
+    let items = json_array_field(object, key)?;
+    if items.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    items
+        .split(',')
+        .map(|item| item.trim().parse::<f32>())
+        .collect::<Result<Vec<f32>, _>>()
+        .ok()
+        .filter(|values| values.iter().all(|value| value.is_finite()))
+}
+
 #[cfg(test)]
 mod graph_json_tests {
     use super::parse_graph_json;
     use voxel_core::generators::graph::function::{GraphFunction, NoFunctions};
     use voxel_core::generators::graph::{graph_to_json, lower_everything, GraphPort, NodeKind};
+    use voxel_core::generators::spot_noise::SpotNoise;
 
     /// The text a graph has once it went through the main function of a
     /// generator, as `get_graph_json` writes it after `set_graph_json` read it.
@@ -5988,6 +6008,21 @@ mod graph_json_tests {
             again.contains("\"ports\":[0,3],\"vars\":[\"u\",\"v\"]"),
             "{again}"
         );
+        // The seed of a spots node travels as `ints`, its cell size as
+        // `value` and its jitter as `value2`.
+        let spots = r#"{"nodes":[{"id":0,"kind":"InputX"},{"id":1,"kind":"InputZ"},{"id":2,"kind":"Spots2D","a":0,"b":1,"value":16,"value2":0.5,"ints":[7]},{"id":3,"kind":"OutputSdf","a":2}]}"#;
+        let graph = parse_graph_json(spots).expect("the interchange reads");
+        assert!(matches!(
+            &graph.nodes()[2].kind,
+            NodeKind::Spot2D { spot, .. }
+                if *spot == SpotNoise::new(7, 16.0, 0.5).unwrap()
+        ));
+        let again = through_main_function(spots);
+        assert!(same_values(spots, &again), "{again}");
+        assert!(again.contains("\"ints\":[7]"), "{again}");
+        // A refused cell size is an error, and so is an unknown kind.
+        assert!(parse_graph_json(r#"{"nodes":[{"kind":"Spots3D","value":-2}]}"#).is_err());
+        assert!(parse_graph_json(r#"{"nodes":[{"kind":"Nope"}]}"#).is_err());
         assert_eq!(through_main_function(&again), again);
         // A name that is no identifier, or more names than ports, is refused.
         assert!(parse_graph_json(
@@ -5999,6 +6034,67 @@ mod graph_json_tests {
         )
         .is_err());
         assert!(parse_graph_json(r#"{"nodes":[{"kind":"Nope"}]}"#).is_err());
+    }
+
+    #[test]
+    fn gradient_nodes_round_trip_with_their_warp() {
+        use voxel_core::generators::graph::runtime::WarpAxis;
+        use voxel_core::generators::noise::WarpConfig;
+        let gradient = r#"{"nodes":[{"id":0,"kind":"InputX"},{"id":1,"kind":"InputZ"},{"id":2,"kind":"NoiseGradient2D","a":0,"b":1,"ints":[1,1,7,2,3,0],"floats":[0.05,30,2.5,0.4]},{"id":3,"kind":"OutputSdf","a":2}]}"#;
+        let graph = parse_graph_json(gradient).expect("the interchange reads");
+        let Some(NodeKind::NoiseGradient2D { axis, warp, .. }) =
+            graph.nodes().iter().find_map(|node| match &node.kind {
+                kind @ NodeKind::NoiseGradient2D { .. } => Some(kind),
+                _ => None,
+            })
+        else {
+            panic!("no gradient node: {:?}", graph.nodes());
+        };
+        // The axis, and every setting of the warp.
+        assert_eq!(*axis, WarpAxis::Y);
+        assert_eq!(
+            **warp,
+            WarpConfig {
+                noise_type: Some(voxel_core::fastnoise_lite::DomainWarpType::OpenSimplex2Reduced),
+                seed: Some(7),
+                frequency: Some(0.05),
+                amplitude: Some(30.0),
+                fractal_type: Some(voxel_core::fastnoise_lite::FractalType::Ridged),
+                fractal_octaves: Some(3),
+                fractal_lacunarity: Some(2.5),
+                fractal_gain: Some(0.4),
+                rotation_type_3d: Some(voxel_core::fastnoise_lite::RotationType3D::None),
+            }
+        );
+        // Through the main function of a generator: one gradient node, on the
+        // output it gives, with everything it had.
+        let again = through_main_function(gradient);
+        assert!(same_values(gradient, &again), "{again}");
+        assert_eq!(through_main_function(&again), again);
+        // In 3D, a warp that leaves settings out keeps the library's defaults.
+        let three = r#"{"nodes":[{"kind":"NoiseGradient3D","ints":[2,2,-4,5,2,2],"floats":[0.5,12,3,0.25]}]}"#;
+        let graph = parse_graph_json(three).expect("the interchange reads");
+        assert!(graph.nodes().iter().any(|node| matches!(
+            &node.kind,
+            NodeKind::NoiseGradient3D { axis: WarpAxis::Z, warp, .. }
+                if warp.seed == Some(-4) && warp.amplitude == Some(12.0)
+        )));
+        // No axis, or a number that is not one: refused.
+        assert!(parse_graph_json(r#"{"nodes":[{"kind":"NoiseGradient2D"}]}"#).is_err());
+        assert!(parse_graph_json(
+            r#"{"nodes":[{"kind":"NoiseGradient2D","ints":[7,0,0,0,1,0],"floats":[0.1,1,2,0.5]}]}"#
+        )
+        .is_err());
+        // A number that is not one leaves its setting to the library, as a
+        // seed that is not one leaves the spots node's.
+        let loose = parse_graph_json(
+            r#"{"nodes":[{"kind":"NoiseGradient3D","ints":[0,0,0,0,1,0],"floats":[NaN,1,2,0.5]}]}"#,
+        )
+        .expect("the interchange reads");
+        assert!(loose.nodes().iter().any(|node| matches!(
+            &node.kind,
+            NodeKind::NoiseGradient3D { warp, .. } if warp.frequency.is_none() && warp.amplitude.is_none()
+        )));
     }
 }
 

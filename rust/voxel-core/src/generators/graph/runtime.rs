@@ -182,6 +182,42 @@ pub enum NodeKind {
         z: Option<GraphPort>,
         noise: crate::generators::simple::NoiseConfig,
     },
+    /// Upstream `FastNoiseGradient2D`: where the domain warp `warp` moves
+    /// `(x, y)`, along `axis`. Upstream's node has one output per axis; the
+    /// port has one node per output.
+    NoiseGradient2D {
+        x: Option<GraphPort>,
+        y: Option<GraphPort>,
+        axis: WarpAxis,
+        warp: Box<crate::generators::noise::WarpConfig>,
+    },
+    /// Upstream `FastNoiseGradient3D`: where the domain warp `warp` moves
+    /// `(x, y, z)`, along `axis`.
+    NoiseGradient3D {
+        x: Option<GraphPort>,
+        y: Option<GraphPort>,
+        z: Option<GraphPort>,
+        axis: WarpAxis,
+        warp: Box<crate::generators::noise::WarpConfig>,
+    },
+    /// Upstream `Spots2D`: 1 within `radius` of the spot of the cell `(x, y)`
+    /// is in, 0 elsewhere. The grid is `spot`'s. An unconnected `radius`
+    /// reads 5, the port's default.
+    Spot2D {
+        x: Option<GraphPort>,
+        y: Option<GraphPort>,
+        radius: Option<GraphPort>,
+        spot: crate::generators::spot_noise::SpotNoise,
+    },
+    /// Upstream `Spots3D`, in the cell `(x, y, z)`. An unconnected `radius`
+    /// reads 5.
+    Spot3D {
+        x: Option<GraphPort>,
+        y: Option<GraphPort>,
+        z: Option<GraphPort>,
+        radius: Option<GraphPort>,
+        spot: crate::generators::spot_noise::SpotNoise,
+    },
     /// SDF of an axis-aligned plane at `height`. Equivalent to `y - height`.
     SdfPlane {
         y: Option<GraphPort>,
@@ -360,6 +396,12 @@ impl NodeKind {
             NodeKind::Curve { a, .. } => vec![*a],
             NodeKind::Noise2D { x, y, .. } => vec![*x, *y],
             NodeKind::Noise3D { x, y, z, .. } => vec![*x, *y, *z],
+            NodeKind::NoiseGradient2D { x, y, .. } => vec![*x, *y],
+            NodeKind::NoiseGradient3D { x, y, z, .. } => vec![*x, *y, *z],
+            NodeKind::Spot2D { x, y, radius, .. } => vec![*x, *y, *radius],
+            NodeKind::Spot3D {
+                x, y, z, radius, ..
+            } => vec![*x, *y, *z, *radius],
             NodeKind::SdfPlane { y, height } => vec![*y, *height],
             NodeKind::SdfBox { x, y, z, .. } => vec![*x, *y, *z],
             NodeKind::SdfSphere { x, y, z, radius } => vec![*x, *y, *z, *radius],
@@ -706,7 +748,7 @@ impl Graph {
                     scratch.put(id, r);
                 }
                 NodeKind::Noise2D { x, y, noise } => {
-                    let noise = noise.build();
+                    let noise = noise.sampler();
                     let r: Vec<f32> = (0..slice_size)
                         .map(|i| {
                             noise.get_noise_2d(
@@ -718,13 +760,85 @@ impl Graph {
                     scratch.put(id, r);
                 }
                 NodeKind::Noise3D { x, y, z, noise } => {
-                    let noise = noise.build();
+                    let noise = noise.sampler();
                     let r: Vec<f32> = (0..slice_size)
                         .map(|i| {
                             noise.get_noise_3d(
                                 value_at(scratch, x, i, 0.0),
                                 value_at(scratch, y, i, 0.0),
                                 value_at(scratch, z, i, 0.0),
+                            )
+                        })
+                        .collect();
+                    scratch.put(id, r);
+                }
+                NodeKind::NoiseGradient2D { x, y, axis, warp } => {
+                    let warp = warp.build();
+                    let r: Vec<f32> = (0..slice_size)
+                        .map(|i| {
+                            let (wx, wy) = warp.domain_warp_2d(
+                                value_at(scratch, x, i, 0.0),
+                                value_at(scratch, y, i, 0.0),
+                            );
+                            match axis {
+                                WarpAxis::X => wx,
+                                WarpAxis::Y => wy,
+                                WarpAxis::Z => 0.0,
+                            }
+                        })
+                        .collect();
+                    scratch.put(id, r);
+                }
+                NodeKind::NoiseGradient3D {
+                    x,
+                    y,
+                    z,
+                    axis,
+                    warp,
+                } => {
+                    let warp = warp.build();
+                    let r: Vec<f32> = (0..slice_size)
+                        .map(|i| {
+                            let (wx, wy, wz) = warp.domain_warp_3d(
+                                value_at(scratch, x, i, 0.0),
+                                value_at(scratch, y, i, 0.0),
+                                value_at(scratch, z, i, 0.0),
+                            );
+                            match axis {
+                                WarpAxis::X => wx,
+                                WarpAxis::Y => wy,
+                                WarpAxis::Z => wz,
+                            }
+                        })
+                        .collect();
+                    scratch.put(id, r);
+                }
+                NodeKind::Spot2D { x, y, radius, spot } => {
+                    let r: Vec<f32> = (0..slice_size)
+                        .map(|i| {
+                            spot.noise_2d(
+                                value_at(scratch, x, i, 0.0),
+                                value_at(scratch, y, i, 0.0),
+                                value_at(scratch, radius, i, 5.0),
+                            )
+                        })
+                        .collect();
+                    scratch.put(id, r);
+                }
+                NodeKind::Spot3D {
+                    x,
+                    y,
+                    z,
+                    radius,
+                    spot,
+                } => {
+                    let r: Vec<f32> = (0..slice_size)
+                        .map(|i| {
+                            spot.noise_3d(
+                                value_at(scratch, x, i, 0.0),
+                                value_at(scratch, y, i, 0.0),
+                                value_at(scratch, z, i, 0.0),
+                                value_at(scratch, radius, i, 5.0),
                             )
                         })
                         .collect();
@@ -938,6 +1052,20 @@ pub fn optional_graph_port(id: i64) -> Option<GraphPort> {
     u32::try_from(id).ok().map(GraphPort::new)
 }
 
+/// The interval a spots node's radius covers: what feeds it, else the
+/// default of the port, 5.
+fn spot_radius_range<'a>(
+    radius: &Option<GraphPort>,
+    ranges: &'a [crate::math::Interval],
+    resolve: impl Fn(&'a [crate::math::Interval], &Option<GraphPort>) -> crate::math::Interval,
+) -> crate::math::Interval {
+    if radius.is_some() {
+        resolve(ranges, radius)
+    } else {
+        crate::math::Interval::single(5.0)
+    }
+}
+
 /// Build a [`NodeKind`] from the compact Godot `add_node(kind, a, b, c, d, value)`
 /// contract documented in `doc/source/generators.md`.
 pub fn node_kind_from_spec(
@@ -948,6 +1076,39 @@ pub fn node_kind_from_spec(
     d: i64,
     value: f32,
     value2: f32,
+) -> Option<NodeKind> {
+    node_kind_from_spec_with_ints(kind, a, b, c, d, value, value2, &[])
+}
+
+/// [`node_kind_from_spec`] with the integers the compact interchange writes
+/// as `"ints"`: the seed of a spots node, which is `42` when there is none.
+#[allow(clippy::too_many_arguments)]
+pub fn node_kind_from_spec_with_ints(
+    kind: &str,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    value: f32,
+    value2: f32,
+    ints: &[i64],
+) -> Option<NodeKind> {
+    node_kind_from_spec_full(kind, a, b, c, d, value, value2, ints, &[])
+}
+
+/// [`node_kind_from_spec_with_ints`] with the numbers the compact interchange
+/// writes as `"floats"`: the settings of a domain warp that are not whole.
+#[allow(clippy::too_many_arguments)]
+pub fn node_kind_from_spec_full(
+    kind: &str,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    value: f32,
+    value2: f32,
+    ints: &[i64],
+    floats: &[f32],
 ) -> Option<NodeKind> {
     let pa = optional_graph_port(a);
     let pb = optional_graph_port(b);
@@ -1020,6 +1181,39 @@ pub fn node_kind_from_spec(
             z: pc,
             noise: crate::generators::simple::NoiseConfig::default(),
         },
+        "NoiseGradient2D" => {
+            let (axis, warp) = warp_from_spec(ints, floats)?;
+            NodeKind::NoiseGradient2D {
+                x: pa,
+                y: pb,
+                axis,
+                warp: Box::new(warp),
+            }
+        }
+        "NoiseGradient3D" => {
+            let (axis, warp) = warp_from_spec(ints, floats)?;
+            NodeKind::NoiseGradient3D {
+                x: pa,
+                y: pb,
+                z: pc,
+                axis,
+                warp: Box::new(warp),
+            }
+        }
+        // `value` is the cell size and `value2` the jitter.
+        "Spots2D" => NodeKind::Spot2D {
+            x: pa,
+            y: pb,
+            radius: pc,
+            spot: spot_from_spec(ints, value, value2)?,
+        },
+        "Spots3D" => NodeKind::Spot3D {
+            x: pa,
+            y: pb,
+            z: pc,
+            radius: pd,
+            spot: spot_from_spec(ints, value, value2)?,
+        },
         "OutputSdf" => NodeKind::OutputSdf { a: pa },
         // Image2D round-trip: the pixel data is lost (only ports and a 1×1
         // fill survive the compact spec) — same limitation as Expression's
@@ -1089,6 +1283,25 @@ pub fn node_kind_from_spec(
     })
 }
 
+/// The parameters of a spots node read back from a compact spec. The seed is
+/// the first integer, `value` the cell size and `value2` the jitter. A node
+/// with neither value is what `add_node` makes, with upstream's defaults;
+/// written out, both are read as they are, a jitter of zero included. A
+/// refused value gives no node.
+fn spot_from_spec(
+    ints: &[i64],
+    value: f32,
+    value2: f32,
+) -> Option<crate::generators::spot_noise::SpotNoise> {
+    let seed = i32::try_from(ints.first().copied().unwrap_or(42)).unwrap_or(42);
+    let (cell_size, jitter) = if value == 0.0 && value2 == 0.0 {
+        (32.0, 0.9)
+    } else {
+        (value, value2)
+    };
+    crate::generators::spot_noise::SpotNoise::new(seed, cell_size, jitter).ok()
+}
+
 /// The expression node of a compact-spec entry: `expr` over the named
 /// variables, each bound to the node `ports` gives it (`-1` for none).
 pub fn expression_inputs_from_spec(
@@ -1134,6 +1347,109 @@ pub struct NodeSpec {
     /// A second value, for the kinds that carry two: the upper edge of a
     /// smoothstep.
     pub value2: f32,
+    /// Integers a kind carries besides its values: the seed of a spots node,
+    /// or the axis and the settings of a domain warp.
+    pub ints: Vec<i64>,
+    /// Numbers a kind carries besides its values: the settings of a domain
+    /// warp that are not whole.
+    pub floats: Vec<f32>,
+}
+
+/// Which axis of a domain warp's displacement a gradient node gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WarpAxis {
+    #[default]
+    X,
+    Y,
+    Z,
+}
+
+/// A domain warp as the compact spec keeps it: its axis and whole settings in
+/// `ints`, the others in `floats`. A setting left unset is written as the
+/// library's own default, which is what the warp used anyway.
+fn warp_to_spec(
+    axis: WarpAxis,
+    warp: &crate::generators::noise::WarpConfig,
+) -> (Vec<i64>, Vec<f32>) {
+    use fastnoise_lite::{DomainWarpType, FastNoiseLite, FractalType, RotationType3D};
+    let library = FastNoiseLite::default();
+    let ints = vec![
+        axis as i64,
+        match warp.noise_type.unwrap_or(library.domain_warp_type) {
+            DomainWarpType::OpenSimplex2 => 0,
+            DomainWarpType::OpenSimplex2Reduced => 1,
+            DomainWarpType::BasicGrid => 2,
+        },
+        i64::from(warp.seed.unwrap_or(library.seed)),
+        match warp.fractal_type.unwrap_or(library.fractal_type) {
+            FractalType::None => 0,
+            FractalType::FBm => 1,
+            FractalType::Ridged => 2,
+            FractalType::PingPong => 3,
+            FractalType::DomainWarpProgressive => 4,
+            FractalType::DomainWarpIndependent => 5,
+        },
+        i64::from(warp.fractal_octaves.unwrap_or(library.octaves)),
+        match warp.rotation_type_3d.unwrap_or(library.rotation_type_3d) {
+            RotationType3D::None => 0,
+            RotationType3D::ImproveXYPlanes => 1,
+            RotationType3D::ImproveXZPlanes => 2,
+        },
+    ];
+    let floats = vec![
+        warp.frequency.unwrap_or(library.frequency),
+        warp.amplitude.unwrap_or(library.domain_warp_amp),
+        warp.fractal_lacunarity.unwrap_or(library.lacunarity),
+        warp.fractal_gain.unwrap_or(library.gain),
+    ];
+    (ints, floats)
+}
+
+/// The domain warp a compact-spec entry keeps, and its axis. `None` when an
+/// entry names no setting there is.
+fn warp_from_spec(
+    ints: &[i64],
+    floats: &[f32],
+) -> Option<(WarpAxis, crate::generators::noise::WarpConfig)> {
+    use fastnoise_lite::{DomainWarpType, FractalType, RotationType3D};
+    let int = |index: usize| i32::try_from(ints.get(index).copied()?).ok();
+    let float = |index: usize| floats.get(index).copied();
+    let axis = match int(0)? {
+        0 => WarpAxis::X,
+        1 => WarpAxis::Y,
+        2 => WarpAxis::Z,
+        _ => return None,
+    };
+    let warp = crate::generators::noise::WarpConfig {
+        noise_type: Some(match int(1)? {
+            0 => DomainWarpType::OpenSimplex2,
+            1 => DomainWarpType::OpenSimplex2Reduced,
+            2 => DomainWarpType::BasicGrid,
+            _ => return None,
+        }),
+        seed: int(2),
+        fractal_type: Some(match int(3)? {
+            0 => FractalType::None,
+            1 => FractalType::FBm,
+            2 => FractalType::Ridged,
+            3 => FractalType::PingPong,
+            4 => FractalType::DomainWarpProgressive,
+            5 => FractalType::DomainWarpIndependent,
+            _ => return None,
+        }),
+        fractal_octaves: int(4),
+        rotation_type_3d: Some(match int(5)? {
+            0 => RotationType3D::None,
+            1 => RotationType3D::ImproveXYPlanes,
+            2 => RotationType3D::ImproveXZPlanes,
+            _ => return None,
+        }),
+        frequency: float(0),
+        amplitude: float(1),
+        fractal_lacunarity: float(2),
+        fractal_gain: float(3),
+    };
+    Some((axis, warp))
 }
 
 fn port_id(port: Option<GraphPort>) -> i64 {
@@ -1152,7 +1468,9 @@ pub fn node_kind_to_spec(kind: &NodeKind) -> NodeSpec {
         expr: None,
         vars: Vec::new(),
         ports: Vec::new(),
+        floats: Vec::new(),
         value2: 0.0,
+        ints: Vec::new(),
     };
     match kind {
         NodeKind::InputX => NodeSpec {
@@ -1325,6 +1643,62 @@ pub fn node_kind_to_spec(kind: &NodeKind) -> NodeSpec {
             c: port_id(*z),
             ..unset
         },
+        NodeKind::Spot2D { x, y, radius, spot } => NodeSpec {
+            kind: "Spots2D".into(),
+            a: port_id(*x),
+            b: port_id(*y),
+            c: port_id(*radius),
+            value: spot.cell_size(),
+            value2: spot.jitter(),
+            ints: vec![i64::from(spot.seed())],
+            ..unset
+        },
+        NodeKind::Spot3D {
+            x,
+            y,
+            z,
+            radius,
+            spot,
+        } => NodeSpec {
+            kind: "Spots3D".into(),
+            a: port_id(*x),
+            b: port_id(*y),
+            c: port_id(*z),
+            d: port_id(*radius),
+            value: spot.cell_size(),
+            value2: spot.jitter(),
+            ints: vec![i64::from(spot.seed())],
+            ..unset
+        },
+        NodeKind::NoiseGradient2D { x, y, axis, warp } => {
+            let (ints, floats) = warp_to_spec(*axis, warp);
+            NodeSpec {
+                kind: "NoiseGradient2D".into(),
+                a: port_id(*x),
+                b: port_id(*y),
+                ints,
+                floats,
+                ..unset
+            }
+        }
+        NodeKind::NoiseGradient3D {
+            x,
+            y,
+            z,
+            axis,
+            warp,
+        } => {
+            let (ints, floats) = warp_to_spec(*axis, warp);
+            NodeSpec {
+                kind: "NoiseGradient3D".into(),
+                a: port_id(*x),
+                b: port_id(*y),
+                c: port_id(*z),
+                ints,
+                floats,
+                ..unset
+            }
+        }
         NodeKind::OutputSdf { a } => NodeSpec {
             kind: "OutputSdf".into(),
             a: port_id(*a),
@@ -1521,9 +1895,35 @@ pub fn graph_to_json(graph: &Graph) -> String {
             out.push_str(&json_escape(expr));
             out.push('"');
         }
-        if spec.value2 != 0.0 {
+        // A spots node takes a jitter of zero, which it writes too: left
+        // out it would read as the default.
+        if spec.value2 != 0.0 || matches!(spec.kind.as_str(), "Spots2D" | "Spots3D") {
             out.push_str(",\"value2\":");
             out.push_str(&spec.value2.to_string());
+        }
+        if !spec.ints.is_empty() {
+            out.push_str(",\"ints\":[");
+            out.push_str(
+                &spec
+                    .ints
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push(']');
+        }
+        if !spec.floats.is_empty() {
+            out.push_str(",\"floats\":[");
+            out.push_str(
+                &spec
+                    .floats
+                    .iter()
+                    .map(f32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push(']');
         }
         if !spec.ports.is_empty() {
             out.push_str(",\"ports\":[");
@@ -1752,9 +2152,66 @@ impl CompiledGraph {
                     resolve(&ranges, min_v),
                     resolve(&ranges, max_v),
                 ),
-                // Curve/Noise — non-monotone; conservative.
+                // Curve — non-monotone; conservative.
                 NodeKind::Curve { .. } => inf,
-                NodeKind::Noise2D { .. } | NodeKind::Noise3D { .. } => inf,
+                // What the noise gives over the box, its warp and fractal
+                // included (whole for 3D OpenSimplex2, which has seams).
+                NodeKind::Noise2D { x, y, noise } => {
+                    noise.range_2d(resolve(&ranges, x), resolve(&ranges, y))
+                }
+                NodeKind::Noise3D { x, y, z, noise } => noise.range_3d(
+                    resolve(&ranges, x),
+                    resolve(&ranges, y),
+                    resolve(&ranges, z),
+                ),
+                // Where the warp moves the box, along the node's axis.
+                NodeKind::NoiseGradient2D { x, y, axis, warp } => {
+                    let moved = warp.range_2d(resolve(&ranges, x), resolve(&ranges, y));
+                    match axis {
+                        WarpAxis::X => moved.x,
+                        WarpAxis::Y => moved.y,
+                        WarpAxis::Z => iv::Interval::single(0.0),
+                    }
+                }
+                NodeKind::NoiseGradient3D {
+                    x,
+                    y,
+                    z,
+                    axis,
+                    warp,
+                } => {
+                    let moved = warp.range_3d(
+                        resolve(&ranges, x),
+                        resolve(&ranges, y),
+                        resolve(&ranges, z),
+                    );
+                    match axis {
+                        WarpAxis::X => moved.x,
+                        WarpAxis::Y => moved.y,
+                        WarpAxis::Z => moved.z,
+                    }
+                }
+                NodeKind::Spot2D { x, y, radius, spot } => spot.range_2d(
+                    crate::math::interval::Interval2 {
+                        x: resolve(&ranges, x),
+                        y: resolve(&ranges, y),
+                    },
+                    spot_radius_range(radius, &ranges, resolve),
+                ),
+                NodeKind::Spot3D {
+                    x,
+                    y,
+                    z,
+                    radius,
+                    spot,
+                } => spot.range_3d(
+                    crate::math::interval::Interval3 {
+                        x: resolve(&ranges, x),
+                        y: resolve(&ranges, y),
+                        z: resolve(&ranges, z),
+                    },
+                    spot_radius_range(radius, &ranges, resolve),
+                ),
                 NodeKind::Image2D { .. } | NodeKind::Expression { .. } => inf,
                 // SDF nodes: easy ones compose from interval primitives.
                 NodeKind::SdfPlane { y, height } => resolve(&ranges, y) - resolve(&ranges, height),
@@ -2099,7 +2556,7 @@ impl CompiledGraph {
                 );
             }
             NodeKind::Noise2D { x, y, noise } => {
-                let noise = noise.build();
+                let noise = noise.sampler();
                 scratch.set(
                     node_index,
                     (0..slice_size)
@@ -2110,7 +2567,7 @@ impl CompiledGraph {
                 );
             }
             NodeKind::Noise3D { x, y, z, noise } => {
-                let noise = noise.build();
+                let noise = noise.sampler();
                 scratch.set(
                     node_index,
                     (0..slice_size)
@@ -2124,6 +2581,80 @@ impl CompiledGraph {
                         .collect(),
                 );
             }
+            NodeKind::NoiseGradient2D { x, y, axis, warp } => {
+                let warp = warp.build();
+                scratch.set(
+                    node_index,
+                    (0..slice_size)
+                        .map(|i| {
+                            let (wx, wy) = warp
+                                .domain_warp_2d(self.val(scratch, x, i), self.val(scratch, y, i));
+                            match axis {
+                                WarpAxis::X => wx,
+                                WarpAxis::Y => wy,
+                                WarpAxis::Z => 0.0,
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            NodeKind::NoiseGradient3D {
+                x,
+                y,
+                z,
+                axis,
+                warp,
+            } => {
+                let warp = warp.build();
+                scratch.set(
+                    node_index,
+                    (0..slice_size)
+                        .map(|i| {
+                            let (wx, wy, wz) = warp.domain_warp_3d(
+                                self.val(scratch, x, i),
+                                self.val(scratch, y, i),
+                                self.val(scratch, z, i),
+                            );
+                            match axis {
+                                WarpAxis::X => wx,
+                                WarpAxis::Y => wy,
+                                WarpAxis::Z => wz,
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            NodeKind::Spot2D { x, y, radius, spot } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        spot.noise_2d(
+                            self.val(scratch, x, i),
+                            self.val(scratch, y, i),
+                            self.val_or(scratch, radius, i, 5.0),
+                        )
+                    })
+                    .collect(),
+            ),
+            NodeKind::Spot3D {
+                x,
+                y,
+                z,
+                radius,
+                spot,
+            } => scratch.set(
+                node_index,
+                (0..slice_size)
+                    .map(|i| {
+                        spot.noise_3d(
+                            self.val(scratch, x, i),
+                            self.val(scratch, y, i),
+                            self.val(scratch, z, i),
+                            self.val_or(scratch, radius, i, 5.0),
+                        )
+                    })
+                    .collect(),
+            ),
             NodeKind::SdfPlane { y, height } => scratch.set(
                 node_index,
                 (0..slice_size)
@@ -2344,6 +2875,21 @@ impl CompiledGraph {
     /// Read an input port value at element `idx` from the dense scratch.
     /// Unconnected ports return 0.0 (matching `Graph::generate`'s `value_at`).
     #[inline]
+    /// [`Self::val`] where a port nothing is connected to reads `default`.
+    fn val_or(
+        &self,
+        scratch: &CompiledScratch,
+        port: &Option<GraphPort>,
+        idx: usize,
+        default: f32,
+    ) -> f32 {
+        if port.is_some() {
+            self.val(scratch, port, idx)
+        } else {
+            default
+        }
+    }
+
     fn val(&self, scratch: &CompiledScratch, port: &Option<GraphPort>, idx: usize) -> f32 {
         match port {
             Some(p) if p.output == 0 => self
@@ -3053,14 +3599,144 @@ mod tests {
 
     #[test]
     fn analyze_range_noise_node_falls_back_to_infinity() {
-        // Noise2D is hard → conservative infinity. The graph must NOT be culled.
+        // The whole range for a noise that gets none: 3D OpenSimplex2 has
+        // seams, so its range is never narrower. The graph must NOT be culled.
+        let mut g = Graph::new();
+        let x = g.push(NodeKind::InputX);
+        let y = g.push(NodeKind::InputY);
+        let z = g.push(NodeKind::InputZ);
+        let noise = g.push(NodeKind::Noise3D {
+            x: Some(GraphPort { node: x, output: 0 }),
+            y: Some(GraphPort { node: y, output: 0 }),
+            z: Some(GraphPort { node: z, output: 0 }),
+            noise: crate::generators::simple::NoiseConfig::default(),
+        });
+        g.push(NodeKind::OutputSdf {
+            a: Some(GraphPort {
+                node: noise,
+                output: 0,
+            }),
+        });
+        let compiled = CompiledGraph::compile(&g).expect("compile");
+        let r = compiled.analyze_range(
+            Interval::new(0.0, 1.0),
+            Interval::new(2.0, 3.0),
+            Interval::new(4.0, 5.0),
+        );
+        assert_eq!(
+            r,
+            Interval::new(-1.0, 1.0),
+            "3D OpenSimplex2 has no slope: {r:?}"
+        );
+    }
+
+    /// What a noise node says over a box holds every value it gives in the
+    /// box, in 2D and in 3D, for each kind of noise.
+    #[test]
+    fn analyze_range_noise_node_holds_what_it_gives() {
+        use fastnoise_lite::{FractalType, NoiseType};
+        let kinds = [
+            NoiseType::OpenSimplex2,
+            NoiseType::OpenSimplex2S,
+            NoiseType::Cellular,
+            NoiseType::Perlin,
+            NoiseType::ValueCubic,
+            NoiseType::Value,
+        ];
+        let mut checked_narrow = false;
+        for kind in kinds {
+            for three_d in [false, true] {
+                let config = crate::generators::simple::NoiseConfig {
+                    seed: Some(77),
+                    frequency: Some(0.02),
+                    noise_type: Some(kind),
+                    fractal_type: Some(FractalType::FBm),
+                    fractal_octaves: Some(3),
+                    ..Default::default()
+                };
+                let mut g = Graph::new();
+                let x = g.push(NodeKind::InputX);
+                let y = g.push(NodeKind::InputY);
+                let noise = if three_d {
+                    let z = g.push(NodeKind::InputZ);
+                    g.push(NodeKind::Noise3D {
+                        x: Some(GraphPort { node: x, output: 0 }),
+                        y: Some(GraphPort { node: y, output: 0 }),
+                        z: Some(GraphPort { node: z, output: 0 }),
+                        noise: config.clone(),
+                    })
+                } else {
+                    g.push(NodeKind::Noise2D {
+                        x: Some(GraphPort { node: x, output: 0 }),
+                        y: Some(GraphPort { node: y, output: 0 }),
+                        noise: config.clone(),
+                    })
+                };
+                g.push(NodeKind::OutputSdf {
+                    a: Some(GraphPort {
+                        node: noise,
+                        output: 0,
+                    }),
+                });
+                let compiled = CompiledGraph::compile(&g).expect("compile");
+                let sampler = config.sampler();
+                for index in 0..24 {
+                    let (ox, oy, oz) = (
+                        index as f32 * 137.9 - 1600.0,
+                        index as f32 * 71.3 - 800.0,
+                        index as f32 * 243.7 - 2700.0,
+                    );
+                    let size = 4.0 + (index % 5) as f32 * 9.0;
+                    let (bx, by, bz) = (
+                        Interval::new(ox, ox + size),
+                        Interval::new(oy, oy + size * 0.75),
+                        Interval::new(oz, oz + size * 0.5),
+                    );
+                    let r = compiled.analyze_range(bx, by, bz);
+                    for i in 0..5 {
+                        for j in 0..5 {
+                            for k in 0..5 {
+                                let (px, py, pz) = (
+                                    bx.min + bx.length() * i as f32 / 4.0,
+                                    by.min + by.length() * j as f32 / 4.0,
+                                    bz.min + bz.length() * k as f32 / 4.0,
+                                );
+                                let value = if three_d {
+                                    sampler.get_noise_3d(px, py, pz)
+                                } else {
+                                    sampler.get_noise_2d(px, py)
+                                };
+                                assert!(
+                                    r.contains_value(value),
+                                    "{kind:?} 3D={three_d} at ({px}, {py}, {pz}): {value} outside {r:?}"
+                                );
+                            }
+                        }
+                    }
+                    if r.length() < 1.5 {
+                        checked_narrow = true;
+                    }
+                }
+            }
+        }
+        assert!(checked_narrow, "no noise ever got a narrow range");
+    }
+
+    #[test]
+    fn analyze_range_noise2d_node_gives_a_range() {
+        // A noise node over a box gets what the noise gives there, not a
+        // fallback: every value in the box lies in the range, and for a block
+        // of terrain at a low frequency it is narrower than the whole range.
         let mut g = Graph::new();
         let x = g.push(NodeKind::InputX);
         let y = g.push(NodeKind::InputY);
         let _noise = g.push(NodeKind::Noise2D {
             x: Some(GraphPort { node: x, output: 0 }),
             y: Some(GraphPort { node: y, output: 0 }),
-            noise: crate::generators::simple::NoiseConfig::default(),
+            noise: crate::generators::simple::NoiseConfig {
+                frequency: Some(0.004),
+                ..Default::default()
+            },
         });
         g.push(NodeKind::OutputSdf {
             a: Some(GraphPort {
@@ -3069,16 +3745,37 @@ mod tests {
             }),
         });
         let compiled = CompiledGraph::compile(&g).expect("compile");
-        let r = compiled.analyze_range(
-            Interval::new(0.0, 10.0),
-            Interval::new(0.0, 10.0),
+        let config = crate::generators::simple::NoiseConfig {
+            frequency: Some(0.004),
+            ..Default::default()
+        };
+        let sampler = config.sampler();
+        for index in 0..40 {
+            let (ox, oy) = (index as f32 * 311.7, index as f32 * 97.3 - 2000.0);
+            let (bx, by) = (Interval::new(ox, ox + 32.0), Interval::new(oy, oy + 32.0));
+            let r = compiled.analyze_range(bx, by, Interval::infinity());
+            assert!(r.length() < 1.8, "narrower than the whole range: {r:?}");
+            for i in 0..5 {
+                for j in 0..5 {
+                    let (px, py) = (
+                        bx.min + bx.length() * i as f32 / 4.0,
+                        by.min + by.length() * j as f32 / 4.0,
+                    );
+                    let value = sampler.get_noise_2d(px, py);
+                    assert!(
+                        r.contains_value(value),
+                        "at ({px}, {py}): {value} outside {r:?}"
+                    );
+                }
+            }
+        }
+        // A box without an end is the whole range, not a narrower one.
+        let endless = compiled.analyze_range(
+            Interval::infinity(),
+            Interval::single(3.0),
             Interval::infinity(),
         );
-        // Infinity straddles zero → no culling (safe).
-        assert!(
-            r.min <= 0.0 && r.max >= 0.0,
-            "noise → infinity → straddles; got {r:?}"
-        );
+        assert_eq!(endless, Interval::new(-1.0, 1.0));
     }
 
     #[test]
@@ -3825,6 +4522,7 @@ mod typed_kind_tests {
     use super::*;
     use crate::generators::graph::expression_node::ExpressionNode;
     use crate::generators::graph::image::Image2D;
+    use crate::generators::spot_noise::SpotNoise;
 
     fn outputs_of(graph: &Graph, x: f32, y: f32, z: f32, legacy: bool) -> Vec<f32> {
         let xs = [x];
@@ -3887,16 +4585,35 @@ mod typed_kind_tests {
             image: std::sync::Arc::new(Image2D::from_data(2, 2, vec![0.0, 1.0, 2.0, 3.0])),
             filter: ImageFilter::Bilinear,
         });
+        let spot_radius = g.push(NodeKind::Constant(6.0));
+        let spot2 = g.push(NodeKind::Spot2D {
+            x: Some(GraphPort::new(x)),
+            y: Some(GraphPort::new(z)),
+            radius: Some(GraphPort::new(spot_radius)),
+            spot: SpotNoise::new(1337, 8.0, 0.9).unwrap(),
+        });
+        let spot3 = g.push(NodeKind::Spot3D {
+            x: Some(GraphPort::new(x)),
+            y: Some(GraphPort::new(y)),
+            z: Some(GraphPort::new(z)),
+            radius: Some(GraphPort::new(spot_radius)),
+            spot: SpotNoise::new(42, 10.0, 0.9).unwrap(),
+        });
         let named = g.push(NodeKind::ExpressionInputs {
             inputs: vec![
                 Some(GraphPort::new(cubed)),
                 Some(GraphPort::new(smoothed)),
                 Some(GraphPort::new(unit)),
                 Some(GraphPort::new(image)),
+                Some(GraphPort::new(spot2)),
+                Some(GraphPort::new(spot3)),
             ],
             expr: std::sync::Arc::new(
-                ExpressionNode::new("a + b + c + d", &[("a", 0), ("b", 1), ("c", 2), ("d", 3)])
-                    .unwrap(),
+                ExpressionNode::new(
+                    "a + b + c + d + e + f",
+                    &[("a", 0), ("b", 1), ("c", 2), ("d", 3), ("e", 4), ("f", 5)],
+                )
+                .unwrap(),
             ),
         });
         g.push(NodeKind::OutputSdf {
@@ -3913,6 +4630,10 @@ mod typed_kind_tests {
                 + crate::math::funcs::smoothstep_f32(1.0, 3.0, y)
                 + (x * x + y * y + z * z).sqrt()
                 + image_sample(x, z);
+            // The spots read their radius from a port.
+            let expected = expected
+                + crate::generators::spot_noise::spot_noise_2d(x, z, 8.0, 6.0, 0.9, 1337)
+                + crate::generators::spot_noise::spot_noise_3d(x, y, z, 10.0, 6.0, 0.9, 42);
             let legacy = outputs_of(&g, x, y, z, true);
             let compiled = outputs_of(&g, x, y, z, false);
             assert_eq!(legacy.len(), 1);
@@ -3929,6 +4650,173 @@ mod typed_kind_tests {
 
     fn image_sample(x: f32, z: f32) -> f32 {
         Image2D::from_data(2, 2, vec![0.0, 1.0, 2.0, 3.0]).sample_repeat_bilinear(x, z)
+    }
+
+    /// A graph of one spots node, fed by the coordinates and a radius of 6.
+    fn spots_graph(three_d: bool, spot: SpotNoise) -> Graph {
+        let mut g = Graph::new();
+        let x = GraphPort::new(g.push(NodeKind::InputX));
+        let y = GraphPort::new(g.push(NodeKind::InputY));
+        let z = GraphPort::new(g.push(NodeKind::InputZ));
+        let radius = GraphPort::new(g.push(NodeKind::Constant(6.0)));
+        let kind = if three_d {
+            NodeKind::Spot3D {
+                x: Some(x),
+                y: Some(y),
+                z: Some(z),
+                radius: Some(radius),
+                spot,
+            }
+        } else {
+            NodeKind::Spot2D {
+                x: Some(x),
+                y: Some(z),
+                radius: Some(radius),
+                spot,
+            }
+        };
+        let node = g.push(kind);
+        g.push(NodeKind::OutputSdf {
+            a: Some(GraphPort::new(node)),
+        });
+        g
+    }
+
+    /// A spots node reads 1 at the spot of a cell and 0 away from it, from the
+    /// interpreter, the compiled form and the range analysis alike.
+    #[test]
+    fn spots_read_the_same_interpreted_compiled_and_ranged() {
+        use crate::generators::spot_noise::{spot_center_2d, spot_center_3d, SpotGridConfig};
+        use crate::math::interval::Interval;
+
+        // Cells of 16: a spot is at least 0.8 inside its cell on one side,
+        // so 5 from its center is inside the cell and outside nothing, while
+        // 7 is still inside the cell and outside the spot.
+        let two = SpotNoise::new(1337, 16.0, 0.9).unwrap();
+        let three = SpotNoise::new(42, 16.0, 0.9).unwrap();
+        let config = SpotGridConfig {
+            cell_size: 16.0,
+            jitter: 0.9,
+            spot_radius: 0.0,
+            seed: 1337,
+        };
+        let (cx, cz) = spot_center_2d(config, 3, -4);
+        let (dx, dy, dz) = spot_center_3d(SpotGridConfig { seed: 42, ..config }, -2, 5, 7);
+        // Towards the side of the cell the spot is farthest from its border.
+        let away = |center: f32, origin: f32| {
+            if center - origin < 8.0 {
+                7.0
+            } else {
+                -7.0
+            }
+        };
+        let (g2, g3) = (spots_graph(false, two), spots_graph(true, three));
+        for legacy in [true, false] {
+            assert_eq!(outputs_of(&g2, cx, 0.0, cz, legacy), [1.0]);
+            assert_eq!(
+                outputs_of(&g2, cx + away(cx, 48.0) / 7.0 * 5.0, 0.0, cz, legacy),
+                [1.0]
+            );
+            assert_eq!(outputs_of(&g2, cx + away(cx, 48.0), 0.0, cz, legacy), [0.0]);
+            assert_eq!(
+                outputs_of(&g2, cx, 0.0, cz + away(cz, -64.0), legacy),
+                [0.0]
+            );
+            assert_eq!(outputs_of(&g3, dx, dy, dz, legacy), [1.0]);
+            assert_eq!(
+                outputs_of(&g3, dx, dy + away(dy, 80.0) / 7.0 * 5.0, dz, legacy),
+                [1.0]
+            );
+            assert_eq!(outputs_of(&g3, dx, dy + away(dy, 80.0), dz, legacy), [0.0]);
+        }
+        // The range follows: a box on the spot can hold a 1, a box inside the
+        // cell and outside every spot is all 0.
+        let compiled = CompiledGraph::compile(&g2).unwrap();
+        let on_spot = compiled.analyze_range(
+            Interval::new(cx - 1.0, cx + 1.0),
+            Interval::single(0.0),
+            Interval::new(cz - 1.0, cz + 1.0),
+        );
+        assert_eq!(on_spot, Interval::new(0.0, 1.0));
+        let off_spot = compiled.analyze_range(
+            Interval::new(cx + away(cx, 48.0) - 0.5, cx + away(cx, 48.0) + 0.5),
+            Interval::single(0.0),
+            Interval::new(cz - 0.5, cz + 0.5),
+        );
+        assert_eq!(off_spot, Interval::single(0.0));
+        // An unconnected radius is the port's default, 5.
+        let mut loose = Graph::new();
+        let x = loose.push(NodeKind::InputX);
+        let z = loose.push(NodeKind::InputZ);
+        let node = loose.push(NodeKind::Spot2D {
+            x: Some(GraphPort::new(x)),
+            y: Some(GraphPort::new(z)),
+            radius: None,
+            spot: two,
+        });
+        loose.push(NodeKind::OutputSdf {
+            a: Some(GraphPort::new(node)),
+        });
+        for legacy in [true, false] {
+            for (px, pz) in [(cx, cz), (cx + 3.0, cz), (cx, cz + 4.0)] {
+                assert_eq!(
+                    outputs_of(&loose, px, 0.0, pz, legacy),
+                    [two.noise_2d(px, pz, 5.0)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_compact_spec_of_a_spots_node_keeps_its_parameters() {
+        let spot = SpotNoise::new(7, 16.0, 0.5).unwrap();
+        let mut graph = Graph::new();
+        graph.push(NodeKind::Spot2D {
+            x: None,
+            y: None,
+            radius: None,
+            spot,
+        });
+        // The seed is a list of integers; a jitter of zero survives too,
+        // since unset means the default.
+        assert!(
+            graph_to_json(&graph).contains("\"value\":16,\"value2\":0.5,\"ints\":[7]"),
+            "{}",
+            graph_to_json(&graph)
+        );
+        // A jitter of zero is written too.
+        graph.push(NodeKind::Spot3D {
+            x: None,
+            y: None,
+            z: None,
+            radius: None,
+            spot: SpotNoise::new(-3, 4.0, 0.0).unwrap(),
+        });
+        let text = graph_to_json(&graph);
+        assert!(
+            text.contains("\"kind\":\"Spots3D\",\"value\":4,\"value2\":0,\"ints\":[-3]"),
+            "{text}"
+        );
+        // A cell size of zero next to a jitter set is no node either.
+        assert!(node_kind_from_spec_with_ints("Spots2D", -1, -1, -1, -1, 0.0, 0.5, &[]).is_none());
+        // Left out, the parameters are upstream's defaults, which `add_node`
+        // gives the node; a refused cell size gives none.
+        let rebuilt =
+            node_kind_from_spec_with_ints("Spots3D", -1, -1, -1, -1, 0.0, 0.0, &[]).unwrap();
+        assert!(matches!(
+            rebuilt,
+            NodeKind::Spot3D { spot, .. } if spot == SpotNoise::new(42, 32.0, 0.9).unwrap()
+        ));
+        let refused = node_kind_from_spec_with_ints("Spots2D", -1, -1, -1, -1, -4.0, 0.9, &[7]);
+        assert!(refused.is_none());
+        // A seed out of range falls back to the default.
+        let rebuilt =
+            node_kind_from_spec_with_ints("Spots2D", -1, -1, -1, -1, 16.0, 0.5, &[1 << 40])
+                .unwrap();
+        assert!(matches!(
+            rebuilt,
+            NodeKind::Spot2D { spot, .. } if spot.seed() == 42
+        ));
     }
 
     #[test]
@@ -3962,6 +4850,19 @@ mod typed_kind_tests {
                 x: Some(GraphPort::new(1)),
                 power: 7,
             },
+            NodeKind::Spot2D {
+                x: Some(GraphPort::new(1)),
+                y: None,
+                radius: Some(GraphPort::new(2)),
+                spot: SpotNoise::new(7, 16.0, 0.5).unwrap(),
+            },
+            NodeKind::Spot3D {
+                x: None,
+                y: Some(GraphPort::new(1)),
+                z: Some(GraphPort::new(2)),
+                radius: Some(GraphPort::new(3)),
+                spot: SpotNoise::new(-3, 4.0, 0.0).unwrap(),
+            },
         ];
         for kind in &kinds {
             let spec = node_kind_to_spec(kind);
@@ -3973,6 +4874,16 @@ mod typed_kind_tests {
                     node_kind_from_spec(&spec.kind, spec.a, spec.b, -1, -1, spec.value, spec.value2)
                 }
                 "Powi" => node_kind_from_spec(&spec.kind, spec.a, -1, -1, -1, spec.value, 0.0),
+                "Spots2D" | "Spots3D" => node_kind_from_spec_with_ints(
+                    &spec.kind,
+                    spec.a,
+                    spec.b,
+                    spec.c,
+                    spec.d,
+                    spec.value,
+                    spec.value2,
+                    &spec.ints,
+                ),
                 "NormalizeZ" => {
                     node_kind_from_spec(&spec.kind, spec.a, spec.b, spec.c, -1, 0.0, 0.0)
                 }
@@ -3993,6 +4904,7 @@ mod typed_kind_tests {
             assert_eq!(again.vars, spec.vars, "{}", spec.kind);
             assert_eq!(again.ports, spec.ports, "{}", spec.kind);
             assert_eq!(again.a, spec.a, "{}", spec.kind);
+            assert_eq!(again.ints, spec.ints, "{}", spec.kind);
         }
         // A smoothstep keeps both edges, an image its fill and filter.
         let smooth = node_kind_to_spec(&kinds[0]);

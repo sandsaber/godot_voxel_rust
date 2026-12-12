@@ -111,3 +111,41 @@ C++ split by doing early-out with the inverted converted sign while keeping
 This harness is host-built C++; it does not touch Android. The Android `.so`
 finding (rustc LLVM 22 vs NDK r29 LLVM 21 skew, resolved by forcing `rust-lld`)
 is documented in `REPORT.md` and the android build helper.
+
+## DONE — noise harness (no stubs)
+
+`build_noise.sh` extracts the pinned upstream
+`thirdparty/fast_noise/FastNoiseLite.h` (the engine behind `ZN_FastNoiseLite`;
+Godot's `FastNoiseLite` wraps the same C++) and compiles **`dump_noise.cpp`**,
+which prints what it gives for:
+
+1. every kind of noise with every fractal, at the library's own fractal
+   settings and at others,
+2. every way a cell is measured with everything it returns, at jitters within
+   and beyond the unit range,
+3. the rotations of the 3D coordinates,
+4. every domain warp with every warp fractal, at the library's settings and at
+   what Godot's resource starts from,
+
+each at 32 points of every size a terrain meets, in 2D and in 3D. The output
+lands in `voxel-core/tests/golden/fastnoise_lite_cpp.txt`, and the Rust test
+`fastnoise_parity` asserts that the engine the port samples with gives **every
+value in the same bits**.
+
+```sh
+./build_noise.sh                                 # rewrite the golden from C++
+cargo test -p voxel-core --test fastnoise_parity # the port against it
+```
+
+Why bits and not a tolerance: 3D OpenSimplex2 has seams, where the term it adds
+along one axis changes for another. A last bit the other way anywhere before a
+seam lands on the other side of it, and the value jumps. The published Rust
+crate rounded three sums of that kernel another way than the C++, and this
+test found it: 130 of the 15 872 values differed, one by a jump. The workspace
+carries a copy of the crate with those sums as the C++ has them
+(`rust/vendor/fastnoise-lite`, see its `PATCH.md`), and now none differ.
+
+All three harnesses read the same pinned commit, the one
+`rust/voxel-gdext/api/port_status.json` records. When it moves, run all three
+and look at what changes: at the last move the transvoxel goldens came out
+byte for byte the same.

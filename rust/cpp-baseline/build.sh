@@ -36,9 +36,9 @@ EOF
 # Copy the REAL upstream tables so we dump current data, not a stale hand-copy.
 # The C++ runtime sources are gone from the working tree (the Rust port is the
 # source of truth), so extract the pinned-upstream tables from the git object
-# `5828cbeb` (recorded in rust/voxel-gdext/api/port_status.json) instead of a
+# `44ef4bf1` (recorded in rust/voxel-gdext/api/port_status.json) instead of a
 # working-tree path. Requires the object to be present in the local clone.
-PINNED_UPSTREAM="5828cbeba19050033f550485abc5f8c3586b1bf5"
+PINNED_UPSTREAM="44ef4bf1e9914fed7c02b5577c494ff11342d2d2"
 UPSTREAM_TABLES_PATH="meshers/transvoxel/transvoxel_tables.cpp"
 if ! git cat-file -t "$PINNED_UPSTREAM" >/dev/null 2>&1; then
 	echo "ERROR: pinned upstream commit $PINNED_UPSTREAM is not present in the local clone." >&2

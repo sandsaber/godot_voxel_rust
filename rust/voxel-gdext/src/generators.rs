@@ -21,10 +21,15 @@ use godot::classes::Object;
 use godot::prelude::*;
 use std::sync::Arc;
 
-use voxel_core::fastnoise_lite::{FractalType, NoiseType};
+use voxel_core::fastnoise_lite::{
+    CellularDistanceFunction, CellularReturnType, DomainWarpType, FractalType, NoiseType,
+    RotationType3D,
+};
 use voxel_core::generators::base::{
     HeightmapParams, VoxelGenerator as CoreVoxelGenerator, VoxelQueryData,
 };
+use voxel_core::generators::fast_noise2::{self as fast_noise2, Remap, Terrace};
+use voxel_core::generators::noise::WarpConfig;
 use voxel_core::generators::simple::{
     Curve, Flat, HeightmapNoise, Image, ImageWrapMode, Noise, NoiseConfig, Waves,
 };
@@ -683,7 +688,7 @@ fn noise_generator_from_config(
 ) -> Noise {
     let channel = channel_id_from_index(channel as usize).unwrap_or(ChannelId::Sdf);
     Noise {
-        noise: config.build(),
+        sampler: config.sampler(),
         height_start,
         height_range,
         channel,
@@ -713,7 +718,7 @@ fn noise_generator_from_params(
 /// Map a pinned `ZN_FastNoiseLite.NoiseType` enum value (0..=5) onto the
 /// fastnoise-lite sampler enum. Unknown encodings fall back to `None` (the
 /// sampler default). Free function so the mapping is pinnable in tests.
-fn noise_type_from_godot_enum(value: i32) -> Option<NoiseType> {
+pub(crate) fn noise_type_from_godot_enum(value: i32) -> Option<NoiseType> {
     match value {
         0 => Some(NoiseType::OpenSimplex2),
         1 => Some(NoiseType::OpenSimplex2S),
@@ -725,25 +730,17 @@ fn noise_type_from_godot_enum(value: i32) -> Option<NoiseType> {
     }
 }
 
-/// Map a pinned `FastNoise2.NoiseType` enum value (0..=6) onto the
-/// fastnoise-lite sampler enum, mirroring `FastNoise2GD::build_sampler`:
-/// `TYPE_SIMPLEX`(1) maps to OpenSimplex2S, `TYPE_PERLIN`(2) to Perlin,
-/// `TYPE_VALUE`(3) to Value and `TYPE_CELLULAR`(4) to Cellular. The
-/// `TYPE_ENCODED_NODE_TREE`(5) and `TYPE_CELLULAR_VALUE`(6) sentinels have no
-/// fastnoise-lite equivalent and fall back to OpenSimplex2 there — mirrored
-/// here. NOTE: this encoding differs from `ZN_FastNoiseLite`'s for the same
-/// integers (e.g. 2 means Cellular there, Perlin here). Free function so the
-/// mapping is pinnable in tests.
+/// Map a pinned `FastNoise2.NoiseType` enum value (0..=6) onto the engine's
+/// kind of noise: `TYPE_SIMPLEX`(1) is OpenSimplex2S, `TYPE_PERLIN`(2) Perlin,
+/// `TYPE_VALUE`(3) Value and `TYPE_CELLULAR`(4) Cellular, and the
+/// `TYPE_ENCODED_NODE_TREE`(5) and `TYPE_CELLULAR_VALUE`(6) sentinels, which
+/// the engine has no equivalent of, OpenSimplex2. The engine counts them in
+/// `voxel_core::generators::fast_noise2`, where a `FastNoise2` resource is
+/// read the same way. NOTE: this encoding differs from `ZN_FastNoiseLite`'s
+/// for the same integers (e.g. 2 means Cellular there, Perlin here). Free
+/// function so the mapping is pinnable in tests.
 fn fastnoise2_noise_type_from_godot_enum(value: i32) -> Option<NoiseType> {
-    match value {
-        1 => Some(NoiseType::OpenSimplex2S),
-        2 => Some(NoiseType::Perlin),
-        3 => Some(NoiseType::Value),
-        4 => Some(NoiseType::Cellular),
-        // 0, 5 (encoded node tree) and 6 (cellular value): OpenSimplex2
-        // fallback, exactly like FastNoise2GD::build_sampler's catch-all.
-        _ => Some(NoiseType::OpenSimplex2),
-    }
+    voxel_core::generators::fast_noise2::noise_type_from_fastnoise2(value)
 }
 
 /// Decode a resource's `get_noise_type` integer according to the resource's
@@ -761,13 +758,13 @@ fn noise_type_from_resource_enum(class_name: &str, value: i32) -> Option<NoiseTy
 }
 
 /// Map Godot's builtin `FastNoiseLite.NoiseType` onto the port's sampler, as
-/// upstream's generators take that resource. The cellular, Perlin and value
-/// kinds keep their meaning; since Godot 4.5 the builtin has two simplex kinds
-/// instead of OpenSimplex, which the port samples with its closest ones.
+/// upstream's generators take that resource too. The kinds are the library's
+/// own, in its order: in Godot 4.7.2 a `FastNoiseLite` and the port's sampler
+/// give the same sample for the same settings, every kind and fractal of them.
 fn builtin_fast_noise_lite_type(value: i32) -> Option<NoiseType> {
     match value {
-        0 => Some(NoiseType::OpenSimplex2S), // TYPE_SIMPLEX_SMOOTH
-        1 => Some(NoiseType::OpenSimplex2),  // TYPE_SIMPLEX
+        0 => Some(NoiseType::OpenSimplex2),  // TYPE_SIMPLEX
+        1 => Some(NoiseType::OpenSimplex2S), // TYPE_SIMPLEX_SMOOTH
         2 => Some(NoiseType::Cellular),
         3 => Some(NoiseType::Perlin),
         4 => Some(NoiseType::ValueCubic),
@@ -776,9 +773,68 @@ fn builtin_fast_noise_lite_type(value: i32) -> Option<NoiseType> {
     }
 }
 
+/// Map a `CellularDistanceFunction` of `ZN_FastNoiseLite` or of Godot's
+/// `FastNoiseLite`, which count them the same way.
+pub(crate) fn cellular_distance_from_godot_enum(value: i32) -> Option<CellularDistanceFunction> {
+    match value {
+        0 => Some(CellularDistanceFunction::Euclidean),
+        1 => Some(CellularDistanceFunction::EuclideanSq),
+        2 => Some(CellularDistanceFunction::Manhattan),
+        3 => Some(CellularDistanceFunction::Hybrid),
+        _ => None,
+    }
+}
+
+/// Map a `CellularReturnType` of `ZN_FastNoiseLite` or of Godot's
+/// `FastNoiseLite`, which count them the way the library does.
+pub(crate) fn cellular_return_from_godot_enum(value: i32) -> Option<CellularReturnType> {
+    match value {
+        0 => Some(CellularReturnType::CellValue),
+        1 => Some(CellularReturnType::Distance),
+        2 => Some(CellularReturnType::Distance2),
+        3 => Some(CellularReturnType::Distance2Add),
+        4 => Some(CellularReturnType::Distance2Sub),
+        5 => Some(CellularReturnType::Distance2Mul),
+        6 => Some(CellularReturnType::Distance2Div),
+        _ => None,
+    }
+}
+
+/// Map a `RotationType3D` of `ZN_FastNoiseLite`.
+pub(crate) fn rotation_from_godot_enum(value: i32) -> Option<RotationType3D> {
+    match value {
+        0 => Some(RotationType3D::None),
+        1 => Some(RotationType3D::ImproveXYPlanes),
+        2 => Some(RotationType3D::ImproveXZPlanes),
+        _ => None,
+    }
+}
+
+/// Map a domain warp kind: `ZN_FastNoiseLiteGradient.NoiseType` and Godot's
+/// `DomainWarpType` count them the same way.
+pub(crate) fn warp_type_from_godot_enum(value: i32) -> Option<DomainWarpType> {
+    match value {
+        0 => Some(DomainWarpType::OpenSimplex2),
+        1 => Some(DomainWarpType::OpenSimplex2Reduced),
+        2 => Some(DomainWarpType::BasicGrid),
+        _ => None,
+    }
+}
+
+/// Map a domain warp fractal: `ZN_FastNoiseLiteGradient.FractalType` and
+/// Godot's `DomainWarpFractalType`.
+pub(crate) fn warp_fractal_from_godot_enum(value: i32) -> Option<FractalType> {
+    match value {
+        0 => Some(FractalType::None),
+        1 => Some(FractalType::DomainWarpProgressive),
+        2 => Some(FractalType::DomainWarpIndependent),
+        _ => None,
+    }
+}
+
 /// Map a pinned `ZN_FastNoiseLite.FractalType` enum value (0..=3) onto the
 /// fastnoise-lite sampler enum. Unknown encodings fall back to `None`.
-fn fractal_type_from_godot_enum(value: i32) -> Option<FractalType> {
+pub(crate) fn fractal_type_from_godot_enum(value: i32) -> Option<FractalType> {
     match value {
         0 => Some(FractalType::None),
         1 => Some(FractalType::FBm),
@@ -791,7 +847,7 @@ fn fractal_type_from_godot_enum(value: i32) -> Option<FractalType> {
 /// Pure parameter bundle extracted from an assigned noise resource; converts
 /// into a [`NoiseConfig`]. Kept separate from the (engine-dependent)
 /// ClassDB calls so the mapping itself is pinnable in plain `cargo test`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct NoiseConfigParts {
     seed: i32,
     frequency: f32,
@@ -802,6 +858,16 @@ struct NoiseConfigParts {
     fractal_gain: Option<f32>,
     fractal_weighted_strength: Option<f32>,
     fractal_ping_pong_strength: Option<f32>,
+    rotation_type_3d: Option<RotationType3D>,
+    cellular_distance_function: Option<CellularDistanceFunction>,
+    cellular_return_type: Option<CellularReturnType>,
+    cellular_jitter: Option<f32>,
+    offset: [f32; 3],
+    warp: Option<WarpConfig>,
+    /// The remap of a `FastNoise2` resource, when it enables one.
+    remap: Option<Remap>,
+    /// The terrace of a `FastNoise2` resource, when it enables one.
+    terrace: Option<Terrace>,
 }
 
 impl From<NoiseConfigParts> for NoiseConfig {
@@ -816,6 +882,14 @@ impl From<NoiseConfigParts> for NoiseConfig {
             fractal_gain: parts.fractal_gain,
             fractal_weighted_strength: parts.fractal_weighted_strength,
             fractal_ping_pong_strength: parts.fractal_ping_pong_strength,
+            rotation_type_3d: parts.rotation_type_3d,
+            cellular_distance_function: parts.cellular_distance_function,
+            cellular_return_type: parts.cellular_return_type,
+            cellular_jitter: parts.cellular_jitter,
+            offset: parts.offset,
+            warp: parts.warp.map(Box::new),
+            remap: parts.remap,
+            terrace: parts.terrace,
         }
     }
 }
@@ -828,18 +902,26 @@ fn call_resource_get(resource: &Gd<Resource>, method: &str) -> Option<Variant> {
 }
 
 /// Read a complete noise configuration from the user-assigned `noise`
-/// resource by calling its pinned getters (`get_seed`, `get_frequency`,
-/// `get_noise_type`, `get_fractal_*`). Works for `ZN_FastNoiseLite` and
-/// `FastNoise2` resources — but note their `NoiseType` enums use *different*
-/// integer encodings, so `get_noise_type` is decoded per resource class (see
-/// [`noise_type_from_resource_enum`]). Any other resource class falls back to
-/// the sampler's default noise type (with an error logged). Returns `None`
-/// when the resource does not provide at least `get_seed` and
+/// resource by calling its getters: `get_seed`, `get_frequency`, the noise
+/// type, the fractal, and where the resource has them the cellular settings,
+/// the 3D rotation, the offset and the domain warp. The enum getters are
+/// decoded per resource class (`ZN_FastNoiseLite`, Godot's `FastNoiseLite` and
+/// `FastNoise2` do not all count their kinds the same way, see
+/// [`noise_type_from_resource_enum`]). A getter a resource does not have
+/// leaves the library's default; a resource of a class whose kinds are not
+/// known falls back to the default kind of noise, with an error logged.
+/// Returns `None` when the resource does not provide a usable `get_seed` and
 /// `get_frequency`.
 ///
 /// NOTE: `Gd` values cannot exist under plain `cargo test`, so this function
-/// is deliberately a thin shell — everything testable lives in
+/// is deliberately a thin shell: everything testable lives in
 /// [`NoiseConfigParts`] and the enum-mapping functions above.
+/// The domain warp a gradient resource holds, `None` where the resource is
+/// not one.
+pub(crate) fn is_gradient_resource(resource: &Gd<Resource>) -> bool {
+    resource.get_class() == "ZN_FastNoiseLiteGradient"
+}
+
 pub(crate) fn noise_config_from_resource(resource: &Gd<Resource>) -> Option<NoiseConfig> {
     let seed: i32 = call_resource_get(resource, "get_seed")?.try_to().ok()?;
     let frequency: f32 = call_resource_get(resource, "get_frequency")?
@@ -867,6 +949,16 @@ pub(crate) fn noise_config_from_resource(resource: &Gd<Resource>) -> Option<Nois
         }
         decoded
     });
+    // The two classes whose enums are the library's own have every setting.
+    let library_enums = matches!(class_name.as_str(), "ZN_FastNoiseLite" | "FastNoiseLite");
+    // `FastNoise2` counts its kinds of noise and its cellular settings its own
+    // way, and has the two output transforms.
+    let fastnoise2 = class_name == "FastNoise2";
+    let warp = if library_enums {
+        warp_of_resource(resource, &class_name, seed, &read_i32, &read_f32)
+    } else {
+        None
+    };
     let parts = NoiseConfigParts {
         seed,
         frequency,
@@ -877,8 +969,125 @@ pub(crate) fn noise_config_from_resource(resource: &Gd<Resource>) -> Option<Nois
         fractal_gain: read_f32("get_fractal_gain"),
         fractal_weighted_strength: read_f32("get_fractal_weighted_strength"),
         fractal_ping_pong_strength: read_f32("get_fractal_ping_pong_strength"),
+        rotation_type_3d: if library_enums {
+            read_i32("get_rotation_type_3d").and_then(rotation_from_godot_enum)
+        } else {
+            None
+        },
+        cellular_distance_function: if library_enums {
+            read_i32("get_cellular_distance_function").and_then(cellular_distance_from_godot_enum)
+        } else if fastnoise2 {
+            read_i32("get_cellular_distance_function")
+                .and_then(fast_noise2::cellular_distance_from_fastnoise2)
+        } else {
+            None
+        },
+        cellular_return_type: if library_enums {
+            read_i32("get_cellular_return_type").and_then(cellular_return_from_godot_enum)
+        } else if fastnoise2 {
+            read_i32("get_cellular_return_type")
+                .and_then(fast_noise2::cellular_return_from_fastnoise2)
+        } else {
+            None
+        },
+        cellular_jitter: if library_enums || fastnoise2 {
+            read_f32("get_cellular_jitter")
+        } else {
+            None
+        },
+        offset: if library_enums {
+            call_resource_get(resource, "get_offset")
+                .and_then(|variant| variant.try_to::<Vector3>().ok())
+                .map(|offset| [offset.x, offset.y, offset.z])
+                .filter(|offset| offset.iter().all(|value| value.is_finite()))
+                .unwrap_or([0.0; 3])
+        } else {
+            [0.0; 3]
+        },
+        warp,
+        remap: (fastnoise2 && resource_flag(resource, "is_remap_enabled")).then(|| Remap {
+            in_min: read_f32("get_remap_input_min").unwrap_or(-1.0),
+            in_max: read_f32("get_remap_input_max").unwrap_or(1.0),
+            out_min: read_f32("get_remap_output_min").unwrap_or(-1.0),
+            out_max: read_f32("get_remap_output_max").unwrap_or(1.0),
+        }),
+        terrace: (fastnoise2 && resource_flag(resource, "is_terrace_enabled")).then(|| Terrace {
+            multiplier: read_f32("get_terrace_multiplier").unwrap_or(1.0),
+            smoothness: read_f32("get_terrace_smoothness").unwrap_or(0.0),
+        }),
     };
     Some(parts.into())
+}
+
+/// Whether a resource answers a pinned yes-or-no getter with yes. `false`
+/// when the method is missing or the call fails.
+fn resource_flag(resource: &Gd<Resource>, method: &str) -> bool {
+    call_resource_get(resource, method)
+        .and_then(|variant| variant.try_to::<bool>().ok())
+        .unwrap_or(false)
+}
+
+/// The domain warp of a noise resource, when it has one. `ZN_FastNoiseLite`
+/// takes it from the `ZN_FastNoiseLiteGradient` assigned to its `warp_noise`;
+/// Godot's `FastNoiseLite` holds the settings of the warp itself.
+fn warp_of_resource(
+    resource: &Gd<Resource>,
+    class_name: &str,
+    seed: i32,
+    read_i32: &dyn Fn(&str) -> Option<i32>,
+    read_f32: &dyn Fn(&str) -> Option<f32>,
+) -> Option<WarpConfig> {
+    if class_name == "ZN_FastNoiseLite" {
+        let gradient = call_resource_get(resource, "get_warp_noise")
+            .and_then(|variant| variant.try_to::<Gd<Resource>>().ok())
+            .filter(|gradient| gradient.is_instance_valid())?;
+        return warp_config_from_resource(&gradient);
+    }
+    if !call_resource_get(resource, "is_domain_warp_enabled")
+        .and_then(|variant| variant.try_to::<bool>().ok())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(WarpConfig {
+        noise_type: read_i32("get_domain_warp_type").and_then(warp_type_from_godot_enum),
+        seed: Some(seed),
+        frequency: read_f32("get_domain_warp_frequency"),
+        amplitude: read_f32("get_domain_warp_amplitude"),
+        fractal_type: read_i32("get_domain_warp_fractal_type")
+            .and_then(warp_fractal_from_godot_enum),
+        fractal_octaves: read_i32("get_domain_warp_fractal_octaves").map(|octaves| octaves.max(1)),
+        fractal_lacunarity: read_f32("get_domain_warp_fractal_lacunarity"),
+        fractal_gain: read_f32("get_domain_warp_fractal_gain"),
+        rotation_type_3d: None,
+    })
+}
+
+/// The settings of a `ZN_FastNoiseLiteGradient`, read through its getters.
+/// `None` when the resource does not have them. A period is turned into the
+/// frequency it stands for, and neither smaller than the least one upstream
+/// takes.
+pub(crate) fn warp_config_from_resource(resource: &Gd<Resource>) -> Option<WarpConfig> {
+    let read_i32 = |method: &str| -> Option<i32> {
+        call_resource_get(resource, method).and_then(|variant| variant.try_to::<i32>().ok())
+    };
+    let read_f32 = |method: &str| -> Option<f32> {
+        call_resource_get(resource, method)
+            .and_then(|variant| variant.try_to::<f32>().ok())
+            .filter(|value| value.is_finite())
+    };
+    let period = read_f32("get_period")?;
+    Some(WarpConfig {
+        noise_type: read_i32("get_noise_type").and_then(warp_type_from_godot_enum),
+        seed: read_i32("get_seed"),
+        frequency: Some(1.0 / period.max(0.0001)),
+        amplitude: read_f32("get_amplitude"),
+        fractal_type: read_i32("get_fractal_type").and_then(warp_fractal_from_godot_enum),
+        fractal_octaves: read_i32("get_fractal_octaves").map(|octaves| octaves.max(1)),
+        fractal_lacunarity: read_f32("get_fractal_lacunarity"),
+        fractal_gain: read_f32("get_fractal_gain"),
+        rotation_type_3d: read_i32("get_rotation_type_3d").and_then(rotation_from_godot_enum),
+    })
 }
 
 #[godot_api]
@@ -2085,10 +2294,11 @@ mod generator_contract_tests {
             Some(NoiseType::Value)
         );
         assert_eq!(noise_type_from_resource_enum("ZN_FastNoiseLite", 9), None);
-        // Godot's builtin FastNoiseLite, which upstream's generators take too.
+        // Godot's builtin FastNoiseLite, which upstream's generators take too:
+        // its kinds are the library's own, in its order.
         for (value, kind) in [
-            (0, NoiseType::OpenSimplex2S),
-            (1, NoiseType::OpenSimplex2),
+            (0, NoiseType::OpenSimplex2),
+            (1, NoiseType::OpenSimplex2S),
             (2, NoiseType::Cellular),
             (3, NoiseType::Perlin),
             (4, NoiseType::ValueCubic),
@@ -2209,6 +2419,7 @@ mod generator_contract_tests {
             fractal_gain: Some(0.5),
             fractal_weighted_strength: Some(0.0),
             fractal_ping_pong_strength: Some(2.0),
+            ..NoiseConfigParts::default()
         };
         // Pinned enum encodings map onto the sampler enums.
         assert_eq!(noise_type_from_godot_enum(2), Some(NoiseType::Cellular));

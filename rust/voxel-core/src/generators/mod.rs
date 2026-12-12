@@ -22,4 +22,7 @@
 pub mod base;
 pub mod fast_noise2;
 pub mod graph;
+pub mod noise;
+pub mod noise_range;
 pub mod simple;
+pub mod spot_noise;

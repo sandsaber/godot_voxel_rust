@@ -39,8 +39,8 @@ mkdir -p "$BUILD/meshers/transvoxel" "$BUILD/storage" "$BUILD/util/godot/core" \
 
 # The C++ runtime sources are gone from the working tree (Rust port is
 # the source of truth), so extract ALL needed sources from the pinned
-# upstream commit 5828cbeb (recorded in port_status.json).
-PINNED_UPSTREAM="5828cbeba19050033f550485abc5f8c3586b1bf5"
+# upstream commit 44ef4bf1 (recorded in port_status.json).
+PINNED_UPSTREAM="44ef4bf1e9914fed7c02b5577c494ff11342d2d2"
 if ! git cat-file -t "$PINNED_UPSTREAM" >/dev/null 2>&1; then
 	echo "ERROR: pinned upstream commit $PINNED_UPSTREAM is not present in the local clone." >&2
 	echo "       Run: git fetch origin $PINNED_UPSTREAM (or clone with full history)." >&2
@@ -79,7 +79,7 @@ extract_tree "util/godot/classes" "$BUILD/util/godot/classes"
 # avoid stubbing the engine. A closing namespace brace is re-appended.
 # The C++ runtime sources are gone from the working tree (the Rust port is
 # the source of truth), so extract the pinned-upstream transvoxel sources
-# from the git object 5828cbeb (recorded in port_status.json). The
+# from the git object 44ef4bf1 (recorded in port_status.json). The
 # PINNED_UPSTREAM and extract_upstream helpers were defined above.
 # -----------------------------------------------------------------------
 extract_upstream "meshers/transvoxel/transvoxel.h"                "$BUILD/meshers/transvoxel/transvoxel.h"
