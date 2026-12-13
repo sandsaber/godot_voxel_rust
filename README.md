@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **Development has moved to [sandsaber/Rivenfjord](https://github.com/sandsaber/Rivenfjord).**
+> This repository is a read-only archive of the original Rust fork.
+> Visit Rivenfjord for the current engine, [documentation](https://github.com/sandsaber/Rivenfjord/blob/master/doc/source/index.md)
+> and [contribution guide](https://github.com/sandsaber/Rivenfjord/blob/master/CONTRIBUTING.md).
+
 Voxel Tools for Godot
 =========================
 
